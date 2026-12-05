@@ -1,0 +1,122 @@
+name: FOTA CI & Release Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  go-relay:
+    name: Go Relay Server (Race & Vet)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: relay-server
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+      - name: Run go vet
+        run: go vet ./...
+      - name: Run go test with race detector (10 iterations)
+        run: go test -race -count=10 -v ./...
+
+  flutter-and-wss-e2e:
+    name: Flutter Analyze, Unit & Live WSS Go Relay E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Install Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+      - name: Analyze Dart code
+        working-directory: app
+        run: flutter analyze
+      - name: Run Flutter unit, widget, and live WSS Go Relay E2E tests
+        working-directory: app
+        run: flutter test
+
+  android-release-gate:
+    name: Android Release Signing & Manifest Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Install Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+      - name: Verify release build FAILS without key.properties
+        working-directory: app
+        run: |
+          rm -f android/key.properties
+          if flutter build apk --release > /tmp/unsigned_build.log 2>&1; then
+            echo "ERROR: Release build succeeded without key.properties!"
+            exit 1
+          fi
+          grep -q "Android release signing is required" /tmp/unsigned_build.log
+          echo "Verified: unsigned release build blocked as expected."
+      - name: Build signed release APK (CI verification keystore) & verify Manifest + Cert
+        working-directory: app
+        run: |
+          KEYSTORE_PATH="$RUNNER_TEMP/ci-verify-release.jks"
+          keytool -genkeypair -v \
+            -keystore "$KEYSTORE_PATH" \
+            -alias fota-ci-verify \
+            -keyalg RSA -keysize 2048 -validity 1 \
+            -storepass CiVerifyPass123! \
+            -keypass CiVerifyPass123! \
+            -dname "CN=FOTA CI Verification, O=FOTA, C=US"
+          cat > android/key.properties <<EOF
+          storePassword=CiVerifyPass123!
+          keyPassword=CiVerifyPass123!
+          keyAlias=fota-ci-verify
+          storeFile=$KEYSTORE_PATH
+          EOF
+          flutter build apk --release --target-platform android-arm64
+          rm -f android/key.properties "$KEYSTORE_PATH"
+
+          APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+
+          "$AAPT2" dump permissions "$APK_PATH" | tee /tmp/apk_perms.txt
+          grep -q "android.permission.INTERNET" /tmp/apk_perms.txt
+
+          "$AAPT2" dump xmltree "$APK_PATH" --file AndroidManifest.xml | tee /tmp/apk_manifest.txt
+          grep -q "allowBackup.*false" /tmp/apk_manifest.txt
+
+          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH" | tee /tmp/apk_certs.txt
+          grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" /tmp/apk_certs.txt
+          grep -q "CN=FOTA CI Verification" /tmp/apk_certs.txt
+
+  windows-release-gate:
+    name: Windows Release Build & Unit Gate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+      - name: Install Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+      - name: Run Windows unit & widget tests
+        working-directory: app
+        run: flutter test test/lan_transfer_test.dart test/widget_test.dart
+      - name: Build Windows release executable
+        working-directory: app
+        run: flutter build windows --release

@@ -4,47 +4,70 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
 
 const (
 	protocolVersion = 2
+	maxIDLen        = 64
+	maxNameLen      = 64
+	maxPlatformLen  = 16
+	maxTokenLen     = 128
 )
 
 type HubConfig struct {
-	MaxRooms          int
-	MaxClientsPerRoom int
-	MaxTotalClients   int
-	MaxMessageBytes   int64
-	SendQueueSize     int
-	AuthTimeout       time.Duration
-	WriteTimeout      time.Duration
-	PingInterval      time.Duration
-	RateLimitPerSec   float64
-	RateBurst         float64
+	MaxRooms           int
+	MaxMembersPerRoom  int
+	MaxClientsPerRoom  int
+	MaxTotalClients    int
+	MaxPendingAuth     int
+	MaxMessageBytes    int64
+	SendQueueSize      int
+	SendQueueMaxBytes  int
+	AuthTimeout        time.Duration
+	WriteTimeout       time.Duration
+	PingInterval       time.Duration
+	RateLimitPerSec    float64
+	RateBurst          float64
+	AuthRatePerSec     float64
+	AuthBurst          float64
+	StateFilePath      string
+	AllowedOriginGlobs []string
+	onBeforeWrite      func(ctx context.Context, deviceID string)
 }
 
 func DefaultHubConfig() HubConfig {
 	return HubConfig{
 		MaxRooms:          1000,
+		MaxMembersPerRoom: 32,
 		MaxClientsPerRoom: 32,
 		MaxTotalClients:   2000,
+		MaxPendingAuth:    128,
 		MaxMessageBytes:   1 * 1024 * 1024, // 1 MiB
 		SendQueueSize:     64,
+		SendQueueMaxBytes: 2 * 1024 * 1024, // 2 MiB queued per client
 		AuthTimeout:       5 * time.Second,
 		WriteTimeout:      5 * time.Second,
 		PingInterval:      25 * time.Second,
 		RateLimitPerSec:   30,
 		RateBurst:         60,
+		AuthRatePerSec:    20,
+		AuthBurst:         40,
+		StateFilePath:     os.Getenv("STATE_FILE"),
 	}
 }
 
@@ -52,6 +75,7 @@ type PeerInfo struct {
 	DeviceID   string `json:"deviceId"`
 	DeviceName string `json:"deviceName"`
 	Platform   string `json:"platform"`
+	PublicKey  string `json:"publicKey,omitempty"`
 	JoinedAt   string `json:"joinedAt"`
 }
 
@@ -60,8 +84,11 @@ type Envelope struct {
 	ProtocolVersion int             `json:"protocolVersion,omitempty"`
 	RoomID          string          `json:"roomId,omitempty"`
 	RoomToken       string          `json:"roomToken,omitempty"`
+	RotateRoomToken string          `json:"rotateRoomToken,omitempty"`
+	RevokeDeviceID  string          `json:"revokeDeviceId,omitempty"`
 	DeviceID        string          `json:"deviceId,omitempty"`
 	DeviceAuth      string          `json:"deviceAuth,omitempty"`
+	PublicKey       string          `json:"publicKey,omitempty"`
 	DeviceName      string          `json:"deviceName,omitempty"`
 	Platform        string          `json:"platform,omitempty"`
 	FromDeviceID    string          `json:"fromDeviceId,omitempty"`
@@ -115,29 +142,75 @@ type Client struct {
 	ctx            context.Context
 	cancel         context.CancelFunc
 	limiter        *tokenBucket
-	closeOnce      sync.Once
+
+	qMu         sync.Mutex
+	queuedBytes int
+	maxQBytes   int
+
+	abortMu     sync.Mutex
+	abortCode   websocket.StatusCode
+	abortReason string
+	aborted     bool
+
+	onBeforeWrite func(ctx context.Context, deviceID string)
+	closeOnce     sync.Once
 }
 
+// enqueue is strictly non-blocking and NEVER performs network I/O or waits for a
+// WebSocket close handshake on the caller's fan-out goroutine.
 func (c *Client) enqueue(data []byte) bool {
-	select {
-	case <-c.ctx.Done():
+	c.qMu.Lock()
+	if c.ctx.Err() != nil {
+		c.qMu.Unlock()
 		return false
-	default:
 	}
-
+	if c.queuedBytes+len(data) > c.maxQBytes {
+		c.qMu.Unlock()
+		c.abortAsync(websocket.StatusPolicyViolation, "slow consumer byte budget exceeded")
+		return false
+	}
 	select {
 	case c.sendCh <- data:
+		c.queuedBytes += len(data)
+		c.qMu.Unlock()
 		return true
 	default:
-		// Isolate slow consumer: disconnect rather than blocking other room peers.
-		c.closeWithStatus(websocket.StatusPolicyViolation, "slow consumer")
+		c.qMu.Unlock()
+		c.abortAsync(websocket.StatusPolicyViolation, "slow consumer queue full")
 		return false
 	}
 }
 
-func (c *Client) closeWithStatus(code websocket.StatusCode, reason string) {
+func (c *Client) abortAsync(code websocket.StatusCode, reason string) {
+	c.abortMu.Lock()
+	if !c.aborted {
+		c.aborted = true
+		c.abortCode = code
+		c.abortReason = reason
+	}
+	c.abortMu.Unlock()
+	c.cancel()
+}
+
+func (c *Client) finalizeClose(defaultCode websocket.StatusCode, defaultReason string) {
 	c.closeOnce.Do(func() {
 		c.cancel()
+		code := defaultCode
+		reason := defaultReason
+		c.abortMu.Lock()
+		wasAborted := c.aborted
+		if wasAborted {
+			code = c.abortCode
+			reason = c.abortReason
+		}
+		c.abortMu.Unlock()
+
+		// Use CloseNow if terminated due to slow consumer / write stall so we do
+		// not block waiting on a stalled TCP socket.
+		if wasAborted {
+			_ = c.conn.CloseNow()
+			return
+		}
 		_ = c.conn.Close(code, reason)
 	})
 }
@@ -151,11 +224,22 @@ func (c *Client) writeLoop(writeTimeout, pingInterval time.Duration) {
 		case <-c.ctx.Done():
 			return
 		case data := <-c.sendCh:
+			c.qMu.Lock()
+			c.queuedBytes -= len(data)
+			c.qMu.Unlock()
+
+			if c.onBeforeWrite != nil {
+				c.onBeforeWrite(c.ctx, c.info.DeviceID)
+				if c.ctx.Err() != nil {
+					return
+				}
+			}
+
 			wctx, cancel := context.WithTimeout(c.ctx, writeTimeout)
 			err := c.conn.Write(wctx, websocket.MessageText, data)
 			cancel()
 			if err != nil {
-				c.closeWithStatus(websocket.StatusGoingAway, "write failed")
+				c.abortAsync(websocket.StatusGoingAway, "write failed")
 				return
 			}
 		case <-ticker.C:
@@ -163,83 +247,254 @@ func (c *Client) writeLoop(writeTimeout, pingInterval time.Duration) {
 			err := c.conn.Ping(pctx)
 			cancel()
 			if err != nil {
-				c.closeWithStatus(websocket.StatusGoingAway, "ping timeout")
+				c.abortAsync(websocket.StatusGoingAway, "ping timeout")
 				return
 			}
 		}
 	}
 }
 
-type Room struct {
-	tokenHash [32]byte
-	clients   map[string]*Client
+type MemberRecord struct {
+	DeviceAuthHash string `json:"deviceAuthHash"`
+	PublicKey      string `json:"publicKey,omitempty"`
+	Revoked        bool   `json:"revoked,omitempty"`
+	RegisteredAt   string `json:"registeredAt"`
+}
+
+type RoomRecord struct {
+	TokenHash string                  `json:"tokenHash"`
+	Members   map[string]MemberRecord `json:"members"`
+	CreatedAt string                  `json:"createdAt"`
+}
+
+type persistedState struct {
+	Rooms map[string]RoomRecord `json:"rooms"`
+}
+
+type RoomSession struct {
+	clients map[string]*Client
 }
 
 type Hub struct {
-	cfg   HubConfig
-	mu    sync.RWMutex
-	rooms map[string]*Room
-	total int
+	cfg           HubConfig
+	mu            sync.RWMutex
+	registry      map[string]*RoomRecord
+	sessions      map[string]*RoomSession
+	totalSessions int
+	pendingSem    chan struct{}
+	authLimiter   *tokenBucket
 }
 
-func NewHub(cfg HubConfig) *Hub {
-	return &Hub{
-		cfg:   cfg,
-		rooms: make(map[string]*Room),
+func NewHub(cfg HubConfig) (*Hub, error) {
+	if cfg.MaxPendingAuth <= 0 {
+		cfg.MaxPendingAuth = 64
 	}
+	if cfg.SendQueueMaxBytes <= 0 {
+		cfg.SendQueueMaxBytes = 2 * 1024 * 1024
+	}
+	if cfg.MaxMembersPerRoom <= 0 {
+		cfg.MaxMembersPerRoom = 32
+	}
+	if cfg.AuthRatePerSec <= 0 {
+		cfg.AuthRatePerSec = 20
+		cfg.AuthBurst = 40
+	}
+
+	h := &Hub{
+		cfg:         cfg,
+		registry:    make(map[string]*RoomRecord),
+		sessions:    make(map[string]*RoomSession),
+		pendingSem:  make(chan struct{}, cfg.MaxPendingAuth),
+		authLimiter: newTokenBucket(cfg.AuthRatePerSec, cfg.AuthBurst),
+	}
+	if err := h.loadState(); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func (h *Hub) loadState() error {
+	if h.cfg.StateFilePath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(h.cfg.StateFilePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	var ps persistedState
+	if err := json.Unmarshal(raw, &ps); err != nil {
+		return fmt.Errorf("corrupt relay state file: %w", err)
+	}
+	for roomID, rec := range ps.Rooms {
+		copied := RoomRecord{
+			TokenHash: rec.TokenHash,
+			CreatedAt: rec.CreatedAt,
+			Members:   make(map[string]MemberRecord, len(rec.Members)),
+		}
+		for devID, m := range rec.Members {
+			copied.Members[devID] = m
+		}
+		h.registry[roomID] = &copied
+	}
+	return nil
+}
+
+func (h *Hub) saveStateLocked() error {
+	if h.cfg.StateFilePath == "" {
+		return nil
+	}
+	ps := persistedState{
+		Rooms: make(map[string]RoomRecord, len(h.registry)),
+	}
+	for roomID, rec := range h.registry {
+		members := make(map[string]MemberRecord, len(rec.Members))
+		for devID, m := range rec.Members {
+			members[devID] = m
+		}
+		ps.Rooms[roomID] = RoomRecord{
+			TokenHash: rec.TokenHash,
+			Members:   members,
+			CreatedAt: rec.CreatedAt,
+		}
+	}
+	raw, err := json.MarshalIndent(ps, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(h.cfg.StateFilePath), 0o700); err != nil {
+		return err
+	}
+	tmp := h.cfg.StateFilePath + ".tmp"
+	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, h.cfg.StateFilePath)
 }
 
 var (
 	errInvalidRoomAuth     = errors.New("invalid room credentials")
 	errDeviceAuthMismatch  = errors.New("device identity mismatch")
+	errDeviceRevoked       = errors.New("device revoked from room")
 	errServerCapacityLimit = errors.New("server capacity limit reached")
 	errRoomCapacityLimit   = errors.New("room capacity limit reached")
 )
 
+func constantTimeHexEqual(aHex, bHex string) bool {
+	if len(aHex) != len(bHex) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(aHex), []byte(bHex)) == 1
+}
+
 func (h *Hub) register(c *Client, roomTokenHash [32]byte) error {
+	roomTokenHex := hex.EncodeToString(roomTokenHash[:])
+	devAuthHex := hex.EncodeToString(c.deviceAuthHash[:])
+
 	h.mu.Lock()
-	room, exists := h.rooms[c.roomID]
-	if !exists {
-		if len(h.rooms) >= h.cfg.MaxRooms || h.total >= h.cfg.MaxTotalClients {
+	reg, roomExists := h.registry[c.roomID]
+	stateChanged := false
+
+	if !roomExists {
+		if len(h.registry) >= h.cfg.MaxRooms {
 			h.mu.Unlock()
 			return errServerCapacityLimit
 		}
-		room = &Room{
-			tokenHash: roomTokenHash,
-			clients:   make(map[string]*Client),
+		reg = &RoomRecord{
+			TokenHash: roomTokenHex,
+			Members:   make(map[string]MemberRecord),
+			CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		}
-		h.rooms[c.roomID] = room
 	} else {
-		if subtle.ConstantTimeCompare(room.tokenHash[:], roomTokenHash[:]) != 1 {
+		if !constantTimeHexEqual(reg.TokenHash, roomTokenHex) {
 			h.mu.Unlock()
 			return errInvalidRoomAuth
 		}
 	}
 
-	var replaced *Client
-	if existing, dup := room.clients[c.info.DeviceID]; dup {
-		if subtle.ConstantTimeCompare(existing.deviceAuthHash[:], c.deviceAuthHash[:]) != 1 {
+	prevMember, memberExists := reg.Members[c.info.DeviceID]
+	updatedMember := prevMember
+	if memberExists {
+		if prevMember.Revoked {
+			h.mu.Unlock()
+			return errDeviceRevoked
+		}
+		if !constantTimeHexEqual(prevMember.DeviceAuthHash, devAuthHex) {
 			h.mu.Unlock()
 			return errDeviceAuthMismatch
 		}
-		replaced = existing
+		if c.info.PublicKey != "" && prevMember.PublicKey != "" && prevMember.PublicKey != c.info.PublicKey {
+			h.mu.Unlock()
+			return errDeviceAuthMismatch
+		}
+		if c.info.PublicKey != "" && prevMember.PublicKey == "" {
+			updatedMember.PublicKey = c.info.PublicKey
+			stateChanged = true
+		}
 	} else {
-		if len(room.clients) >= h.cfg.MaxClientsPerRoom {
+		if len(reg.Members) >= h.cfg.MaxMembersPerRoom {
 			h.mu.Unlock()
 			return errRoomCapacityLimit
 		}
-		if h.total >= h.cfg.MaxTotalClients {
+		updatedMember = MemberRecord{
+			DeviceAuthHash: devAuthHex,
+			PublicKey:      c.info.PublicKey,
+			RegisteredAt:   time.Now().UTC().Format(time.RFC3339),
+		}
+		stateChanged = true
+	}
+
+	sess, sessExists := h.sessions[c.roomID]
+	var replaced *Client
+	if sessExists {
+		replaced = sess.clients[c.info.DeviceID]
+	}
+	if replaced == nil {
+		if sessExists && len(sess.clients) >= h.cfg.MaxClientsPerRoom {
+			h.mu.Unlock()
+			return errRoomCapacityLimit
+		}
+		if h.totalSessions >= h.cfg.MaxTotalClients {
 			h.mu.Unlock()
 			return errServerCapacityLimit
 		}
-		h.total++
 	}
 
-	room.clients[c.info.DeviceID] = c
+	if !roomExists {
+		stateChanged = true
+		h.registry[c.roomID] = reg
+	}
+	reg.Members[c.info.DeviceID] = updatedMember
+
+	if stateChanged {
+		if err := h.saveStateLocked(); err != nil {
+			// Undo in-memory registry changes so unpersisted admission is never acknowledged.
+			if !roomExists {
+				delete(h.registry, c.roomID)
+			} else if !memberExists {
+				delete(reg.Members, c.info.DeviceID)
+			} else {
+				reg.Members[c.info.DeviceID] = prevMember
+			}
+			h.mu.Unlock()
+			return fmt.Errorf("failed to persist admission state: %w", err)
+		}
+	}
+
+	if !sessExists {
+		sess = &RoomSession{clients: make(map[string]*Client)}
+		h.sessions[c.roomID] = sess
+	}
+	if replaced == nil {
+		h.totalSessions++
+	}
+	sess.clients[c.info.DeviceID] = c
 	h.mu.Unlock()
 
 	if replaced != nil {
-		replaced.closeWithStatus(websocket.StatusNormalClosure, "replaced by verified reconnect")
+		replaced.abortAsync(websocket.StatusNormalClosure, "replaced by verified reconnect")
 	}
 
 	h.broadcastPeers(c.roomID)
@@ -248,31 +503,92 @@ func (h *Hub) register(c *Client, roomTokenHash [32]byte) error {
 
 func (h *Hub) unregister(c *Client) {
 	h.mu.Lock()
-	if room, ok := h.rooms[c.roomID]; ok {
-		if cur, exists := room.clients[c.info.DeviceID]; exists && cur == c {
-			delete(room.clients, c.info.DeviceID)
-			h.total--
+	// IMPORTANT: Do NOT delete h.registry[c.roomID] when all online sessions leave!
+	// Room and member admission bindings persist across empty rooms and restarts.
+	if sess, ok := h.sessions[c.roomID]; ok {
+		if cur, exists := sess.clients[c.info.DeviceID]; exists && cur == c {
+			delete(sess.clients, c.info.DeviceID)
+			h.totalSessions--
 		}
-		if len(room.clients) == 0 {
-			delete(h.rooms, c.roomID)
+		if len(sess.clients) == 0 {
+			delete(h.sessions, c.roomID)
 		}
 	}
 	h.mu.Unlock()
 
-	c.closeWithStatus(websocket.StatusNormalClosure, "disconnected")
+	c.finalizeClose(websocket.StatusNormalClosure, "disconnected")
 	h.broadcastPeers(c.roomID)
+}
+
+func (h *Hub) revokeMember(actor *Client, targetDeviceID string) error {
+	h.mu.Lock()
+	reg, ok := h.registry[actor.roomID]
+	if !ok {
+		h.mu.Unlock()
+		return errInvalidRoomAuth
+	}
+	prev, exists := reg.Members[targetDeviceID]
+	if !exists {
+		h.mu.Unlock()
+		return nil
+	}
+	updated := prev
+	updated.Revoked = true
+	reg.Members[targetDeviceID] = updated
+	if err := h.saveStateLocked(); err != nil {
+		reg.Members[targetDeviceID] = prev
+		h.mu.Unlock()
+		return err
+	}
+
+	var kicked *Client
+	if sess, sok := h.sessions[actor.roomID]; sok {
+		if target, online := sess.clients[targetDeviceID]; online {
+			kicked = target
+		}
+	}
+	h.mu.Unlock()
+
+	if kicked != nil {
+		kicked.abortAsync(websocket.StatusPolicyViolation, "device revoked")
+	}
+	return nil
+}
+
+func (h *Hub) rotateRoomToken(actor *Client, newRoomToken string) error {
+	if len(newRoomToken) < 16 || len(newRoomToken) > maxTokenLen {
+		return errInvalidRoomAuth
+	}
+	sum := sha256.Sum256([]byte(newRoomToken))
+	newHex := hex.EncodeToString(sum[:])
+
+	h.mu.Lock()
+	reg, ok := h.registry[actor.roomID]
+	if !ok {
+		h.mu.Unlock()
+		return errInvalidRoomAuth
+	}
+	prevHex := reg.TokenHash
+	reg.TokenHash = newHex
+	if err := h.saveStateLocked(); err != nil {
+		reg.TokenHash = prevHex
+		h.mu.Unlock()
+		return err
+	}
+	h.mu.Unlock()
+	return nil
 }
 
 func (h *Hub) broadcastPeers(roomID string) {
 	h.mu.RLock()
-	room, ok := h.rooms[roomID]
+	sess, ok := h.sessions[roomID]
 	if !ok {
 		h.mu.RUnlock()
 		return
 	}
-	peers := make([]PeerInfo, 0, len(room.clients))
-	clients := make([]*Client, 0, len(room.clients))
-	for _, client := range room.clients {
+	peers := make([]PeerInfo, 0, len(sess.clients))
+	clients := make([]*Client, 0, len(sess.clients))
+	for _, client := range sess.clients {
 		peers = append(peers, client.info)
 		clients = append(clients, client)
 	}
@@ -284,7 +600,7 @@ func (h *Hub) broadcastPeers(roomID string) {
 		RoomID:          roomID,
 		Peers:           peers,
 	})
-	if err != nil {
+	if err != nil || len(data) > 64*1024 {
 		return
 	}
 	for _, client := range clients {
@@ -307,18 +623,18 @@ func (h *Hub) relay(sender *Client, env Envelope) {
 	}
 
 	h.mu.RLock()
-	room, ok := h.rooms[sender.roomID]
+	sess, ok := h.sessions[sender.roomID]
 	if !ok {
 		h.mu.RUnlock()
 		return
 	}
-	targets := make([]*Client, 0, len(room.clients))
+	targets := make([]*Client, 0, len(sess.clients))
 	if env.TargetDeviceID != "" {
-		if target, exists := room.clients[env.TargetDeviceID]; exists && target != sender {
+		if target, exists := sess.clients[env.TargetDeviceID]; exists && target != sender {
 			targets = append(targets, target)
 		}
 	} else {
-		for id, client := range room.clients {
+		for id, client := range sess.clients {
 			if id != sender.info.DeviceID {
 				targets = append(targets, client)
 			}
@@ -329,6 +645,22 @@ func (h *Hub) relay(sender *Client, env Envelope) {
 	for _, target := range targets {
 		target.enqueue(data)
 	}
+}
+
+func validIdentifier(s string, minLen, maxLen int) bool {
+	if len(s) < minLen || len(s) > maxLen {
+		return false
+	}
+	for _, r := range s {
+		ok := (r >= 'a' && r <= 'z') ||
+			(r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') ||
+			r == '-' || r == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
 }
 
 func newMux(hub *Hub) *http.ServeMux {
@@ -344,19 +676,46 @@ func newMux(hub *Hub) *http.ServeMux {
 	})
 
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-		// Reject credentials passed via URL query string to prevent proxy log leakage.
 		if r.URL.RawQuery != "" {
 			http.Error(w, "credentials must be sent in the post-upgrade auth frame", http.StatusBadRequest)
 			return
 		}
+		if !hub.authLimiter.allow() {
+			http.Error(w, "too many authentication attempts", http.StatusTooManyRequests)
+			return
+		}
 
-		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-			InsecureSkipVerify: true, // Native mobile/desktop clients do not send browser Origin headers.
-		})
+		// Bound concurrent pre-auth / unauthenticated handshakes.
+		select {
+		case hub.pendingSem <- struct{}{}:
+		default:
+			http.Error(w, "server busy", http.StatusServiceUnavailable)
+			return
+		}
+		pendingReleased := false
+		releasePending := func() {
+			if !pendingReleased {
+				pendingReleased = true
+				<-hub.pendingSem
+			}
+		}
+		defer releasePending()
+
+		// Preserve coder/websocket's default Origin verification when an Origin
+		// header is present (native mobile/desktop clients omit Origin, which
+		// coder/websocket permits by default).
+		acceptOpts := &websocket.AcceptOptions{}
+		if len(hub.cfg.AllowedOriginGlobs) > 0 {
+			acceptOpts.OriginPatterns = hub.cfg.AllowedOriginGlobs
+		}
+
+		conn, err := websocket.Accept(w, r, acceptOpts)
 		if err != nil {
 			return
 		}
-		conn.SetReadLimit(hub.cfg.MaxMessageBytes)
+
+		// Tight read limit (8 KiB) strictly for the initial authentication frame.
+		conn.SetReadLimit(8 * 1024)
 
 		authCtx, authCancel := context.WithTimeout(r.Context(), hub.cfg.AuthTimeout)
 		msgType, rawAuth, err := conn.Read(authCtx)
@@ -380,11 +739,20 @@ func newMux(hub *Hub) *http.ServeMux {
 		roomToken := strings.TrimSpace(authEnv.RoomToken)
 		deviceID := strings.TrimSpace(authEnv.DeviceID)
 		deviceAuth := strings.TrimSpace(authEnv.DeviceAuth)
+		publicKey := strings.TrimSpace(authEnv.PublicKey)
 		deviceName := strings.TrimSpace(authEnv.DeviceName)
 		platform := strings.TrimSpace(authEnv.Platform)
 
-		if len(roomID) < 4 || len(roomToken) < 16 || len(deviceID) < 4 || len(deviceAuth) < 16 {
-			_ = conn.Close(websocket.StatusPolicyViolation, "missing or weak auth fields")
+		if !validIdentifier(roomID, 4, maxIDLen) ||
+			!validIdentifier(deviceID, 4, maxIDLen) ||
+			len(roomToken) < 16 || len(roomToken) > maxTokenLen ||
+			len(deviceAuth) < 16 || len(deviceAuth) > maxTokenLen ||
+			len(publicKey) > maxTokenLen ||
+			!utf8.ValidString(deviceName) ||
+			utf8.RuneCountInString(deviceName) > maxNameLen ||
+			len(deviceName) > maxNameLen*4 ||
+			len(platform) > maxPlatformLen {
+			_ = conn.Close(websocket.StatusPolicyViolation, "invalid auth field bounds")
 			return
 		}
 		if deviceName == "" {
@@ -401,6 +769,7 @@ func newMux(hub *Hub) *http.ServeMux {
 				DeviceID:   deviceID,
 				DeviceName: deviceName,
 				Platform:   platform,
+				PublicKey:  publicKey,
 				JoinedAt:   time.Now().UTC().Format(time.RFC3339),
 			},
 			deviceAuthHash: sha256.Sum256([]byte(deviceAuth)),
@@ -409,14 +778,32 @@ func newMux(hub *Hub) *http.ServeMux {
 			ctx:            clientCtx,
 			cancel:         clientCancel,
 			limiter:        newTokenBucket(hub.cfg.RateLimitPerSec, hub.cfg.RateBurst),
+			maxQBytes:      hub.cfg.SendQueueMaxBytes,
+			onBeforeWrite:  hub.cfg.onBeforeWrite,
 		}
 
 		roomTokenHash := sha256.Sum256([]byte(roomToken))
 		if err := hub.register(client, roomTokenHash); err != nil {
 			clientCancel()
-			_ = conn.Close(websocket.StatusPolicyViolation, err.Error())
+			reason := "registration rejected"
+			switch {
+			case errors.Is(err, errInvalidRoomAuth),
+				errors.Is(err, errDeviceAuthMismatch),
+				errors.Is(err, errDeviceRevoked),
+				errors.Is(err, errRoomCapacityLimit),
+				errors.Is(err, errServerCapacityLimit):
+				reason = err.Error()
+			default:
+				log.Printf("relay registration error: %v", err)
+				reason = "admission persistence failed"
+			}
+			_ = conn.Close(websocket.StatusPolicyViolation, reason)
 			return
 		}
+
+		// Auth succeeded: release pre-auth semaphore and raise frame limit for relays.
+		releasePending()
+		conn.SetReadLimit(hub.cfg.MaxMessageBytes)
 
 		go client.writeLoop(hub.cfg.WriteTimeout, hub.cfg.PingInterval)
 		defer hub.unregister(client)
@@ -430,7 +817,7 @@ func newMux(hub *Hub) *http.ServeMux {
 				continue
 			}
 			if !client.limiter.allow() {
-				client.closeWithStatus(websocket.StatusPolicyViolation, "rate limit exceeded")
+				client.abortAsync(websocket.StatusPolicyViolation, "rate limit exceeded")
 				return
 			}
 
@@ -438,8 +825,22 @@ func newMux(hub *Hub) *http.ServeMux {
 			if err := json.Unmarshal(payload, &env); err != nil {
 				continue
 			}
-			if env.Type == "relay" && env.ProtocolVersion == protocolVersion && len(env.Payload) > 0 {
-				hub.relay(client, env)
+			if env.ProtocolVersion != protocolVersion {
+				continue
+			}
+			switch env.Type {
+			case "relay":
+				if len(env.Payload) > 0 && (env.TargetDeviceID == "" || validIdentifier(env.TargetDeviceID, 4, maxIDLen)) {
+					hub.relay(client, env)
+				}
+			case "revoke":
+				if validIdentifier(env.RevokeDeviceID, 4, maxIDLen) {
+					_ = hub.revokeMember(client, env.RevokeDeviceID)
+				}
+			case "rotate_token":
+				if env.RotateRoomToken != "" {
+					_ = hub.rotateRoomToken(client, env.RotateRoomToken)
+				}
 			}
 		}
 	})
@@ -447,30 +848,95 @@ func newMux(hub *Hub) *http.ServeMux {
 	return mux
 }
 
-func main() {
-	port := os.Getenv("PORT")
-	if port == "" {
-		port = "8080"
+type ServerRuntimeConfig struct {
+	ListenAddr       string
+	TLSCertFile      string
+	TLSKeyFile       string
+	AllowInsecureWS  bool
+	AllowedOrigins   []string
+	StateFilePath    string
+}
+
+func validateServerRuntimeConfig(cfg ServerRuntimeConfig) error {
+	hasCert := strings.TrimSpace(cfg.TLSCertFile) != ""
+	hasKey := strings.TrimSpace(cfg.TLSKeyFile) != ""
+	if hasCert != hasKey {
+		return errors.New("partial TLS configuration: both TLS_CERT_FILE and TLS_KEY_FILE must be provided together")
 	}
-	hub := NewHub(DefaultHubConfig())
+	if hasCert && hasKey {
+		return nil
+	}
+	// Plaintext listener: require loopback bind unless ALLOW_INSECURE_WS=true is explicitly set
+	// (e.g., when running behind a trusted reverse proxy on a private Docker network).
+	host, _, err := net.SplitHostPort(cfg.ListenAddr)
+	if err != nil {
+		return fmt.Errorf("invalid LISTEN_ADDR %q: %w", cfg.ListenAddr, err)
+	}
+	ip := net.ParseIP(host)
+	isLoopback := host == "localhost" || (ip != nil && ip.IsLoopback())
+	if !isLoopback && !cfg.AllowInsecureWS {
+		return errors.New(
+			"refusing to expose plaintext WS on non-loopback address: configure TLS_CERT_FILE + TLS_KEY_FILE, " +
+				"bind LISTEN_ADDR=127.0.0.1:8080 behind a local TLS reverse proxy, or set ALLOW_INSECURE_WS=true on an isolated private network",
+		)
+	}
+	return nil
+}
+
+func main() {
+	listenAddr := strings.TrimSpace(os.Getenv("LISTEN_ADDR"))
+	if listenAddr == "" {
+		port := strings.TrimSpace(os.Getenv("PORT"))
+		if port == "" {
+			port = "8080"
+		}
+		if os.Getenv("TLS_CERT_FILE") != "" || os.Getenv("ALLOW_INSECURE_WS") == "true" {
+			listenAddr = ":" + port
+		} else {
+			// Safe default when TLS is not configured: bind loopback only.
+			listenAddr = "127.0.0.1:" + port
+		}
+	}
+
+	rtCfg := ServerRuntimeConfig{
+		ListenAddr:      listenAddr,
+		TLSCertFile:     os.Getenv("TLS_CERT_FILE"),
+		TLSKeyFile:      os.Getenv("TLS_KEY_FILE"),
+		AllowInsecureWS: os.Getenv("ALLOW_INSECURE_WS") == "true",
+		StateFilePath:   os.Getenv("STATE_FILE"),
+	}
+	if origins := strings.TrimSpace(os.Getenv("ALLOWED_ORIGINS")); origins != "" {
+		rtCfg.AllowedOrigins = strings.Split(origins, ",")
+	}
+	if err := validateServerRuntimeConfig(rtCfg); err != nil {
+		log.Fatal(err)
+	}
+
+	hubCfg := DefaultHubConfig()
+	hubCfg.StateFilePath = rtCfg.StateFilePath
+	hubCfg.AllowedOriginGlobs = rtCfg.AllowedOrigins
+
+	hub, err := NewHub(hubCfg)
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	srv := &http.Server{
-		Addr:              ":" + port,
+		Addr:              rtCfg.ListenAddr,
 		Handler:           newMux(hub),
 		ReadHeaderTimeout: 5 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
 
-	certFile := os.Getenv("TLS_CERT_FILE")
-	keyFile := os.Getenv("TLS_KEY_FILE")
-	if certFile != "" && keyFile != "" {
+	if rtCfg.TLSCertFile != "" {
 		log.Printf("FOTA relay server (TLS/WSS) listening on %s", srv.Addr)
-		if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil {
+		if err := srv.ListenAndServeTLS(rtCfg.TLSCertFile, rtCfg.TLSKeyFile); err != nil {
 			log.Fatal(err)
 		}
 		return
 	}
 
-	log.Printf("FOTA relay server listening on %s (terminate TLS at reverse proxy for production)", srv.Addr)
+	log.Printf("FOTA relay server listening on %s (plaintext behind local/private TLS terminator)", srv.Addr)
 	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}

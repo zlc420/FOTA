@@ -7,6 +7,7 @@ import '../../core/config/app_config.dart';
 import '../../core/crypto/payload_cipher.dart';
 import '../../core/models/models.dart';
 import '../../core/platform/platform_adapter.dart';
+import '../../core/storage/replay_store.dart';
 import '../../core/storage/settings_store.dart';
 import '../cloud_relay/cloud_relay_service.dart';
 import '../discovery/lan_discovery_service.dart';
@@ -18,21 +19,27 @@ class TransferRouter extends ChangeNotifier {
   TransferRouter({
     AppSettings? initialSettings,
     SettingsStore? settingsStore,
+    ReplayStore? replayStore,
     PayloadCipher? cipher,
     bool autoStart = true,
   })  : _settingsStore = settingsStore ?? SecureSettingsStore(),
+        _replayStore = replayStore ?? PrefsReplayStore(),
         _hasExplicitSettings = initialSettings != null,
         _settings = initialSettings ??
             AppSettings(
               deviceId: AppSettings.generateDeviceId(),
               deviceSecret: AppSettings.generateDeviceSecret(),
+              deviceSigningSeed: AppSettings.generateSigningSeed(),
               deviceName: PlatformAdapter.defaultDeviceName,
               roomId: AppSettings.generateRoomId(),
               pairKey: AppSettings.generatePairKey(),
               relayUrl: '',
             ),
         _cipher = cipher ?? AesGcmPayloadCipher() {
-    _inboundGuard = InboundTransferGuard(cipher: _cipher);
+    _inboundGuard = InboundTransferGuard(
+      cipher: _cipher,
+      replayStore: _replayStore,
+    );
     _lanDiscovery = LanDiscoveryService(
       onPeerDiscovered: _handleLanPeerDiscovered,
       onPeerExpired: _handleLanPeerExpired,
@@ -41,6 +48,11 @@ class TransferRouter extends ChangeNotifier {
       cipher: _cipher,
       inboundGuard: _inboundGuard,
       onIncomingTransfer: _handleIncomingTransfer,
+      isGenerationValid: (capturedGen) =>
+          !_disposed &&
+          _storageError == null &&
+          capturedGen == _pairingGeneration &&
+          _settings.routePreference != TransferRoutePreference.cloudOnly,
     );
     _cloudRelay = CloudRelayService(
       cipher: _cipher,
@@ -48,6 +60,11 @@ class TransferRouter extends ChangeNotifier {
       onPeersUpdated: _handleCloudPeersUpdated,
       onIncomingTransfer: _handleIncomingTransfer,
       onStatusChanged: _handleCloudStatusChanged,
+      isGenerationValid: (capturedGen) =>
+          !_disposed &&
+          _storageError == null &&
+          capturedGen == _pairingGeneration &&
+          _settings.routePreference != TransferRoutePreference.lanOnly,
     );
 
     if (autoStart) {
@@ -56,6 +73,7 @@ class TransferRouter extends ChangeNotifier {
   }
 
   final SettingsStore _settingsStore;
+  final ReplayStore _replayStore;
   final bool _hasExplicitSettings;
   final PayloadCipher _cipher;
   late final InboundTransferGuard _inboundGuard;
@@ -64,29 +82,68 @@ class TransferRouter extends ChangeNotifier {
   late final CloudRelayService _cloudRelay;
 
   AppSettings _settings;
+  SettingsStorageException? _storageError;
   final Map<String, PeerDevice> _peers = {};
   final List<TransferRecord> _history = [];
 
   bool _cloudConnected = false;
   String? _statusMessage;
+  int _pairingGeneration = 0;
+  bool _disposed = false;
   Future<void> _serviceOp = Future<void>.value();
+  Future<void> _settingsOp = Future<void>.value();
+
+  Future<T> _runSettingsOp<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _settingsOp = _settingsOp.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
 
   AppSettings get settings => _settings;
+  PayloadCipher get cipher => _cipher;
+  SettingsStorageException? get storageError => _storageError;
   List<PeerDevice> get peers => _peers.values.toList(growable: false);
   List<TransferRecord> get history => List.unmodifiable(_history);
   bool get lanReady => _lanTransfer.isRunning;
+  int? get lanBoundPort => _lanTransfer.boundPort;
   bool get cloudConnected => _cloudConnected;
-  String? get statusMessage => _statusMessage;
+  String? get statusMessage => _storageError?.message ?? _statusMessage;
 
-  Future<void> initialize({bool startNetwork = true}) async {
-    if (!_hasExplicitSettings) {
-      _settings = await _settingsStore.loadOrCreate();
-      notifyListeners();
-    }
-    if (startNetwork) {
-      await startServices();
-    }
-  }
+  Future<void> initialize({bool startNetwork = true}) =>
+      _runSettingsOp(() async {
+        if (!_hasExplicitSettings) {
+          try {
+            _settings = await _settingsStore.loadOrCreate();
+            _storageError = null;
+          } on SettingsStorageException catch (e) {
+            _storageError = e;
+            notifyListeners();
+            return;
+          }
+          notifyListeners();
+        }
+        if (startNetwork) {
+          await startServices();
+        }
+      });
+
+  Future<void> resetCredentialsAndStart({bool startNetwork = true}) =>
+      _runSettingsOp(() async {
+        _settings = await _settingsStore.resetCredentials();
+        _storageError = null;
+        _pairingGeneration++;
+        _peers.clear();
+        notifyListeners();
+        if (startNetwork) {
+          await startServices();
+        }
+      });
 
   Future<void> startServices() {
     _serviceOp = _serviceOp.then((_) => _startServicesLocked());
@@ -94,15 +151,21 @@ class TransferRouter extends ChangeNotifier {
   }
 
   Future<void> _startServicesLocked() async {
+    if (_disposed || _storageError != null) return;
     final snapshot = _settings;
+    final snapshotGen = _pairingGeneration;
 
     if (snapshot.routePreference == TransferRoutePreference.cloudOnly) {
       await _lanDiscovery.stop();
       await _lanTransfer.stop();
       _clearLanPeerStates();
     } else {
-      await _lanTransfer.start(snapshot);
+      await _lanTransfer.start(snapshot, settingsGeneration: snapshotGen);
       await _lanDiscovery.start(snapshot);
+    }
+
+    if (_disposed || _pairingGeneration != snapshotGen) {
+      return;
     }
 
     if (snapshot.routePreference == TransferRoutePreference.lanOnly) {
@@ -111,7 +174,7 @@ class TransferRouter extends ChangeNotifier {
       _statusMessage = null;
       _clearCloudPeerStates();
     } else {
-      await _cloudRelay.start(snapshot);
+      await _cloudRelay.start(snapshot, settingsGeneration: snapshotGen);
     }
 
     notifyListeners();
@@ -145,14 +208,90 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
-  Future<void> updateSettings(AppSettings updated) async {
-    _settings = updated;
-    _peers.clear();
-    _inboundGuard.clear();
+  Future<void> updateSettings(
+    AppSettings updated, {
+    bool restartNetwork = true,
+  }) =>
+      _runSettingsOp(() => _updateSettingsUnlocked(updated, restartNetwork));
+
+  Future<void> _updateSettingsUnlocked(
+    AppSettings updated,
+    bool restartNetwork,
+  ) async {
+    if (_storageError != null) {
+      throw _storageError!;
+    }
     await _settingsStore.save(updated);
+
+    final prev = _settings;
+    final pairingChanged = prev.roomId != updated.roomId ||
+        prev.pairKey != updated.pairKey ||
+        prev.routePreference != updated.routePreference;
+
+    _settings = updated;
+    if (pairingChanged) {
+      _pairingGeneration++;
+      _peers.clear();
+    }
     notifyListeners();
-    await startServices();
+    if (restartNetwork) {
+      await startServices();
+    }
   }
+
+  Future<String> exportPairingInvite() async {
+    if (_storageError != null) {
+      throw _storageError!;
+    }
+    final s = _settings;
+    final pubKey = await _cipher.derivePublicKey(s.deviceSigningSeed);
+    return PairingInvite(
+      roomId: s.roomId,
+      pairKey: s.pairKey,
+      deviceId: s.deviceId,
+      publicKey: pubKey,
+      displayName: s.deviceName,
+      relayUrl: s.relayUrl,
+    ).encode();
+  }
+
+  Future<TrustedPeer> importPairingInvite(
+    String rawInvite, {
+    bool restartNetwork = true,
+  }) =>
+      _runSettingsOp(() async {
+        if (_storageError != null) {
+          throw _storageError!;
+        }
+        final invite = PairingInvite.decode(rawInvite);
+        if (invite.deviceId == _settings.deviceId) {
+          throw const FormatException('不能导入本机自己的配对邀请码');
+        }
+
+        final peer = TrustedPeer(
+          deviceId: invite.deviceId,
+          publicKey: invite.publicKey,
+          displayName: invite.displayName,
+        );
+
+        final sameGroup = invite.roomId == _settings.roomId &&
+            invite.pairKey == _settings.pairKey;
+        final updatedPeers = <String, TrustedPeer>{
+          if (sameGroup) ..._settings.trustedPeers,
+          peer.deviceId: peer,
+        };
+
+        final updated = _settings.copyWith(
+          roomId: invite.roomId,
+          pairKey: invite.pairKey,
+          relayUrl:
+              invite.relayUrl.isNotEmpty ? invite.relayUrl : _settings.relayUrl,
+          trustedPeers: Map.unmodifiable(updatedPeers),
+        );
+
+        await _updateSettingsUnlocked(updated, restartNetwork);
+        return peer;
+      });
 
   void clearHistory() {
     _history.clear();
@@ -160,12 +299,14 @@ class TransferRouter extends ChangeNotifier {
   }
 
   void _handleLanPeerDiscovered(PeerDevice lanPeer) {
+    final trusted = _settings.trustedPeers[lanPeer.deviceId];
+    final resolvedName = trusted?.displayName ?? lanPeer.deviceName;
     final existing = _peers[lanPeer.deviceId];
     if (existing == null) {
-      _peers[lanPeer.deviceId] = lanPeer;
+      _peers[lanPeer.deviceId] = lanPeer.copyWith(deviceName: resolvedName);
     } else {
       _peers[lanPeer.deviceId] = existing.copyWith(
-        deviceName: lanPeer.deviceName,
+        deviceName: resolvedName,
         platform: lanPeer.platform,
         lanAddress: lanPeer.lanAddress,
         lanPort: lanPeer.lanPort,
@@ -190,12 +331,14 @@ class TransferRouter extends ChangeNotifier {
     final onlineIds = <String>{};
     for (final peer in cloudPeers) {
       onlineIds.add(peer.deviceId);
+      final trusted = _settings.trustedPeers[peer.deviceId];
+      final resolvedName = trusted?.displayName ?? peer.deviceName;
       final existing = _peers[peer.deviceId];
       if (existing == null) {
-        _peers[peer.deviceId] = peer;
+        _peers[peer.deviceId] = peer.copyWith(deviceName: resolvedName);
       } else {
         _peers[peer.deviceId] = existing.copyWith(
-          deviceName: peer.deviceName,
+          deviceName: resolvedName,
           platform: peer.platform,
           cloudOnline: true,
         );
@@ -224,7 +367,11 @@ class TransferRouter extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _handleIncomingTransfer(TransferRecord record) async {
+  Future<void> _handleIncomingTransfer(
+    TransferRecord record,
+    int expectedGen,
+  ) async {
+    if (_disposed || expectedGen != _pairingGeneration) return;
     _appendHistory(record);
     if (_settings.autoCopyIncomingText && record.kind == TransferKind.text) {
       try {
@@ -246,11 +393,10 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
-  /// Send text to a specific peer or broadcast to all available peers.
-  ///
-  /// Snapshots settings and peers before async I/O, preserves original
-  /// whitespace, and falls back to cloud per undelivered peer.
   Future<String> sendText(String text, {PeerDevice? target}) async {
+    if (_storageError != null) {
+      return '存储异常：${_storageError!.message}';
+    }
     if (text.trim().isEmpty) {
       return '发送内容不能为空';
     }
@@ -260,6 +406,9 @@ class TransferRouter extends ChangeNotifier {
     final pref = snapshotSettings.routePreference;
 
     if (target != null) {
+      if (!snapshotSettings.trustedPeers.containsKey(target.deviceId)) {
+        return '设备 ${target.deviceName} 尚未完成双向配对认证，请在设置页导入其配对邀请码';
+      }
       return _sendToSinglePeer(
         snapshotSettings,
         text,
@@ -269,7 +418,13 @@ class TransferRouter extends ChangeNotifier {
       );
     }
 
-    final peerSnapshot = _peers.values.toList(growable: false);
+    final peerSnapshot = _peers.values
+        .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
+        .toList(growable: false);
+    if (peerSnapshot.isEmpty) {
+      return '未找到已配对的在线设备（请先在设置页双向导入配对邀请码）';
+    }
+
     final deliveredIds = <String>{};
     var lanSentCount = 0;
     var cloudSubmittedCount = 0;
@@ -328,7 +483,7 @@ class TransferRouter extends ChangeNotifier {
     if (cloudSubmittedCount > 0) {
       return '已通过云端加密中转提交给 $cloudSubmittedCount 台设备';
     }
-    return '未找到可用设备（请确认局域网同配对组或已连接云端中转）';
+    return '发送失败，请检查目标设备连接状态';
   }
 
   Future<String> _sendToSinglePeer(
@@ -408,6 +563,8 @@ class TransferRouter extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
+    _pairingGeneration++;
     unawaited(_lanDiscovery.stop());
     unawaited(_lanTransfer.stop());
     unawaited(_cloudRelay.stop());

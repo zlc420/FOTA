@@ -1,48 +1,63 @@
+import 'dart:async';
+
 import '../../core/config/app_config.dart';
 import '../../core/crypto/payload_cipher.dart';
 import '../../core/models/models.dart';
+import '../../core/storage/replay_store.dart';
 
 enum InboundStatus { accepted, duplicate, rejected }
 
 class InboundDecision {
   const InboundDecision._({
     required this.status,
+    this.transferId,
+    this.senderId,
     this.record,
     this.reason,
   });
 
-  const InboundDecision.accepted(TransferRecord record)
-      : this._(status: InboundStatus.accepted, record: record);
+  InboundDecision.accepted(TransferRecord record, {required String senderId})
+      : this._(
+          status: InboundStatus.accepted,
+          transferId: record.id,
+          senderId: senderId,
+          record: record,
+        );
 
-  const InboundDecision.duplicate(TransferRecord record)
-      : this._(status: InboundStatus.duplicate, record: record);
+  const InboundDecision.duplicate({
+    required String transferId,
+    required String senderId,
+  }) : this._(
+          status: InboundStatus.duplicate,
+          transferId: transferId,
+          senderId: senderId,
+        );
 
   const InboundDecision.rejected(String reason)
       : this._(status: InboundStatus.rejected, reason: reason);
 
   final InboundStatus status;
+  final String? transferId;
+  final String? senderId;
   final TransferRecord? record;
   final String? reason;
-}
-
-class _DedupEntry {
-  const _DedupEntry({required this.record, required this.expiresAt});
-
-  final TransferRecord record;
-  final DateTime expiresAt;
 }
 
 /// Shared inbound security gate for both LAN and Cloud channels.
 ///
 /// Enforces:
-/// 1. Protocol v2 only (rejects legacy or plaintext payloads)
-/// 2. Room, sender, and recipient checks
-/// 3. Timestamp freshness window (anti-replay)
-/// 4. AEAD decryption & AAD verification
-/// 5. Atomic deduplication whose retention exceeds the freshness window
+/// 1. Protocol v2 only, strict field bounds, no plaintext downgrade
+/// 2. Cloud outer `fromDeviceId` == inner `senderId` binding
+/// 3. Enrolled `TrustedPeer` lookup + Ed25519 signature verification
+/// 4. Timestamp freshness window (`±5 min`)
+/// 5. AES-256-GCM decryption with length-prefixed AAD
+/// 6. Serialized, persistent, metadata-only anti-replay commit partitioned by
+///    `(roomId, keyEpoch, senderId, transferId)` with generation re-check
+/// 7. Trusted peer displayName (never unauthenticated wire display name)
 class InboundTransferGuard {
   InboundTransferGuard({
     required this.cipher,
+    required this.replayStore,
     DateTime Function()? clock,
     Duration freshnessWindow = ProtocolConstants.messageFreshnessWindow,
     Duration dedupRetention = ProtocolConstants.dedupRetentionWindow,
@@ -52,23 +67,37 @@ class InboundTransferGuard {
         _dedupRetention = dedupRetention;
 
   final PayloadCipher cipher;
+  final ReplayStore replayStore;
   final DateTime Function() _clock;
   final Duration _freshnessWindow;
   final Duration _dedupRetention;
 
-  final Map<String, _DedupEntry> _seen = {};
+  Future<void> _serialLock = Future<void>.value();
+
+  Future<T> _runSerialized<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _serialLock = _serialLock.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
 
   Future<InboundDecision> verifyAndAccept({
     required Map<String, dynamic> message,
     required AppSettings settings,
     required TransportChannel channel,
+    String? authenticatedOuterSenderId,
+    bool Function()? isGenerationCurrent,
   }) async {
-    final version = (message['protocolVersion'] as num?)?.toInt();
-    if (version != ProtocolConstants.protocolVersion) {
+    final version = message['protocolVersion'];
+    if (version is! int || version != ProtocolConstants.protocolVersion) {
       return const InboundDecision.rejected('unsupported protocol version');
     }
 
-    // Plaintext downgrade is strictly forbidden.
     if (message['encrypted'] == false) {
       return const InboundDecision.rejected('plaintext payloads are forbidden');
     }
@@ -76,95 +105,139 @@ class InboundTransferGuard {
     final roomId = message['roomId'];
     final transferId = message['id'];
     final senderId = message['senderId'];
-    final senderName = message['senderName'];
     final recipientId = (message['recipientId'] as String?) ?? '';
     final kind = message['kind'];
-    final sentAtMs = (message['sentAtMs'] as num?)?.toInt();
+    final sentAtMs = message['sentAtMs'];
+    final signature = message['senderSignature'];
     final envelopeRaw = message['envelope'];
 
-    if (roomId is! String || roomId != settings.roomId) {
+    if (roomId is! String ||
+        !AppSettings.isValidIdentifier(roomId) ||
+        roomId != settings.roomId) {
       return const InboundDecision.rejected('room mismatch');
     }
-    if (transferId is! String || transferId.trim().isEmpty) {
-      return const InboundDecision.rejected('missing transfer id');
+    if (transferId is! String || !AppSettings.isValidIdentifier(transferId)) {
+      return const InboundDecision.rejected('invalid transfer id');
     }
     if (senderId is! String ||
-        senderId.trim().isEmpty ||
+        !AppSettings.isValidIdentifier(senderId) ||
         senderId == settings.deviceId) {
       return const InboundDecision.rejected('invalid sender');
     }
-    if (recipientId.isNotEmpty && recipientId != settings.deviceId) {
+    if (channel == TransportChannel.cloud) {
+      if (authenticatedOuterSenderId == null ||
+          authenticatedOuterSenderId != senderId) {
+        return const InboundDecision.rejected(
+          'cloud outer sender mismatch with inner sender',
+        );
+      }
+    }
+    if (recipientId.isNotEmpty &&
+        (!AppSettings.isValidIdentifier(recipientId) ||
+            recipientId != settings.deviceId)) {
       return const InboundDecision.rejected('recipient mismatch');
     }
-    if (kind != 'text') {
+    if (kind is! String || kind != 'text') {
       return const InboundDecision.rejected('unsupported transfer kind');
     }
-    if (sentAtMs == null) {
-      return const InboundDecision.rejected('missing timestamp');
+    if (sentAtMs is! int || sentAtMs <= 0) {
+      return const InboundDecision.rejected('invalid timestamp');
+    }
+    if (signature is! String || signature.isEmpty) {
+      return const InboundDecision.rejected('missing sender signature');
     }
     if (envelopeRaw is! Map<String, dynamic>) {
       return const InboundDecision.rejected('missing encrypted envelope');
     }
 
+    final trustedPeer = settings.trustedPeers[senderId];
+    if (trustedPeer == null) {
+      return const InboundDecision.rejected('sender device is not paired/trusted');
+    }
+
     final now = _clock();
     final sentAt = DateTime.fromMillisecondsSinceEpoch(sentAtMs, isUtc: true);
-    final skew = now.toUtc().difference(sentAt).abs();
-    if (skew > _freshnessWindow) {
+    if (now.toUtc().difference(sentAt).abs() > _freshnessWindow) {
       return const InboundDecision.rejected('message expired or clock skew too large');
     }
 
     final metadata = TransferAuthMetadata(
-      protocolVersion: version!,
+      protocolVersion: version,
       roomId: roomId,
       senderId: senderId,
       recipientId: recipientId,
       transferId: transferId,
-      kind: kind as String,
+      kind: kind,
       sentAtMs: sentAtMs,
     );
 
     final String plaintext;
+    final String keyEpoch;
     try {
       final envelope = EncryptedEnvelope.fromJson(envelopeRaw);
+      await cipher.verifyTransferSignature(
+        publicKey: trustedPeer.publicKey,
+        signature: signature,
+        metadata: metadata,
+        envelope: envelope,
+      );
       plaintext = await cipher.decryptText(
         envelope: envelope,
         pairKey: settings.pairKey,
         metadata: metadata,
       );
+      keyEpoch = await cipher.computeKeyEpoch(settings.pairKey);
     } on CipherAuthenticationException {
       return const InboundDecision.rejected('authentication failed');
     }
 
-    _evictExpired(now);
+    // Serialize check-and-commit across LAN & Cloud so concurrent arrivals of
+    // the same transferId never double-accept, and re-verify generation right
+    // before committing persistent replay state.
+    return _runSerialized(() async {
+      if (isGenerationCurrent != null && !isGenerationCurrent()) {
+        return const InboundDecision.rejected('stale configuration or channel');
+      }
 
-    final dedupKey = '$senderId:$transferId';
-    final existing = _seen[dedupKey];
-    if (existing != null) {
-      return InboundDecision.duplicate(existing.record);
-    }
+      final partitionKey = '$roomId|$keyEpoch|$senderId|$transferId';
+      final bool isFresh;
+      try {
+        isFresh = await replayStore.checkAndRecord(
+          partitionKey: partitionKey,
+          now: now,
+          retention: _dedupRetention,
+        );
+      } on ReplayCapacityExceededException {
+        return const InboundDecision.rejected('replay capacity exceeded');
+      } catch (_) {
+        return const InboundDecision.rejected('replay store unavailable');
+      }
 
-    final record = TransferRecord(
-      id: transferId,
-      direction: TransferDirection.received,
-      kind: TransferKind.text,
-      channel: channel,
-      peerName: (senderName is String && senderName.trim().isNotEmpty)
-          ? senderName
-          : senderId,
-      content: plaintext,
-      createdAt: now,
-    );
+      // Recheck generation AFTER awaiting async replay persistence so mid-await
+      // settings/channel switches never deliver a stale message to UI/clipboard.
+      if (isGenerationCurrent != null && !isGenerationCurrent()) {
+        return const InboundDecision.rejected(
+          'stale configuration after replay persistence',
+        );
+      }
 
-    _seen[dedupKey] = _DedupEntry(
-      record: record,
-      expiresAt: now.add(_dedupRetention),
-    );
-    return InboundDecision.accepted(record);
+      if (!isFresh) {
+        return InboundDecision.duplicate(
+          transferId: transferId,
+          senderId: senderId,
+        );
+      }
+
+      final record = TransferRecord(
+        id: transferId,
+        direction: TransferDirection.received,
+        kind: TransferKind.text,
+        channel: channel,
+        peerName: trustedPeer.displayName,
+        content: plaintext,
+        createdAt: now,
+      );
+      return InboundDecision.accepted(record, senderId: senderId);
+    });
   }
-
-  void _evictExpired(DateTime now) {
-    _seen.removeWhere((_, entry) => !entry.expiresAt.isAfter(now));
-  }
-
-  void clear() => _seen.clear();
 }

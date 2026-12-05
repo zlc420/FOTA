@@ -1,13 +1,15 @@
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fota_app/app.dart';
+import 'package:fota_app/core/storage/replay_store.dart';
 import 'package:fota_app/core/storage/settings_store.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
 
 void main() {
-  testWidgets('FotaApp renders home, history, and settings tabs', (tester) async {
+  testWidgets('FotaApp renders home, history, and structured pairing settings', (tester) async {
     final router = TransferRouter(
       settingsStore: InMemorySettingsStore(),
+      replayStore: InMemoryReplayStore(),
       autoStart: false,
     );
     addTearDown(router.dispose);
@@ -22,7 +24,7 @@ void main() {
 
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
-    expect(find.text('复制配对组与密钥'), findsOneWidget);
+    expect(find.text('复制配对邀请码'), findsOneWidget);
     await tester.drag(find.byType(ListView), const Offset(0, -300));
     await tester.pumpAndSettle();
     expect(find.text('保存并应用'), findsOneWidget);
