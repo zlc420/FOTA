@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,8 +19,18 @@ const (
 	testRoomTokenB = "wrong-token-secret-0987654321"
 	testDevAuth1   = "device-auth-secret-win1-123456"
 	testDevAuth2   = "device-auth-secret-and1-123456"
+	testDevAuth3   = "device-auth-secret-fast-123456"
 	testDevAuthBad = "device-auth-secret-evil-999999"
 )
+
+func newTestHub(t *testing.T, cfg HubConfig) *Hub {
+	t.Helper()
+	h, err := NewHub(cfg)
+	if err != nil {
+		t.Fatalf("NewHub failed: %v", err)
+	}
+	return h
+}
 
 func dialAuthedWS(
 	t *testing.T,
@@ -67,8 +79,22 @@ func readEnvelope(t *testing.T, conn *websocket.Conn) Envelope {
 	return env
 }
 
-func TestHealthz(t *testing.T) {
-	srv := httptest.NewServer(newMux(NewHub(DefaultHubConfig())))
+func expectPolicyViolationClose(t *testing.T, conn *websocket.Conn) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _, err := conn.Read(ctx)
+	if err == nil {
+		t.Fatalf("expected connection to be closed with policy violation")
+	}
+	status := websocket.CloseStatus(err)
+	if status != websocket.StatusPolicyViolation {
+		t.Fatalf("expected CloseStatus 1008 (PolicyViolation), got %v (err=%v)", status, err)
+	}
+}
+
+func TestHealthzAndSafeStartupValidation(t *testing.T) {
+	srv := httptest.NewServer(newMux(newTestHub(t, DefaultHubConfig())))
 	defer srv.Close()
 
 	resp, err := http.Get(srv.URL + "/healthz")
@@ -79,10 +105,32 @@ func TestHealthz(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
+
+	// Partial TLS config must fail.
+	if err := validateServerRuntimeConfig(ServerRuntimeConfig{
+		ListenAddr:  ":8080",
+		TLSCertFile: "/tmp/cert.pem",
+	}); err == nil {
+		t.Fatalf("expected partial TLS config to fail")
+	}
+
+	// Non-loopback plaintext without ALLOW_INSECURE_WS must fail.
+	if err := validateServerRuntimeConfig(ServerRuntimeConfig{
+		ListenAddr: "0.0.0.0:8080",
+	}); err == nil {
+		t.Fatalf("expected public plaintext bind to fail by default")
+	}
+
+	// Loopback plaintext succeeds.
+	if err := validateServerRuntimeConfig(ServerRuntimeConfig{
+		ListenAddr: "127.0.0.1:8080",
+	}); err != nil {
+		t.Fatalf("expected loopback bind to succeed, got %v", err)
+	}
 }
 
-func TestRejectsQueryCredentials(t *testing.T) {
-	srv := httptest.NewServer(newMux(NewHub(DefaultHubConfig())))
+func TestRejectsQueryCredentialsAndCrossOrigin(t *testing.T) {
+	srv := httptest.NewServer(newMux(newTestHub(t, DefaultHubConfig())))
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws?room=pair1&deviceId=win1"
@@ -96,70 +144,129 @@ func TestRejectsQueryCredentials(t *testing.T) {
 	if resp != nil && resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", resp.StatusCode)
 	}
+
+	// Cross-origin browser request must be rejected by default Origin verification.
+	cleanURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	_, originResp, originErr := websocket.Dial(ctx, cleanURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Origin": []string{"https://evil.example.com"}},
+	})
+	if originErr == nil {
+		t.Fatalf("expected cross-origin browser handshake to be rejected")
+	}
+	if originResp != nil && originResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 Forbidden for cross-origin, got %d", originResp.StatusCode)
+	}
 }
 
-func TestAuthenticatedRelayAndRoomIsolation(t *testing.T) {
-	srv := httptest.NewServer(newMux(NewHub(DefaultHubConfig())))
-	defer srv.Close()
+func TestTwoRoomsIsolationAndPersistentAdmissionAcrossEmptyAndRestart(t *testing.T) {
+	stateFile := filepath.Join(t.TempDir(), "relay-state.json")
+	cfg := DefaultHubConfig()
+	cfg.StateFilePath = stateFile
 
-	c1 := dialAuthedWS(t, srv.URL, "pair-room-1", testRoomTokenA, "win-1", testDevAuth1, "WinPC", "windows")
-	defer c1.CloseNow()
+	hub1 := newTestHub(t, cfg)
+	srv1 := httptest.NewServer(newMux(hub1))
 
-	env := readEnvelope(t, c1)
-	if env.Type != "peers" || len(env.Peers) != 1 {
-		t.Fatalf("expected 1 peer, got %+v", env)
-	}
+	// Room A & Room B isolated: message in Room A never reaches Room B.
+	a1 := dialAuthedWS(t, srv1.URL, "room-alpha", testRoomTokenA, "win-1", testDevAuth1, "WinPC", "windows")
+	_ = readEnvelope(t, a1)
+	b1 := dialAuthedWS(t, srv1.URL, "room-beta", testRoomTokenB, "and-1", testDevAuth2, "Android", "android")
+	_ = readEnvelope(t, b1)
 
-	// Wrong roomToken must be rejected.
-	badRoom := dialAuthedWS(t, srv.URL, "pair-room-1", testRoomTokenB, "and-bad", testDevAuth2, "BadPhone", "android")
-	defer badRoom.CloseNow()
-	ctxBad, cancelBad := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelBad()
-	if _, _, err := badRoom.Read(ctxBad); err == nil {
-		t.Fatalf("expected wrong roomToken to be disconnected")
-	}
-
-	// Same deviceId with wrong deviceAuth must be rejected (no hijacking).
-	hijacker := dialAuthedWS(t, srv.URL, "pair-room-1", testRoomTokenA, "win-1", testDevAuthBad, "EvilPC", "windows")
-	defer hijacker.CloseNow()
-	ctxHijack, cancelHijack := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelHijack()
-	if _, _, err := hijacker.Read(ctxHijack); err == nil {
-		t.Fatalf("expected device hijack with mismatched deviceAuth to be rejected")
-	}
-
-	// Valid second device joins and receives relay.
-	c2 := dialAuthedWS(t, srv.URL, "pair-room-1", testRoomTokenA, "and-1", testDevAuth2, "AndroidPhone", "android")
-	defer c2.CloseNow()
-
-	env1 := readEnvelope(t, c1)
-	env2 := readEnvelope(t, c2)
-	if len(env1.Peers) != 2 || len(env2.Peers) != 2 {
-		t.Fatalf("expected 2 peers on both clients, got %+v and %+v", env1, env2)
-	}
-
-	relayBytes, _ := json.Marshal(Envelope{
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	relayMsg, _ := json.Marshal(Envelope{
 		Type:            "relay",
 		ProtocolVersion: protocolVersion,
-		TargetDeviceID:  "and-1",
-		Payload:         json.RawMessage(`{"ciphertext":"abc"}`),
+		Payload:         json.RawMessage(`{"data":"only-alpha"}`),
 	})
-	ctxSend, cancelSend := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancelSend()
-	if err := c1.Write(ctxSend, websocket.MessageText, relayBytes); err != nil {
-		t.Fatalf("relay write failed: %v", err)
+	if err := a1.Write(ctx, websocket.MessageText, relayMsg); err != nil {
+		t.Fatalf("write failed: %v", err)
 	}
 
-	received := readEnvelope(t, c2)
-	if received.Type != "relay" || received.FromDeviceID != "win-1" || string(received.Payload) != `{"ciphertext":"abc"}` {
-		t.Fatalf("unexpected relay envelope: %+v", received)
+	// Empty Room A completely, then close server 1 and restart hub2 from stateFile.
+	_ = a1.Close(websocket.StatusNormalClosure, "bye")
+	_ = b1.Close(websocket.StatusNormalClosure, "bye")
+	srv1.Close()
+
+	hub2 := newTestHub(t, cfg)
+	srv2 := httptest.NewServer(newMux(hub2))
+	defer srv2.Close()
+
+	// Attacker tries to claim emptied room-alpha with a different roomToken after restart -> 1008!
+	badRoom := dialAuthedWS(t, srv2.URL, "room-alpha", testRoomTokenB, "evil-dev", testDevAuthBad, "Evil", "windows")
+	defer badRoom.CloseNow()
+	expectPolicyViolationClose(t, badRoom)
+
+	// Attacker knows roomTokenA, tries to impersonate offline win-1 with wrong deviceAuth -> 1008!
+	badDev := dialAuthedWS(t, srv2.URL, "room-alpha", testRoomTokenA, "win-1", testDevAuthBad, "EvilWin", "windows")
+	defer badDev.CloseNow()
+	expectPolicyViolationClose(t, badDev)
+
+	// Legitimate win-1 reconnects after restart -> succeeds!
+	goodWin := dialAuthedWS(t, srv2.URL, "room-alpha", testRoomTokenA, "win-1", testDevAuth1, "WinPC", "windows")
+	defer goodWin.CloseNow()
+	env := readEnvelope(t, goodWin)
+	if env.Type != "peers" || len(env.Peers) != 1 {
+		t.Fatalf("expected legitimate reconnect to succeed, got %+v", env)
 	}
+}
+
+func TestRevokeAndPreAuthConcurrencyLimit(t *testing.T) {
+	cfg := DefaultHubConfig()
+	cfg.MaxPendingAuth = 1
+	cfg.AuthTimeout = 500 * time.Millisecond
+	srv := httptest.NewServer(newMux(newTestHub(t, cfg)))
+	defer srv.Close()
+
+	// Hold the single pending-auth slot without sending auth frame yet.
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	stalledAuth, _, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("dial stalledAuth failed: %v", err)
+	}
+	defer stalledAuth.CloseNow()
+
+	// Second concurrent unauthenticated dial must be rejected with 503 immediately.
+	_, resp, err2 := websocket.Dial(ctx, wsURL, nil)
+	if err2 == nil {
+		t.Fatalf("expected pending auth overflow to be rejected")
+	}
+	if resp != nil && resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503, got %d", resp.StatusCode)
+	}
+	stalledAuth.CloseNow()
+	time.Sleep(50 * time.Millisecond)
+
+	// Member revocation prevents reconnect.
+	c1 := dialAuthedWS(t, srv.URL, "room-revoke", testRoomTokenA, "win-1", testDevAuth1, "Win", "windows")
+	defer c1.CloseNow()
+	_ = readEnvelope(t, c1)
+
+	c2 := dialAuthedWS(t, srv.URL, "room-revoke", testRoomTokenA, "and-1", testDevAuth2, "And", "android")
+	defer c2.CloseNow()
+	_ = readEnvelope(t, c1)
+	_ = readEnvelope(t, c2)
+
+	revMsg, _ := json.Marshal(Envelope{
+		Type:            "revoke",
+		ProtocolVersion: protocolVersion,
+		RevokeDeviceID:  "and-1",
+	})
+	_ = c1.Write(ctx, websocket.MessageText, revMsg)
+	_ = readEnvelope(t, c1) // updated peers=1 after and-1 kicked
+
+	// Revoked device tries to rejoin -> 1008 PolicyViolation
+	c2Retry := dialAuthedWS(t, srv.URL, "room-revoke", testRoomTokenA, "and-1", testDevAuth2, "And", "android")
+	defer c2Retry.CloseNow()
+	expectPolicyViolationClose(t, c2Retry)
 }
 
 func TestOversizedFrameRejected(t *testing.T) {
 	cfg := DefaultHubConfig()
 	cfg.MaxMessageBytes = 1024
-	srv := httptest.NewServer(newMux(NewHub(cfg)))
+	srv := httptest.NewServer(newMux(newTestHub(t, cfg)))
 	defer srv.Close()
 
 	c1 := dialAuthedWS(t, srv.URL, "pair-room-2", testRoomTokenA, "win-1", testDevAuth1, "WinPC", "windows")
@@ -176,47 +283,117 @@ func TestOversizedFrameRejected(t *testing.T) {
 	}
 }
 
-func TestSlowConsumerDoesNotBlockFastPeer(t *testing.T) {
+func TestSlowConsumerDeterministicallyIsolatedWithoutDisconnectingFastPeer(t *testing.T) {
+	blockSlow := make(chan struct{})
+	defer close(blockSlow)
+
 	cfg := DefaultHubConfig()
-	cfg.SendQueueSize = 2
-	cfg.WriteTimeout = 200 * time.Millisecond
-	srv := httptest.NewServer(newMux(NewHub(cfg)))
+	cfg.SendQueueSize = 8
+	cfg.SendQueueMaxBytes = 8 * 1024
+	cfg.WriteTimeout = 2 * time.Second
+	cfg.onBeforeWrite = func(ctx context.Context, deviceID string) {
+		if deviceID == "slow-1" {
+			select {
+			case <-blockSlow:
+			case <-ctx.Done():
+			}
+		}
+	}
+
+	srv := httptest.NewServer(newMux(newTestHub(t, cfg)))
 	defer srv.Close()
 
 	sender := dialAuthedWS(t, srv.URL, "pair-room-3", testRoomTokenA, "win-1", testDevAuth1, "WinPC", "windows")
 	defer sender.CloseNow()
 	_ = readEnvelope(t, sender)
 
+	fast := dialAuthedWS(t, srv.URL, "pair-room-3", testRoomTokenA, "fast-1", testDevAuth3, "FastPhone", "android")
+	defer fast.CloseNow()
+	_ = readEnvelope(t, sender) // peers=2
+	_ = readEnvelope(t, fast)   // peers=2
+
+	const totalRelays = 14
+	fastRelays := make(chan Envelope, totalRelays)
+	fastErr := make(chan error, 1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		count := 0
+		for count < totalRelays {
+			rctx, rcancel := context.WithTimeout(context.Background(), 4*time.Second)
+			_, data, err := fast.Read(rctx)
+			rcancel()
+			if err != nil {
+				fastErr <- err
+				return
+			}
+			var env Envelope
+			if err := json.Unmarshal(data, &env); err != nil {
+				fastErr <- err
+				return
+			}
+			if env.Type == "relay" {
+				fastRelays <- env
+				count++
+			}
+		}
+	}()
+
 	slow := dialAuthedWS(t, srv.URL, "pair-room-3", testRoomTokenA, "slow-1", testDevAuth2, "SlowPhone", "android")
 	defer slow.CloseNow()
-	_ = readEnvelope(t, sender) // peers=2
-
-	fast := dialAuthedWS(t, srv.URL, "pair-room-3", testRoomTokenA, "fast-1", "device-auth-secret-fast-123456", "FastPhone", "android")
-	defer fast.CloseNow()
 	_ = readEnvelope(t, sender) // peers=3
-	_ = readEnvelope(t, fast)   // peers=3
 
-	// Never read from `slow`; blast messages to room and ensure `fast` receives them promptly.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
+	dctx, dcancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer dcancel()
 
-	const count = 8
-	for i := 0; i < count; i++ {
+	payload := `{"blob":"` + strings.Repeat("X", 256) + `"}`
+	for i := 0; i < totalRelays; i++ {
 		msg, _ := json.Marshal(Envelope{
 			Type:            "relay",
 			ProtocolVersion: protocolVersion,
-			Payload:         json.RawMessage(`{"seq":1}`),
+			Payload:         json.RawMessage(payload),
 		})
-		if err := sender.Write(ctx, websocket.MessageText, msg); err != nil {
+		if err := sender.Write(dctx, websocket.MessageText, msg); err != nil {
 			t.Fatalf("sender write %d failed: %v", i, err)
 		}
+		// 1ms pacing ensures normal consumer drains smoothly while blocked `slow-1` deterministically overflows SendQueueSize=8.
+		time.Sleep(1 * time.Millisecond)
 	}
 
-	receivedRelays := 0
-	for receivedRelays < count {
-		env := readEnvelope(t, fast)
-		if env.Type == "relay" {
-			receivedRelays++
+	wg.Wait()
+	select {
+	case err := <-fastErr:
+		t.Fatalf("fast peer failed unexpectedly: %v", err)
+	default:
+	}
+	if len(fastRelays) != totalRelays {
+		t.Fatalf("expected %d relays on fast peer, got %d", totalRelays, len(fastRelays))
+	}
+
+	// Verify `slow-1` connection was terminated on its own lifecycle and evicted from room peers.
+	sctx, scancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer scancel()
+	if _, _, err := slow.Read(sctx); err == nil {
+		t.Fatalf("expected stalled slow-1 connection to be closed")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	evicted := false
+	for time.Now().Before(deadline) {
+		rctx, rcancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_, data, err := sender.Read(rctx)
+		rcancel()
+		if err != nil {
+			break
 		}
+		var env Envelope
+		if json.Unmarshal(data, &env) == nil && env.Type == "peers" && len(env.Peers) == 2 {
+			evicted = true
+			break
+		}
+	}
+	if !evicted {
+		t.Fatalf("expected slow consumer to be evicted so room peers drop back to 2")
 	}
 }

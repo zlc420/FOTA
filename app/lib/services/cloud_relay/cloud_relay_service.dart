@@ -12,7 +12,47 @@ typedef CloudPeersCallback = void Function(List<PeerDevice> peers);
 typedef CloudIncomingCallback = FutureOr<void> Function(TransferRecord record);
 typedef CloudStatusCallback = void Function(bool connected, String? error);
 
-/// WebSocket cloud relay client with WSS enforcement, post-upgrade auth, and AEAD.
+/// Wraps [HttpClient] so WebSocket upgrade requests NEVER follow HTTP redirects.
+class _NoRedirectHttpClient implements HttpClient {
+  _NoRedirectHttpClient(this._inner);
+
+  final HttpClient _inner;
+
+  Future<HttpClientRequest> _disableRedirects(
+    Future<HttpClientRequest> futureReq,
+  ) async {
+    final req = await futureReq;
+    req.followRedirects = false;
+    req.maxRedirects = 0;
+    return req;
+  }
+
+  @override
+  Future<HttpClientRequest> openUrl(String method, Uri url) =>
+      _disableRedirects(_inner.openUrl(method, url));
+
+  @override
+  Future<HttpClientRequest> open(
+    String method,
+    String host,
+    int port,
+    String path,
+  ) =>
+      _disableRedirects(_inner.open(method, host, port, path));
+
+  @override
+  Future<HttpClientRequest> getUrl(Uri url) =>
+      _disableRedirects(_inner.getUrl(url));
+
+  @override
+  void close({bool force = false}) => _inner.close(force: force);
+
+  @override
+  dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
+}
+
+/// WebSocket cloud relay client with WSS enforcement, redirect prohibition,
+/// post-upgrade auth, outer-to-inner sender binding, and bounded payload size.
 class CloudRelayService {
   CloudRelayService({
     required this.cipher,
@@ -20,6 +60,8 @@ class CloudRelayService {
     required this.onPeersUpdated,
     required this.onIncomingTransfer,
     required this.onStatusChanged,
+    this.isGenerationCurrent,
+    this.httpClientFactory,
   });
 
   final PayloadCipher cipher;
@@ -27,8 +69,11 @@ class CloudRelayService {
   final CloudPeersCallback onPeersUpdated;
   final CloudIncomingCallback onIncomingTransfer;
   final CloudStatusCallback onStatusChanged;
+  final bool Function()? isGenerationCurrent;
+  final HttpClient Function()? httpClientFactory;
 
   WebSocket? _socket;
+  HttpClient? _activeHttpClient;
   StreamSubscription<dynamic>? _sub;
   Timer? _reconnectTimer;
   AppSettings? _settings;
@@ -62,6 +107,11 @@ class CloudRelayService {
     }
 
     WebSocket? ws;
+    final rawHttpClient =
+        (httpClientFactory != null ? httpClientFactory!() : HttpClient())
+          ..connectionTimeout = const Duration(seconds: 5);
+    final noRedirectClient = _NoRedirectHttpClient(rawHttpClient);
+
     try {
       final roomToken = await cipher.deriveRelayRoomToken(
         pairKey: settings.pairKey,
@@ -72,12 +122,19 @@ class CloudRelayService {
         roomId: settings.roomId,
         deviceId: settings.deviceId,
       );
+      final publicKey = await cipher.derivePublicKey(
+        settings.deviceSigningSeed,
+      );
 
-      ws = await WebSocket.connect(validation.uri!.toString())
-          .timeout(const Duration(seconds: 5));
+      ws = await WebSocket.connect(
+        validation.uri!.toString(),
+        customClient: noRedirectClient,
+        maxPayloadLength: ProtocolConstants.maxWsPayloadBytes,
+      ).timeout(const Duration(seconds: 5));
 
       if (_disposed || gen != _connectGen) {
         await ws.close();
+        rawHttpClient.close(force: true);
         return;
       }
 
@@ -89,30 +146,41 @@ class CloudRelayService {
         'roomToken': roomToken,
         'deviceId': settings.deviceId,
         'deviceAuth': deviceAuth,
+        'publicKey': publicKey,
         'deviceName': settings.deviceName,
         'platform': PlatformAdapter.currentPlatform.wireName,
       }));
 
       _socket = ws;
+      _activeHttpClient = rawHttpClient;
       _connected = true;
       onStatusChanged(true, null);
 
       _sub = ws.listen(
-        (raw) => _handleMessage(raw, gen),
+        (raw) => _handleMessage(raw, gen, settings),
         onError: (Object _) => _handleDisconnect(gen, '云端中转连接异常'),
         onDone: () => _handleDisconnect(gen, null),
       );
     } catch (_) {
       await ws?.close();
+      rawHttpClient.close(force: true);
       if (gen == _connectGen) {
         _handleDisconnect(gen, '未连接到云端中转服务（局域网直连仍可用）');
       }
     }
   }
 
-  Future<void> _handleMessage(dynamic raw, int gen) async {
-    final settings = _settings;
-    if (gen != _connectGen || settings == null || raw is! String) return;
+  Future<void> _handleMessage(
+    dynamic raw,
+    int gen,
+    AppSettings connSettings,
+  ) async {
+    if (gen != _connectGen || _settings != connSettings || raw is! String) {
+      return;
+    }
+    if (raw.length > ProtocolConstants.maxWsPayloadBytes) {
+      return;
+    }
 
     try {
       final map = jsonDecode(raw);
@@ -125,11 +193,14 @@ class CloudRelayService {
         for (final item in rawPeers) {
           if (item is! Map<String, dynamic>) continue;
           final id = item['deviceId'] as String?;
-          if (id == null || id.isEmpty || id == settings.deviceId) continue;
+          if (id == null || id.isEmpty || id == connSettings.deviceId) continue;
+          final trusted = connSettings.trustedPeers[id];
           peers.add(
             PeerDevice(
               deviceId: id,
-              deviceName: (item['deviceName'] as String?) ?? id,
+              deviceName: trusted?.displayName ??
+                  (item['deviceName'] as String?) ??
+                  id,
               platform: DevicePlatform.fromWire(item['platform'] as String?),
               cloudOnline: true,
             ),
@@ -140,13 +211,20 @@ class CloudRelayService {
       }
 
       if (type == 'relay') {
+        final outerFromDeviceId = map['fromDeviceId'] as String?;
         final payload = map['payload'];
         if (payload is! Map<String, dynamic>) return;
 
+        final genCheck = isGenerationCurrent;
         final decision = await inboundGuard.verifyAndAccept(
           message: payload,
-          settings: settings,
+          settings: connSettings,
           channel: TransportChannel.cloud,
+          authenticatedOuterSenderId: outerFromDeviceId,
+          isGenerationCurrent: () =>
+              gen == _connectGen &&
+              _settings == connSettings &&
+              (genCheck == null || genCheck()),
         );
         if (decision.status == InboundStatus.accepted &&
             decision.record != null) {
@@ -162,19 +240,19 @@ class CloudRelayService {
     required AppSettings settings,
     required String transferId,
     required String text,
-    String? targetDeviceId,
+    required String targetDeviceId,
   }) async {
     final ws = _socket;
     if (!_connected || ws == null) return false;
+    if (!settings.trustedPeers.containsKey(targetDeviceId)) return false;
 
     try {
-      final recipientId = targetDeviceId ?? '';
       final sentAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
       final metadata = TransferAuthMetadata(
         protocolVersion: ProtocolConstants.protocolVersion,
         roomId: settings.roomId,
         senderId: settings.deviceId,
-        recipientId: recipientId,
+        recipientId: targetDeviceId,
         transferId: transferId,
         kind: 'text',
         sentAtMs: sentAtMs,
@@ -184,22 +262,27 @@ class CloudRelayService {
         pairKey: settings.pairKey,
         metadata: metadata,
       );
+      final senderSignature = await cipher.signTransfer(
+        signingSeed: settings.deviceSigningSeed,
+        metadata: metadata,
+        envelope: envelope,
+      );
 
       final frame = jsonEncode({
         'type': 'relay',
         'protocolVersion': ProtocolConstants.protocolVersion,
         'roomId': settings.roomId,
-        'targetDeviceId': recipientId,
+        'targetDeviceId': targetDeviceId,
         'payload': {
           'protocolVersion': ProtocolConstants.protocolVersion,
           'id': transferId,
           'roomId': settings.roomId,
           'senderId': settings.deviceId,
-          'senderName': settings.deviceName,
           'senderPlatform': PlatformAdapter.currentPlatform.wireName,
-          'recipientId': recipientId,
+          'recipientId': targetDeviceId,
           'kind': 'text',
           'sentAtMs': sentAtMs,
+          'senderSignature': senderSignature,
           'envelope': envelope.toJson(),
         },
       });
@@ -216,10 +299,13 @@ class CloudRelayService {
     _connected = false;
     final sub = _sub;
     final sock = _socket;
+    final hc = _activeHttpClient;
     _sub = null;
     _socket = null;
+    _activeHttpClient = null;
     unawaited(sub?.cancel());
     unawaited(sock?.close());
+    hc?.close(force: true);
 
     onPeersUpdated(const []);
     onStatusChanged(false, error);
@@ -239,11 +325,14 @@ class CloudRelayService {
     _reconnectTimer = null;
     final sub = _sub;
     final sock = _socket;
+    final hc = _activeHttpClient;
     _sub = null;
     _socket = null;
+    _activeHttpClient = null;
     _connected = false;
     await sub?.cancel();
     await sock?.close();
+    hc?.close(force: true);
   }
 
   Future<void> stop() async {

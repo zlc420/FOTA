@@ -64,7 +64,9 @@ gradle.taskGraph.whenReady {
     val buildingRelease = allTasks.any {
         it.name.contains("Release", ignoreCase = true) &&
             (it.name.contains("assemble", ignoreCase = true) ||
-                it.name.contains("bundle", ignoreCase = true))
+                it.name.contains("bundle", ignoreCase = true) ||
+                it.name.contains("package", ignoreCase = true) ||
+                it.name.contains("Signing", ignoreCase = true))
     }
     if (buildingRelease && !hasReleaseKeystore) {
         error(

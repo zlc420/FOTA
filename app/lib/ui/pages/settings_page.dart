@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/config/app_config.dart';
+import '../../core/storage/settings_store.dart';
 import '../../services/router/transfer_router.dart';
 
 class SettingsPage extends StatefulWidget {
@@ -15,9 +16,8 @@ class SettingsPage extends StatefulWidget {
 
 class _SettingsPageState extends State<SettingsPage> {
   late final TextEditingController _deviceNameController;
-  late final TextEditingController _roomIdController;
-  late final TextEditingController _pairKeyController;
   late final TextEditingController _relayUrlController;
+  final TextEditingController _inviteInputController = TextEditingController();
   late TransferRoutePreference _routePreference;
   late bool _autoCopy;
 
@@ -26,8 +26,6 @@ class _SettingsPageState extends State<SettingsPage> {
     super.initState();
     final s = widget.router.settings;
     _deviceNameController = TextEditingController(text: s.deviceName);
-    _roomIdController = TextEditingController(text: s.roomId);
-    _pairKeyController = TextEditingController(text: s.pairKey);
     _relayUrlController = TextEditingController(text: s.relayUrl);
     _routePreference = s.routePreference;
     _autoCopy = s.autoCopyIncomingText;
@@ -36,28 +34,18 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void dispose() {
     _deviceNameController.dispose();
-    _roomIdController.dispose();
-    _pairKeyController.dispose();
     _relayUrlController.dispose();
+    _inviteInputController.dispose();
     super.dispose();
   }
 
   Future<void> _save() async {
     final deviceName = _deviceNameController.text.trim();
-    final roomId = _roomIdController.text.trim();
-    final pairKey = _pairKeyController.text.trim();
     final relayUrl = _relayUrlController.text.trim();
 
-    if (deviceName.isEmpty) {
-      _showSnack('设备名称不能为空');
-      return;
-    }
-    if (roomId.length < 4) {
-      _showSnack('配对组名称至少需要 4 个字符');
-      return;
-    }
-    if (pairKey.length < 12) {
-      _showSnack('端到端配对密钥至少需要 12 个字符（建议使用随机高熵密钥）');
+    if (deviceName.isEmpty ||
+        deviceName.length > ProtocolConstants.maxDisplayNameLength) {
+      _showSnack('设备名称长度需在 1~64 字符之间');
       return;
     }
     if (relayUrl.isNotEmpty) {
@@ -70,34 +58,128 @@ class _SettingsPageState extends State<SettingsPage> {
 
     final updated = widget.router.settings.copyWith(
       deviceName: deviceName,
-      roomId: roomId,
-      pairKey: pairKey,
       relayUrl: relayUrl,
       routePreference: _routePreference,
       autoCopyIncomingText: _autoCopy,
     );
-    await widget.router.updateSettings(updated);
-    if (!mounted) return;
-    _showSnack('配置已加密保存并重新连接通道');
+
+    try {
+      await widget.router.updateSettings(updated);
+      if (!mounted) return;
+      _showSnack('配置已加密保存并重新连接通道');
+    } on SettingsStorageException catch (e) {
+      if (!mounted) return;
+      _showSnack('保存失败：${e.message}');
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('保存失败：$e');
+    }
+  }
+
+  Future<void> _copyInvite() async {
+    try {
+      final invite = await widget.router.exportPairingInvite();
+      await Clipboard.setData(ClipboardData(text: invite));
+      if (!mounted) return;
+      _showSnack('已复制配对邀请码（含 256 位随机密钥与本机公钥），请发送给对端设备导入');
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('导出配对邀请码失败：$e');
+    }
+  }
+
+  Future<void> _importInvite() async {
+    final raw = _inviteInputController.text.trim();
+    if (raw.isEmpty) {
+      _showSnack('请先粘贴对端导出的 fota2: 配对邀请码');
+      return;
+    }
+    try {
+      final peer = await widget.router.importPairingInvite(raw);
+      if (!mounted) return;
+      _inviteInputController.clear();
+      _relayUrlController.text = widget.router.settings.relayUrl;
+      setState(() {});
+      _showSnack('配对成功：已信任设备「${peer.displayName}」');
+    } on FormatException catch (e) {
+      if (!mounted) return;
+      _showSnack(e.message);
+    } on SettingsStorageException catch (e) {
+      if (!mounted) return;
+      _showSnack('配对保存失败：${e.message}');
+    } catch (e) {
+      if (!mounted) return;
+      _showSnack('配对失败：$e');
+    }
+  }
+
+  Future<void> _rotateNewGroup() async {
+    final updated = widget.router.settings.copyWith(
+      roomId: AppSettings.generateRoomId(),
+      pairKey: AppSettings.generatePairKey(),
+      trustedPeers: const <String, TrustedPeer>{},
+    );
+    try {
+      await widget.router.updateSettings(updated);
+      if (!mounted) return;
+      setState(() {});
+      _showSnack('已生成全新配对组与 256 位随机密钥，请重新导出邀请码配对');
+    } on SettingsStorageException catch (e) {
+      if (!mounted) return;
+      _showSnack('轮换密钥失败：${e.message}');
+    }
   }
 
   void _showSnack(String msg) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
-  Future<void> _copyPairingInfo() async {
-    final text =
-        'roomId=${_roomIdController.text.trim()}\npairKey=${_pairKeyController.text.trim()}';
-    await Clipboard.setData(ClipboardData(text: text));
-    if (!mounted) return;
-    _showSnack('已复制配对组与密钥，请通过可信渠道粘贴到另一台设备');
-  }
-
   @override
   Widget build(BuildContext context) {
+    final s = widget.router.settings;
+    final storageErr = widget.router.storageError;
+    final trustedPeers = s.trustedPeers.values.toList(growable: false);
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
+        if (storageErr != null) ...[
+          Card(
+            color: Theme.of(context).colorScheme.errorContainer,
+            child: Padding(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    storageErr.message,
+                    style: TextStyle(
+                      color: Theme.of(context).colorScheme.onErrorContainer,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      FilledButton.tonal(
+                        onPressed: () => widget.router.initialize(),
+                        child: const Text('重试读取'),
+                      ),
+                      if (storageErr.kind ==
+                          StorageFailureKind.credentialsMissing)
+                        OutlinedButton(
+                          onPressed: () =>
+                              widget.router.resetCredentialsAndStart(),
+                          child: const Text('显式重置本机凭据'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+        ],
         TextField(
           controller: _deviceNameController,
           decoration: const InputDecoration(
@@ -106,41 +188,72 @@ class _SettingsPageState extends State<SettingsPage> {
           ),
         ),
         const SizedBox(height: 12),
-        TextField(
-          controller: _roomIdController,
-          decoration: const InputDecoration(
-            labelText: '配对组名称（至少 4 字符）',
-            border: OutlineInputBorder(),
-          ),
-        ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: _pairKeyController,
-          obscureText: true,
-          decoration: InputDecoration(
-            labelText: '端到端配对密钥（AES-256-GCM，至少 12 字符）',
-            border: const OutlineInputBorder(),
-            suffixIcon: IconButton(
-              tooltip: '生成高熵随机密钥',
-              icon: const Icon(Icons.vpn_key),
-              onPressed: () {
-                setState(() {
-                  _pairKeyController.text = AppSettings.generatePairKey();
-                });
-              },
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '安全设备配对（256 位高熵密钥 + Ed25519 设备签名）',
+                  style: Theme.of(context).textTheme.titleSmall,
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '当前配对组：${s.roomId} · 已信任对端：${trustedPeers.length} 台',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 10),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: _copyInvite,
+                      icon: const Icon(Icons.qr_code_2),
+                      label: const Text('复制配对邀请码'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _rotateNewGroup,
+                      icon: const Icon(Icons.autorenew),
+                      label: const Text('新建随机配对组'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _inviteInputController,
+                  decoration: InputDecoration(
+                    labelText: '粘贴对端设备的 fota2: 配对邀请码',
+                    border: const OutlineInputBorder(),
+                    suffixIcon: IconButton(
+                      tooltip: '导入配对邀请码',
+                      icon: const Icon(Icons.check_circle_outline),
+                      onPressed: _importInvite,
+                    ),
+                  ),
+                ),
+                if (trustedPeers.isNotEmpty) ...[
+                  const SizedBox(height: 10),
+                  ...trustedPeers.map(
+                    (p) => ListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.verified_user_outlined),
+                      title: Text(p.displayName),
+                      subtitle: Text(
+                        p.deviceId,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
           ),
         ),
-        const SizedBox(height: 8),
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: _copyPairingInfo,
-            icon: const Icon(Icons.copy, size: 18),
-            label: const Text('复制配对组与密钥'),
-          ),
-        ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 12),
         TextField(
           controller: _relayUrlController,
           decoration: const InputDecoration(
@@ -180,7 +293,7 @@ class _SettingsPageState extends State<SettingsPage> {
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('收到文字后自动写入剪贴板'),
-          subtitle: const Text('默认关闭；开启后将把已认证的入站文字自动写入剪贴板'),
+          subtitle: const Text('默认关闭；开启后仅将已配对且验签通过的文字自动写入剪贴板'),
           value: _autoCopy,
           onChanged: (v) => setState(() => _autoCopy = v),
         ),

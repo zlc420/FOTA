@@ -1,12 +1,19 @@
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 class ProtocolConstants {
   static const int protocolVersion = 2;
   static const int defaultDiscoveryPort = 53317;
   static const int defaultHttpPort = 53318;
   static const int maxLanBodyBytes = 1 * 1024 * 1024; // 1 MiB
+  static const int maxLanAckBytes = 4096;
+  static const int maxLanConcurrentRequests = 8;
+  static const int maxWsPayloadBytes = 1 * 1024 * 1024; // 1 MiB
   static const int maxHistoryItems = 100;
+  static const int maxReplayEntries = 512;
+  static const int maxDisplayNameLength = 64;
+  static const Duration lanRequestTimeout = Duration(seconds: 5);
   static const Duration announceInterval = Duration(seconds: 5);
   static const Duration peerExpiry = Duration(seconds: 15);
   static const Duration messageFreshnessWindow = Duration(minutes: 5);
@@ -17,6 +24,135 @@ enum TransferRoutePreference {
   auto,
   lanOnly,
   cloudOnly,
+}
+
+class TrustedPeer {
+  const TrustedPeer({
+    required this.deviceId,
+    required this.publicKey,
+    required this.displayName,
+  });
+
+  final String deviceId;
+  final String publicKey; // base64url (unpadded) 32-byte Ed25519 public key
+  final String displayName;
+
+  Map<String, dynamic> toJson() => {
+        'deviceId': deviceId,
+        'publicKey': publicKey,
+        'displayName': displayName,
+      };
+
+  static TrustedPeer fromJson(Map<String, dynamic> json) {
+    final id = json['deviceId'];
+    final pub = json['publicKey'];
+    final name = json['displayName'];
+    if (id is! String ||
+        pub is! String ||
+        name is! String ||
+        !AppSettings.isValidIdentifier(id) ||
+        !AppSettings.isValidSecret256(pub) ||
+        name.trim().isEmpty ||
+        name.length > ProtocolConstants.maxDisplayNameLength) {
+      throw const FormatException('Invalid TrustedPeer record');
+    }
+    return TrustedPeer(
+      deviceId: id,
+      publicKey: pub,
+      displayName: name.trim(),
+    );
+  }
+}
+
+/// Structured pairing invite carrying a 256-bit random group key and the
+/// exporting device's Ed25519 identity for mutual enrollment.
+class PairingInvite {
+  const PairingInvite({
+    required this.roomId,
+    required this.pairKey,
+    required this.deviceId,
+    required this.publicKey,
+    required this.displayName,
+    this.relayUrl = '',
+  });
+
+  final String roomId;
+  final String pairKey;
+  final String deviceId;
+  final String publicKey;
+  final String displayName;
+  final String relayUrl;
+
+  static const String prefix = 'fota2:';
+
+  String encode() {
+    final map = <String, dynamic>{
+      'v': ProtocolConstants.protocolVersion,
+      'roomId': roomId,
+      'pairKey': pairKey,
+      'relayUrl': relayUrl,
+      'device': {
+        'id': deviceId,
+        'pub': publicKey,
+        'name': displayName,
+      },
+    };
+    final raw = utf8.encode(jsonEncode(map));
+    return '$prefix${base64UrlEncode(raw).replaceAll('=', '')}';
+  }
+
+  static PairingInvite decode(String token) {
+    final trimmed = token.trim();
+    if (!trimmed.startsWith(prefix)) {
+      throw const FormatException('配对邀请码格式错误（需以 fota2: 开头）');
+    }
+    final body = trimmed.substring(prefix.length);
+    final bytes = AppSettings.decodeBase64UrlUnpadded(body);
+    final decoded = jsonDecode(utf8.decode(bytes));
+    if (decoded is! Map<String, dynamic>) {
+      throw const FormatException('配对邀请码内容无效');
+    }
+    if (decoded['v'] != ProtocolConstants.protocolVersion) {
+      throw const FormatException('配对邀请码协议版本不兼容');
+    }
+    final roomId = decoded['roomId'];
+    final pairKey = decoded['pairKey'];
+    final relayUrl = (decoded['relayUrl'] as String?) ?? '';
+    final dev = decoded['device'];
+    if (roomId is! String ||
+        !AppSettings.isValidIdentifier(roomId) ||
+        pairKey is! String ||
+        !AppSettings.isValidSecret256(pairKey) ||
+        dev is! Map<String, dynamic>) {
+      throw const FormatException('配对邀请码缺少有效的高熵密钥或配对组 ID');
+    }
+    final peerId = dev['id'];
+    final peerPub = dev['pub'];
+    final peerName = dev['name'];
+    if (peerId is! String ||
+        !AppSettings.isValidIdentifier(peerId) ||
+        peerPub is! String ||
+        !AppSettings.isValidSecret256(peerPub) ||
+        peerName is! String ||
+        peerName.trim().isEmpty ||
+        peerName.length > ProtocolConstants.maxDisplayNameLength) {
+      throw const FormatException('配对邀请码中的设备身份信息无效');
+    }
+    if (relayUrl.trim().isNotEmpty) {
+      final check = AppSettings.validateRelayUrl(relayUrl);
+      if (!check.isValid) {
+        throw FormatException('邀请码中的中转地址不安全：${check.error}');
+      }
+    }
+    return PairingInvite(
+      roomId: roomId,
+      pairKey: pairKey,
+      deviceId: peerId,
+      publicKey: peerPub,
+      displayName: peerName.trim(),
+      relayUrl: relayUrl.trim(),
+    );
+  }
 }
 
 class RelayUrlValidationResult {
@@ -35,10 +171,12 @@ class AppSettings {
   const AppSettings({
     required this.deviceId,
     required this.deviceSecret,
+    required this.deviceSigningSeed,
     required this.deviceName,
     required this.roomId,
     required this.pairKey,
     required this.relayUrl,
+    this.trustedPeers = const <String, TrustedPeer>{},
     this.routePreference = TransferRoutePreference.auto,
     this.autoCopyIncomingText = false,
     this.discoveryPort = ProtocolConstants.defaultDiscoveryPort,
@@ -47,16 +185,41 @@ class AppSettings {
 
   final String deviceId;
   final String deviceSecret;
+  final String deviceSigningSeed;
   final String deviceName;
   final String roomId;
   final String pairKey;
   final String relayUrl;
+  final Map<String, TrustedPeer> trustedPeers;
   final TransferRoutePreference routePreference;
   final bool autoCopyIncomingText;
   final int discoveryPort;
   final int httpPort;
 
   static final Random _secureRng = Random.secure();
+  static final RegExp _idPattern = RegExp(r'^[a-zA-Z0-9_-]{4,64}$');
+
+  static bool isValidIdentifier(String value) => _idPattern.hasMatch(value);
+
+  static Uint8List decodeBase64UrlUnpadded(String value) {
+    final rem = value.length % 4;
+    if (rem == 1) {
+      throw const FormatException('Invalid base64url length');
+    }
+    final padded = rem == 0 ? value : value + ('=' * (4 - rem));
+    return base64Url.decode(padded);
+  }
+
+  /// Enforces a full 256-bit (32-byte) base64url-encoded cryptographic key/seed.
+  static bool isValidSecret256(String value) {
+    if (value.length != 43) return false;
+    try {
+      final bytes = decodeBase64UrlUnpadded(value);
+      return bytes.length == 32;
+    } catch (_) {
+      return false;
+    }
+  }
 
   static List<int> _randomBytes(int count) =>
       List<int>.generate(count, (_) => _secureRng.nextInt(256));
@@ -77,7 +240,7 @@ class AppSettings {
   static String generateTransferId() => generateUuidV4();
 
   static String generateRoomId() {
-    final bytes = _randomBytes(6);
+    final bytes = _randomBytes(8);
     final suffix = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     return 'fota-$suffix';
   }
@@ -86,6 +249,9 @@ class AppSettings {
       base64UrlEncode(_randomBytes(32)).replaceAll('=', '');
 
   static String generateDeviceSecret() =>
+      base64UrlEncode(_randomBytes(32)).replaceAll('=', '');
+
+  static String generateSigningSeed() =>
       base64UrlEncode(_randomBytes(32)).replaceAll('=', '');
 
   static bool isLoopbackHost(String host) {
@@ -108,8 +274,11 @@ class AppSettings {
     if (uri.scheme == 'ws' && !isLoopbackHost(uri.host)) {
       return const RelayUrlValidationResult.error('公网云端中转必须使用加密协议 wss://');
     }
-    if (uri.hasQuery) {
-      return const RelayUrlValidationResult.error('中转地址不能在 URL Query 中携带参数');
+    if (uri.userInfo.isNotEmpty) {
+      return const RelayUrlValidationResult.error('中转地址禁止包含 userinfo 认证信息');
+    }
+    if (uri.hasQuery || uri.hasFragment) {
+      return const RelayUrlValidationResult.error('中转地址禁止在 URL 中携带 Query 或 Fragment');
     }
     return RelayUrlValidationResult.ok(uri);
   }
@@ -117,10 +286,12 @@ class AppSettings {
   AppSettings copyWith({
     String? deviceId,
     String? deviceSecret,
+    String? deviceSigningSeed,
     String? deviceName,
     String? roomId,
     String? pairKey,
     String? relayUrl,
+    Map<String, TrustedPeer>? trustedPeers,
     TransferRoutePreference? routePreference,
     bool? autoCopyIncomingText,
     int? discoveryPort,
@@ -129,10 +300,12 @@ class AppSettings {
     return AppSettings(
       deviceId: deviceId ?? this.deviceId,
       deviceSecret: deviceSecret ?? this.deviceSecret,
+      deviceSigningSeed: deviceSigningSeed ?? this.deviceSigningSeed,
       deviceName: deviceName ?? this.deviceName,
       roomId: roomId ?? this.roomId,
       pairKey: pairKey ?? this.pairKey,
       relayUrl: relayUrl ?? this.relayUrl,
+      trustedPeers: trustedPeers ?? this.trustedPeers,
       routePreference: routePreference ?? this.routePreference,
       autoCopyIncomingText: autoCopyIncomingText ?? this.autoCopyIncomingText,
       discoveryPort: discoveryPort ?? this.discoveryPort,

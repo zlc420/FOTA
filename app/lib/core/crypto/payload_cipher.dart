@@ -1,7 +1,10 @@
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+
+import '../config/app_config.dart';
 
 class CipherAuthenticationException implements Exception {
   const CipherAuthenticationException(this.message);
@@ -11,7 +14,37 @@ class CipherAuthenticationException implements Exception {
   String toString() => 'CipherAuthenticationException: $message';
 }
 
-/// Metadata authenticated as AEAD Associated Data (AAD).
+/// Canonical unambiguous length-prefixed binary encoder.
+///
+/// Prevents field boundary ambiguity / delimiter injection across all AAD and
+/// Ed25519 signature transcripts.
+Uint8List encodeLengthPrefixed(List<Object> fields) {
+  final builder = BytesBuilder(copy: false);
+  for (final field in fields) {
+    if (field is int) {
+      final b = ByteData(9)..setUint8(0, 0x01)..setInt64(1, field);
+      builder.add(b.buffer.asUint8List());
+    } else if (field is String) {
+      final utf8Bytes = utf8.encode(field);
+      final hdr = ByteData(5)
+        ..setUint8(0, 0x02)
+        ..setUint32(1, utf8Bytes.length);
+      builder.add(hdr.buffer.asUint8List());
+      builder.add(utf8Bytes);
+    } else if (field is List<int>) {
+      final hdr = ByteData(5)
+        ..setUint8(0, 0x03)
+        ..setUint32(1, field.length);
+      builder.add(hdr.buffer.asUint8List());
+      builder.add(field);
+    } else {
+      throw ArgumentError('Unsupported transcript field type: ${field.runtimeType}');
+    }
+  }
+  return builder.toBytes();
+}
+
+/// Metadata authenticated as AEAD Associated Data (AAD) and Ed25519 transcript.
 class TransferAuthMetadata {
   const TransferAuthMetadata({
     required this.protocolVersion,
@@ -31,10 +64,88 @@ class TransferAuthMetadata {
   final String kind;
   final int sentAtMs;
 
-  List<int> toAadBytes() {
-    return utf8.encode(
-      'fota-v$protocolVersion|$roomId|$senderId|$recipientId|$transferId|$kind|$sentAtMs',
-    );
+  void validateStrict() {
+    if (protocolVersion != ProtocolConstants.protocolVersion) {
+      throw const CipherAuthenticationException('Unsupported protocolVersion');
+    }
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        !AppSettings.isValidIdentifier(transferId) ||
+        (recipientId.isNotEmpty && !AppSettings.isValidIdentifier(recipientId))) {
+      throw const CipherAuthenticationException('Invalid identifier bounds or charset');
+    }
+    if (kind != 'text') {
+      throw const CipherAuthenticationException('Unsupported kind');
+    }
+    if (sentAtMs <= 0) {
+      throw const CipherAuthenticationException('Invalid sentAtMs');
+    }
+  }
+
+  Uint8List toAadBytes() {
+    validateStrict();
+    return encodeLengthPrefixed([
+      'FOTA-AAD-v2',
+      protocolVersion,
+      roomId,
+      senderId,
+      recipientId,
+      transferId,
+      kind,
+      sentAtMs,
+    ]);
+  }
+}
+
+class LanAckMetadata {
+  const LanAckMetadata({
+    required this.protocolVersion,
+    required this.roomId,
+    required this.senderId,
+    required this.receiverId,
+    required this.transferId,
+    required this.status,
+    required this.ackAtMs,
+  });
+
+  final int protocolVersion;
+  final String roomId;
+  final String senderId;
+  final String receiverId;
+  final String transferId;
+  final String status;
+  final int ackAtMs;
+
+  void validateStrict() {
+    if (protocolVersion != ProtocolConstants.protocolVersion) {
+      throw const CipherAuthenticationException('Unsupported ACK protocolVersion');
+    }
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        !AppSettings.isValidIdentifier(receiverId) ||
+        !AppSettings.isValidIdentifier(transferId)) {
+      throw const CipherAuthenticationException('Invalid ACK identifier');
+    }
+    if (status != 'received' && status != 'duplicate') {
+      throw const CipherAuthenticationException('Invalid ACK status');
+    }
+    if (ackAtMs <= 0) {
+      throw const CipherAuthenticationException('Invalid ackAtMs');
+    }
+  }
+
+  Uint8List toTranscriptBytes() {
+    validateStrict();
+    return encodeLengthPrefixed([
+      'FOTA-LAN-ACK-v2',
+      protocolVersion,
+      roomId,
+      senderId,
+      receiverId,
+      transferId,
+      status,
+      ackAtMs,
+    ]);
   }
 }
 
@@ -74,7 +185,7 @@ class EncryptedEnvelope {
   }
 }
 
-/// Authenticated E2EE cipher and HKDF key separation interface.
+/// Authenticated E2EE cipher, HKDF key separation, and Ed25519 device identity.
 abstract class PayloadCipher {
   Future<EncryptedEnvelope> encryptText({
     required String plaintext,
@@ -88,13 +199,39 @@ abstract class PayloadCipher {
     required TransferAuthMetadata metadata,
   });
 
-  /// Derives a relay room access token independent from the content encryption key.
+  Future<String> derivePublicKey(String signingSeed);
+
+  Future<String> signTransfer({
+    required String signingSeed,
+    required TransferAuthMetadata metadata,
+    required EncryptedEnvelope envelope,
+  });
+
+  Future<void> verifyTransferSignature({
+    required String publicKey,
+    required String signature,
+    required TransferAuthMetadata metadata,
+    required EncryptedEnvelope envelope,
+  });
+
+  Future<String> signLanAck({
+    required String signingSeed,
+    required LanAckMetadata ack,
+  });
+
+  Future<void> verifyLanAckSignature({
+    required String publicKey,
+    required String signature,
+    required LanAckMetadata ack,
+  });
+
+  Future<String> computeKeyEpoch(String pairKey);
+
   Future<String> deriveRelayRoomToken({
     required String pairKey,
     required String roomId,
   });
 
-  /// Derives a per-device relay identity token bound to [deviceSecret] and [deviceId].
   Future<String> deriveDeviceAuthToken({
     required String deviceSecret,
     required String roomId,
@@ -109,23 +246,25 @@ class AesGcmPayloadCipher implements PayloadCipher {
   final Random _rng;
   final AesGcm _aesGcm = AesGcm.with256bits();
   final Hkdf _hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);
+  final Ed25519 _ed25519 = Ed25519();
+  final Sha256 _sha256 = Sha256();
 
-  static const int _minKeyLength = 12;
-
-  void _requireValidKey(String key, String label) {
-    if (key.trim().length < _minKeyLength) {
-      throw CipherAuthenticationException('$label must be at least $_minKeyLength chars');
+  Uint8List _decodeKey256(String encoded, String label) {
+    if (!AppSettings.isValidSecret256(encoded)) {
+      throw CipherAuthenticationException(
+        '$label must be a 256-bit base64url random key (human passphrases are not allowed)',
+      );
     }
+    return AppSettings.decodeBase64UrlUnpadded(encoded);
   }
 
   Future<SecretKey> _deriveSubkey({
-    required String secret,
+    required Uint8List ikmBytes,
     required String salt,
     required String info,
   }) async {
-    final ikm = SecretKey(utf8.encode(secret));
     return _hkdf.deriveKey(
-      secretKey: ikm,
+      secretKey: SecretKey(ikmBytes),
       nonce: utf8.encode(salt),
       info: utf8.encode(info),
     );
@@ -133,15 +272,36 @@ class AesGcmPayloadCipher implements PayloadCipher {
 
   List<int> _freshNonce() => List<int>.generate(12, (_) => _rng.nextInt(256));
 
+  Uint8List _buildTransferSigTranscript(
+    TransferAuthMetadata metadata,
+    EncryptedEnvelope envelope,
+  ) {
+    metadata.validateStrict();
+    return encodeLengthPrefixed([
+      'FOTA-MSG-SIG-v2',
+      metadata.protocolVersion,
+      metadata.roomId,
+      metadata.senderId,
+      metadata.recipientId,
+      metadata.transferId,
+      metadata.kind,
+      metadata.sentAtMs,
+      envelope.nonce,
+      envelope.ciphertext,
+      envelope.mac,
+    ]);
+  }
+
   @override
   Future<EncryptedEnvelope> encryptText({
     required String plaintext,
     required String pairKey,
     required TransferAuthMetadata metadata,
   }) async {
-    _requireValidKey(pairKey, 'pairKey');
+    final keyBytes = _decodeKey256(pairKey, 'pairKey');
+    final aad = metadata.toAadBytes();
     final contentKey = await _deriveSubkey(
-      secret: pairKey,
+      ikmBytes: keyBytes,
       salt: 'fota-v2-salt:${metadata.roomId}',
       info: 'fota-v2-content-key',
     );
@@ -150,7 +310,7 @@ class AesGcmPayloadCipher implements PayloadCipher {
       utf8.encode(plaintext),
       secretKey: contentKey,
       nonce: nonce,
-      aad: metadata.toAadBytes(),
+      aad: aad,
     );
     return EncryptedEnvelope(
       nonce: base64Encode(secretBox.nonce),
@@ -165,9 +325,10 @@ class AesGcmPayloadCipher implements PayloadCipher {
     required String pairKey,
     required TransferAuthMetadata metadata,
   }) async {
-    _requireValidKey(pairKey, 'pairKey');
+    final keyBytes = _decodeKey256(pairKey, 'pairKey');
+    final aad = metadata.toAadBytes();
     final contentKey = await _deriveSubkey(
-      secret: pairKey,
+      ikmBytes: keyBytes,
       salt: 'fota-v2-salt:${metadata.roomId}',
       info: 'fota-v2-content-key',
     );
@@ -183,7 +344,7 @@ class AesGcmPayloadCipher implements PayloadCipher {
       final clearBytes = await _aesGcm.decrypt(
         box,
         secretKey: contentKey,
-        aad: metadata.toAadBytes(),
+        aad: aad,
       );
       return utf8.decode(clearBytes);
     } on CipherAuthenticationException {
@@ -196,13 +357,117 @@ class AesGcmPayloadCipher implements PayloadCipher {
   }
 
   @override
+  Future<String> derivePublicKey(String signingSeed) async {
+    final seedBytes = _decodeKey256(signingSeed, 'signingSeed');
+    final kp = await _ed25519.newKeyPairFromSeed(seedBytes);
+    final pub = await kp.extractPublicKey();
+    return base64UrlEncode(pub.bytes).replaceAll('=', '');
+  }
+
+  @override
+  Future<String> signTransfer({
+    required String signingSeed,
+    required TransferAuthMetadata metadata,
+    required EncryptedEnvelope envelope,
+  }) async {
+    final seedBytes = _decodeKey256(signingSeed, 'signingSeed');
+    final kp = await _ed25519.newKeyPairFromSeed(seedBytes);
+    final sig = await _ed25519.sign(
+      _buildTransferSigTranscript(metadata, envelope),
+      keyPair: kp,
+    );
+    return base64UrlEncode(sig.bytes).replaceAll('=', '');
+  }
+
+  @override
+  Future<void> verifyTransferSignature({
+    required String publicKey,
+    required String signature,
+    required TransferAuthMetadata metadata,
+    required EncryptedEnvelope envelope,
+  }) async {
+    final pubBytes = _decodeKey256(publicKey, 'publicKey');
+    final Uint8List sigBytes;
+    try {
+      sigBytes = AppSettings.decodeBase64UrlUnpadded(signature);
+    } catch (_) {
+      throw const CipherAuthenticationException('Malformed Ed25519 signature');
+    }
+    if (sigBytes.length != 64) {
+      throw const CipherAuthenticationException('Invalid Ed25519 signature length');
+    }
+    final ok = await _ed25519.verify(
+      _buildTransferSigTranscript(metadata, envelope),
+      signature: Signature(
+        sigBytes,
+        publicKey: SimplePublicKey(pubBytes, type: KeyPairType.ed25519),
+      ),
+    );
+    if (!ok) {
+      throw const CipherAuthenticationException('Sender Ed25519 signature verification failed');
+    }
+  }
+
+  @override
+  Future<String> signLanAck({
+    required String signingSeed,
+    required LanAckMetadata ack,
+  }) async {
+    final seedBytes = _decodeKey256(signingSeed, 'signingSeed');
+    final kp = await _ed25519.newKeyPairFromSeed(seedBytes);
+    final sig = await _ed25519.sign(ack.toTranscriptBytes(), keyPair: kp);
+    return base64UrlEncode(sig.bytes).replaceAll('=', '');
+  }
+
+  @override
+  Future<void> verifyLanAckSignature({
+    required String publicKey,
+    required String signature,
+    required LanAckMetadata ack,
+  }) async {
+    final pubBytes = _decodeKey256(publicKey, 'publicKey');
+    final Uint8List sigBytes;
+    try {
+      sigBytes = AppSettings.decodeBase64UrlUnpadded(signature);
+    } catch (_) {
+      throw const CipherAuthenticationException('Malformed ACK signature');
+    }
+    if (sigBytes.length != 64) {
+      throw const CipherAuthenticationException('Invalid ACK signature length');
+    }
+    final ok = await _ed25519.verify(
+      ack.toTranscriptBytes(),
+      signature: Signature(
+        sigBytes,
+        publicKey: SimplePublicKey(pubBytes, type: KeyPairType.ed25519),
+      ),
+    );
+    if (!ok) {
+      throw const CipherAuthenticationException('LAN ACK Ed25519 verification failed');
+    }
+  }
+
+  @override
+  Future<String> computeKeyEpoch(String pairKey) async {
+    final keyBytes = _decodeKey256(pairKey, 'pairKey');
+    final hash = await _sha256.hash([
+      ...utf8.encode('fota-v2-key-epoch:'),
+      ...keyBytes,
+    ]);
+    return base64UrlEncode(hash.bytes.sublist(0, 12)).replaceAll('=', '');
+  }
+
+  @override
   Future<String> deriveRelayRoomToken({
     required String pairKey,
     required String roomId,
   }) async {
-    _requireValidKey(pairKey, 'pairKey');
+    if (!AppSettings.isValidIdentifier(roomId)) {
+      throw const CipherAuthenticationException('Invalid roomId');
+    }
+    final keyBytes = _decodeKey256(pairKey, 'pairKey');
     final key = await _deriveSubkey(
-      secret: pairKey,
+      ikmBytes: keyBytes,
       salt: 'fota-v2-salt:$roomId',
       info: 'fota-v2-relay-room-auth',
     );
@@ -216,9 +481,13 @@ class AesGcmPayloadCipher implements PayloadCipher {
     required String roomId,
     required String deviceId,
   }) async {
-    _requireValidKey(deviceSecret, 'deviceSecret');
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(deviceId)) {
+      throw const CipherAuthenticationException('Invalid roomId or deviceId');
+    }
+    final secretBytes = _decodeKey256(deviceSecret, 'deviceSecret');
     final key = await _deriveSubkey(
-      secret: deviceSecret,
+      ikmBytes: secretBytes,
       salt: 'fota-v2-salt:$roomId',
       info: 'fota-v2-device-auth:$deviceId',
     );
