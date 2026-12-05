@@ -14,7 +14,12 @@ class ProtocolConstants {
   static const int maxReplayEntries = 4096;
   static const int maxDisplayNameRunes = 64;
   static const int maxDisplayNameUtf8Bytes = 256;
+  static const int maxSharedTextChars = 65536;
+  static const int cloudMaxSendAttempts = 2;
   static const Duration lanRequestTimeout = Duration(seconds: 5);
+  static const Duration cloudAckTimeout = Duration(seconds: 3);
+  static const Duration reconnectMinDelay = Duration(seconds: 1);
+  static const Duration reconnectMaxDelay = Duration(seconds: 60);
   static const Duration announceInterval = Duration(seconds: 5);
   static const Duration peerExpiry = Duration(seconds: 15);
   static const Duration messageFreshnessWindow = Duration(minutes: 5);

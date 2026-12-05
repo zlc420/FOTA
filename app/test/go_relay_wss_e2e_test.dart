@@ -193,14 +193,14 @@ void main() {
     await andRelay.start(andSettings);
     await bothOnline.future.timeout(const Duration(seconds: 4));
 
-    // 5. Send authenticated E2EE transfer over live WSS Go relay
-    final ok = await andRelay.sendTextRelay(
+    // 5. Send authenticated E2EE transfer + verify Ed25519 Cloud ACK over live WSS Go relay
+    final outcome = await andRelay.sendTextRelayWithAck(
       settings: andSettings,
       transferId: 'tx-live-wss-001',
       text: 'Live WSS Go Relay E2EE!',
       targetDeviceId: 'win-wss-0001',
     );
-    expect(ok, isTrue);
+    expect(outcome, equals(CloudSendOutcome.delivered));
 
     final record = await firstReceived.future.timeout(const Duration(seconds: 4));
     expect(record.content, equals('Live WSS Go Relay E2EE!'));

@@ -45,13 +45,15 @@
 3. **发送端设备签名（`senderSignature`）**：使用本机 Ed25519 私钥签名：
    `encodeLengthPrefixed(["FOTA-MSG-SIG-v2", protocolVersion, roomId, senderId, recipientId, transferId, kind, sentAtMs, nonce, ciphertext, mac])`
 
-## 4. 局域网直传与已认证 ACK
+## 4. 局域网多网卡发现、直传与已认证 ACK
 
-- **UDP 发现（端口 `53317`）**：仅作为局域网 IP/端口提示（间隔 `5s`，超时 `15s`），不赋予任何信任。
+- **多网卡 UDP 发现（默认端口 `53317`）**：
+  - 监听 `0.0.0.0:<discoveryPort>`，同时枚举所有非回环、非 `169.254.0.0/16` APIPA 的活跃 IPv4 网卡，按每张网卡绑定独立发送套接字并同时发送接口受限广播（`255.255.255.255`）与 `/24` 定向子网广播（`x.y.z.255`），避免 Windows 虚拟网卡（WSL2 / Hyper-V / VPN）劫持广播；Android 端配合 `WifiManager.MulticastLock` 保障广播收发。
+  - 仅在入站 HTTP 服务实际绑定成功时广播实际监听端口（`boundHttpPort`），发现报文仅作为 IP/端口提示（间隔 `5s`，超时 `15s`），不赋予任何信任。
 - **HTTP 传输（`POST /api/v1/transfer`，默认端口 `53318`）**：
   - 接收端预算：最大并发 `8`（超限 `503`）、读取截止时间 `5s`（超时 `408`）、最大请求体 `1 MiB`（超限 `413`）。
   - 发送端预算：禁止重定向，单一端到端截止时间 `5s`，最大 ACK 响应体 `4 KiB`。
-- **已认证 ACK 响应（`200 OK`）**：接收端用本机 Ed25519 私钥签名 `encodeLengthPrefixed(["FOTA-LAN-ACK-v2", 2, roomId, senderId, receiverId, transferId, status, ackAtMs])`：
+- **已认证 LAN ACK 响应（`200 OK`）**：接收端用本机 Ed25519 私钥签名 `encodeLengthPrefixed(["FOTA-LAN-ACK-v2", 2, roomId, senderId, receiverId, transferId, status, ackAtMs])`：
 
 ```json
 {
@@ -66,18 +68,22 @@
 
 发送端必须用 `trustedPeers[receiverId].publicKey` 验证 `signature` 及 `±5 min` 新鲜度通过后，才确认 LAN 送达。
 
-## 5. 云端加密中转（WSS）
+## 5. 云端加密中转（WSS）与端到端签名 ACK
 
-- **握手约束**：公网强制 `wss://`，拒绝 URL `userinfo` / `query` / `fragment`，客户端禁用握手重定向（`followRedirects = false`），客户端与服务端消息上限均为 `1 MiB`。
+- **握手与退避重连**：公网强制 `wss://`，拒绝 URL `userinfo` / `query` / `fragment`，客户端禁用握手重定向（`followRedirects = false`），客户端与服务端消息上限均为 `1 MiB`。断线重连采用带 `±20%` 随机抖动的指数退避（`1s -> 2s -> 4s ... -> 60s` 上限），仅在收到鉴权后服务端消息（`peers` / `relay`）时清零退避计数；应用回到前台时立即触发唤醒重连。
 - **部署约束**：服务端未同时提供 `TLS_CERT_FILE` 与 `TLS_KEY_FILE` 时，部分配置直接报错退出；无 TLS 时默认仅允许绑定回环地址（如 `127.0.0.1:8080`），除非在隔离私网显式设置 `ALLOW_INSECURE_WS=true`。
 - **升级前与首帧鉴权**：限制待认证并发（默认 `128`）、认证速率与首帧大小（`8 KiB`），保留默认 `Origin` 校验。
 - **持久准入与会话分离**：房间 `tokenHash` 与成员 `(deviceAuthHash, publicKey, revoked)` 保存在持久准入表（`STATE_FILE`），房间空置或服务重启后依然生效；支持已认证成员发送 `revoke` 撤销设备与 `rotate_token` 轮换房间令牌。
 - **慢连接非阻塞隔离**：每客户端设消息条数（`64`）与字节数（`2 MiB`）双预算，扇出路径仅做内存入队；超限时异步标记取消，由连接自身生命周期关闭套接字。
 - **外层与内层身份绑定**：服务端在 `relay` 帧写入已认证会话的 `fromDeviceId`；客户端强制校验 `outer.fromDeviceId == inner.senderId`。
+- **云端端到端签名回执（`frameKind: "ack"` / `"FOTA-CLOUD-ACK-v2"`）**：
+  - 数据帧携带 `payload.frameKind = "transfer"`；接收端验签解密通过（`received`）或判定幂等重复（`duplicate`）后，向原发送端回发 `payload.frameKind = "ack"` 的 `relay` 帧，并用接收端 Ed25519 私钥签名域隔离转录：
+    `encodeLengthPrefixed(["FOTA-CLOUD-ACK-v2", 2, roomId, senderId, receiverId, transferId, status, ackAtMs])`
+  - 发送端同时校验 `outer.fromDeviceId == receiverId`、`±5 min` 新鲜度及 `FOTA-CLOUD-ACK-v2` Ed25519 签名（拒绝重放 LAN 域签名）；单次等待超时（默认 `3s`）时使用完全相同的 `transferId` 与密文帧重试（默认最多 `2` 次），同一对端在 LAN 直传回退至云端中转时亦复用同一 `transferId` 实现跨通道精确一次投递。
 
 ## 6. 持久防重放规范
 
 接收端在触发历史记录或剪贴板副作用前，串行化检查并持久化键 `roomId|keyEpoch|senderId|transferId`：
 - 消息时间窗：`|now - sentAtMs| <= 5 min`；
-- 去重保留期：`10 min`（仅存过期毫秒时间戳，上限 `512` 条，无明文内容）；
-- 提交前复核当前配对代际与通道启用状态。
+- 去重保留期：`10 min`（仅存过期毫秒时间戳，活跃窗口上限 `4096` 条，无明文内容；容量满时拒绝新消息而绝不驱逐未过期记录）；
+- 磁盘写入成功后再发布内存去重缓存，且提交前后均复核当前配对代际与通道启用状态。

@@ -14,7 +14,7 @@ class FotaApp extends StatefulWidget {
   State<FotaApp> createState() => _FotaAppState();
 }
 
-class _FotaAppState extends State<FotaApp> {
+class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
   late final TransferRouter _router;
   late final bool _ownsRouter;
   int _selectedIndex = 0;
@@ -22,12 +22,31 @@ class _FotaAppState extends State<FotaApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ownsRouter = widget.router == null;
     _router = widget.router ?? TransferRouter();
+    _router.addListener(_onRouterChanged);
+  }
+
+  void _onRouterChanged() {
+    if (_router.pendingSharedDraft != null && _selectedIndex != 0 && mounted) {
+      setState(() {
+        _selectedIndex = 0;
+      });
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _router.handleAppResumed();
+    }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _router.removeListener(_onRouterChanged);
     if (_ownsRouter) {
       _router.dispose();
     }
