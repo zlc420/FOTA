@@ -47,21 +47,25 @@ class TransferRouter extends ChangeNotifier {
     _lanTransfer = LanTransferService(
       cipher: _cipher,
       inboundGuard: _inboundGuard,
-      onIncomingTransfer: (r) => _handleIncomingTransfer(r, _pairingGeneration),
-      isGenerationCurrent: () =>
+      onIncomingTransfer: _handleIncomingTransfer,
+      captureGeneration: () => _pairingGeneration,
+      isGenerationValid: (capturedGen) =>
           !_disposed &&
           _storageError == null &&
+          capturedGen == _pairingGeneration &&
           _settings.routePreference != TransferRoutePreference.cloudOnly,
     );
     _cloudRelay = CloudRelayService(
       cipher: _cipher,
       inboundGuard: _inboundGuard,
       onPeersUpdated: _handleCloudPeersUpdated,
-      onIncomingTransfer: (r) => _handleIncomingTransfer(r, _pairingGeneration),
+      onIncomingTransfer: _handleIncomingTransfer,
       onStatusChanged: _handleCloudStatusChanged,
-      isGenerationCurrent: () =>
+      captureGeneration: () => _pairingGeneration,
+      isGenerationValid: (capturedGen) =>
           !_disposed &&
           _storageError == null &&
+          capturedGen == _pairingGeneration &&
           _settings.routePreference != TransferRoutePreference.lanOnly,
     );
 
@@ -195,6 +199,9 @@ class TransferRouter extends ChangeNotifier {
     AppSettings updated, {
     bool restartNetwork = true,
   }) async {
+    if (_storageError != null) {
+      throw _storageError!;
+    }
     await _settingsStore.save(updated);
 
     final prev = _settings;
@@ -203,7 +210,6 @@ class TransferRouter extends ChangeNotifier {
         prev.routePreference != updated.routePreference;
 
     _settings = updated;
-    _storageError = null;
     if (pairingChanged) {
       _pairingGeneration++;
       _peers.clear();
@@ -215,6 +221,9 @@ class TransferRouter extends ChangeNotifier {
   }
 
   Future<String> exportPairingInvite() async {
+    if (_storageError != null) {
+      throw _storageError!;
+    }
     final pubKey = await _cipher.derivePublicKey(_settings.deviceSigningSeed);
     return PairingInvite(
       roomId: _settings.roomId,
@@ -230,6 +239,9 @@ class TransferRouter extends ChangeNotifier {
     String rawInvite, {
     bool restartNetwork = true,
   }) async {
+    if (_storageError != null) {
+      throw _storageError!;
+    }
     final invite = PairingInvite.decode(rawInvite);
     if (invite.deviceId == _settings.deviceId) {
       throw const FormatException('不能导入本机自己的配对邀请码');

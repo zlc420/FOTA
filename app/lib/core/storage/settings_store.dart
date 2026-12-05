@@ -68,14 +68,9 @@ class SecureSettingsStore implements SettingsStore {
   final SecureKvBackend _secure;
   final Future<SharedPreferences> Function() _prefsProvider;
 
-  static const _kInitialized = 'fota.v2.initialized';
-  static const _kDeviceId = 'fota.v2.deviceId';
-  static const _kDeviceName = 'fota.v2.deviceName';
-  static const _kRoomId = 'fota.v2.roomId';
-  static const _kRelayUrl = 'fota.v2.relayUrl';
-  static const _kRoutePreference = 'fota.v2.routePreference';
-  static const _kAutoCopy = 'fota.v2.autoCopyIncomingText';
-  static const _kTrustedPeers = 'fota.v2.trustedPeers';
+  /// Non-secret configuration is stored as ONE atomic JSON snapshot key so
+  /// partial multi-key preference writes can never leave inconsistent state.
+  static const _kSnapshot = 'fota.v2.settingsSnapshot';
 
   static const _kPairKey = 'fota.v2.secret.pairKey';
   static const _kDeviceSecret = 'fota.v2.secret.deviceSecret';
@@ -94,7 +89,7 @@ class SecureSettingsStore implements SettingsStore {
       );
     }
 
-    final initialized = prefs.getBool(_kInitialized) ?? false;
+    final rawSnapshot = prefs.getString(_kSnapshot);
 
     String? pairKey;
     String? deviceSecret;
@@ -111,11 +106,10 @@ class SecureSettingsStore implements SettingsStore {
       );
     }
 
-    if (!initialized &&
+    if (rawSnapshot == null &&
         pairKey == null &&
         deviceSecret == null &&
         signingSeed == null) {
-      // Fresh installation: generate cryptographic identity & group key and commit atomically.
       final fresh = AppSettings(
         deviceId: AppSettings.generateDeviceId(),
         deviceSecret: AppSettings.generateDeviceSecret(),
@@ -129,13 +123,7 @@ class SecureSettingsStore implements SettingsStore {
       return fresh;
     }
 
-    // Already initialized (or partial restore): verify credentials exist and are valid.
-    final deviceId = prefs.getString(_kDeviceId);
-    final roomId = prefs.getString(_kRoomId);
-    if (deviceId == null ||
-        !AppSettings.isValidIdentifier(deviceId) ||
-        roomId == null ||
-        !AppSettings.isValidIdentifier(roomId) ||
+    if (rawSnapshot == null ||
         pairKey == null ||
         !AppSettings.isValidSecret256(pairKey) ||
         deviceSecret == null ||
@@ -148,22 +136,50 @@ class SecureSettingsStore implements SettingsStore {
       );
     }
 
-    final deviceName = prefs.getString(_kDeviceName);
-    final relayUrl = prefs.getString(_kRelayUrl) ?? '';
-    final routeIndex = prefs.getInt(_kRoutePreference) ?? 0;
+    final Map<String, dynamic> snap;
+    try {
+      final decoded = jsonDecode(rawSnapshot);
+      if (decoded is! Map<String, dynamic>) {
+        throw const FormatException('Snapshot is not a JSON object');
+      }
+      snap = decoded;
+    } catch (e) {
+      throw SettingsStorageException(
+        kind: StorageFailureKind.readError,
+        message: '本地配置快照损坏',
+        cause: e,
+      );
+    }
+
+    final deviceId = snap['deviceId'];
+    final roomId = snap['roomId'];
+    if (deviceId is! String ||
+        !AppSettings.isValidIdentifier(deviceId) ||
+        roomId is! String ||
+        !AppSettings.isValidIdentifier(roomId)) {
+      throw const SettingsStorageException(
+        kind: StorageFailureKind.credentialsMissing,
+        message: '本地设备身份或配对组信息不完整',
+      );
+    }
+
+    final deviceName = snap['deviceName'] as String?;
+    final relayUrl = (snap['relayUrl'] as String?) ?? '';
+    final routeIndex = (snap['routePreference'] as num?)?.toInt() ?? 0;
     final routePreference =
         (routeIndex >= 0 && routeIndex < TransferRoutePreference.values.length)
             ? TransferRoutePreference.values[routeIndex]
             : TransferRoutePreference.auto;
-    final autoCopy = prefs.getBool(_kAutoCopy) ?? false;
-    final trustedPeers = _decodeTrustedPeers(prefs.getString(_kTrustedPeers));
+    final autoCopy = (snap['autoCopyIncomingText'] as bool?) ?? false;
+    final trustedPeers = _decodeTrustedPeers(snap['trustedPeers']);
 
     return AppSettings(
       deviceId: deviceId,
       deviceSecret: deviceSecret,
       deviceSigningSeed: signingSeed,
-      deviceName: (deviceName != null && deviceName.trim().isNotEmpty)
-          ? deviceName
+      deviceName: (deviceName != null &&
+              AppSettings.isValidDisplayName(deviceName))
+          ? deviceName.trim()
           : PlatformAdapter.defaultDeviceName,
       roomId: roomId,
       pairKey: pairKey,
@@ -174,17 +190,16 @@ class SecureSettingsStore implements SettingsStore {
     );
   }
 
-  Map<String, TrustedPeer> _decodeTrustedPeers(String? raw) {
-    if (raw == null || raw.isEmpty) return const <String, TrustedPeer>{};
-    final decoded = jsonDecode(raw);
-    if (decoded is! Map<String, dynamic>) {
+  Map<String, TrustedPeer> _decodeTrustedPeers(Object? raw) {
+    if (raw == null) return const <String, TrustedPeer>{};
+    if (raw is! Map<String, dynamic>) {
       throw const SettingsStorageException(
         kind: StorageFailureKind.readError,
         message: '已信任设备列表损坏',
       );
     }
     final out = <String, TrustedPeer>{};
-    for (final entry in decoded.entries) {
+    for (final entry in raw.entries) {
       if (entry.value is! Map<String, dynamic>) continue;
       final peer = TrustedPeer.fromJson(entry.value as Map<String, dynamic>);
       out[peer.deviceId] = peer;
@@ -196,6 +211,7 @@ class SecureSettingsStore implements SettingsStore {
   Future<void> save(AppSettings settings) async {
     if (!AppSettings.isValidIdentifier(settings.deviceId) ||
         !AppSettings.isValidIdentifier(settings.roomId) ||
+        !AppSettings.isValidDisplayName(settings.deviceName) ||
         !AppSettings.isValidSecret256(settings.pairKey) ||
         !AppSettings.isValidSecret256(settings.deviceSecret) ||
         !AppSettings.isValidSecret256(settings.deviceSigningSeed)) {
@@ -206,11 +222,13 @@ class SecureSettingsStore implements SettingsStore {
     }
 
     final SharedPreferences prefs;
+    String? prevSnapshot;
     String? prevPairKey;
     String? prevDeviceSecret;
     String? prevSigningSeed;
     try {
       prefs = await _prefsProvider();
+      prevSnapshot = prefs.getString(_kSnapshot);
       prevPairKey = await _secure.read(_kPairKey);
       prevDeviceSecret = await _secure.read(_kDeviceSecret);
       prevSigningSeed = await _secure.read(_kSigningSeed);
@@ -222,7 +240,19 @@ class SecureSettingsStore implements SettingsStore {
       );
     }
 
-    // Step 1: Write secrets to OS secure storage first and verify read-back.
+    final snapshotJson = jsonEncode({
+      'v': ProtocolConstants.protocolVersion,
+      'deviceId': settings.deviceId,
+      'deviceName': settings.deviceName.trim(),
+      'roomId': settings.roomId,
+      'relayUrl': settings.relayUrl,
+      'routePreference': settings.routePreference.index,
+      'autoCopyIncomingText': settings.autoCopyIncomingText,
+      'trustedPeers': settings.trustedPeers.map(
+        (k, v) => MapEntry(k, v.toJson()),
+      ),
+    });
+
     try {
       await _secure.write(_kPairKey, settings.pairKey);
       await _secure.write(_kDeviceSecret, settings.deviceSecret);
@@ -236,49 +266,41 @@ class SecureSettingsStore implements SettingsStore {
           checkSig != settings.deviceSigningSeed) {
         throw StateError('Secure storage read-back verification mismatch');
       }
-    } catch (e) {
-      await _rollbackSecrets(prevPairKey, prevDeviceSecret, prevSigningSeed);
-      throw SettingsStorageException(
-        kind: StorageFailureKind.writeError,
-        message: '安全存储写入失败，已回滚并保留原配置',
-        cause: e,
-      );
-    }
 
-    // Step 2: Commit non-secret preferences snapshot. Roll back secrets on failure.
-    try {
-      final peersJson = jsonEncode(
-        settings.trustedPeers.map((k, v) => MapEntry(k, v.toJson())),
-      );
-      final ok = await prefs.setString(_kDeviceId, settings.deviceId) &&
-          await prefs.setString(_kDeviceName, settings.deviceName) &&
-          await prefs.setString(_kRoomId, settings.roomId) &&
-          await prefs.setString(_kRelayUrl, settings.relayUrl) &&
-          await prefs.setInt(
-            _kRoutePreference,
-            settings.routePreference.index,
-          ) &&
-          await prefs.setBool(_kAutoCopy, settings.autoCopyIncomingText) &&
-          await prefs.setString(_kTrustedPeers, peersJson) &&
-          await prefs.setBool(_kInitialized, true);
+      final ok = await prefs.setString(_kSnapshot, snapshotJson);
       if (!ok) {
-        throw StateError('SharedPreferences returned false');
+        throw StateError('SharedPreferences snapshot write returned false');
       }
     } catch (e) {
-      await _rollbackSecrets(prevPairKey, prevDeviceSecret, prevSigningSeed);
+      await _rollbackAll(
+        prefs: prefs,
+        prevSnapshot: prevSnapshot,
+        prevPairKey: prevPairKey,
+        prevDeviceSecret: prevDeviceSecret,
+        prevSigningSeed: prevSigningSeed,
+      );
       throw SettingsStorageException(
         kind: StorageFailureKind.writeError,
-        message: '本地配置快照提交失败，已回滚并保留原配置',
+        message: '配置与密钥快照保存失败，已完整回滚并保留原配置',
         cause: e,
       );
     }
   }
 
-  Future<void> _rollbackSecrets(
-    String? prevPairKey,
-    String? prevDeviceSecret,
-    String? prevSigningSeed,
-  ) async {
+  Future<void> _rollbackAll({
+    required SharedPreferences prefs,
+    required String? prevSnapshot,
+    required String? prevPairKey,
+    required String? prevDeviceSecret,
+    required String? prevSigningSeed,
+  }) async {
+    try {
+      if (prevSnapshot != null) {
+        await prefs.setString(_kSnapshot, prevSnapshot);
+      } else {
+        await prefs.remove(_kSnapshot);
+      }
+    } catch (_) {}
     try {
       if (prevPairKey != null) {
         await _secure.write(_kPairKey, prevPairKey);
@@ -295,9 +317,7 @@ class SecureSettingsStore implements SettingsStore {
       } else {
         await _secure.delete(_kSigningSeed);
       }
-    } catch (_) {
-      // Best-effort rollback.
-    }
+    } catch (_) {}
   }
 
   @override

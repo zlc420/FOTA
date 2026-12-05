@@ -207,8 +207,18 @@ class InboundTransferGuard {
           now: now,
           retention: _dedupRetention,
         );
+      } on ReplayCapacityExceededException {
+        return const InboundDecision.rejected('replay capacity exceeded');
       } catch (_) {
         return const InboundDecision.rejected('replay store unavailable');
+      }
+
+      // Recheck generation AFTER awaiting async replay persistence so mid-await
+      // settings/channel switches never deliver a stale message to UI/clipboard.
+      if (isGenerationCurrent != null && !isGenerationCurrent()) {
+        return const InboundDecision.rejected(
+          'stale configuration after replay persistence',
+        );
       }
 
       if (!isFresh) {

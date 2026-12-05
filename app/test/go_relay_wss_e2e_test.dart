@@ -167,7 +167,7 @@ void main() {
           bothOnline.complete();
         }
       },
-      onIncomingTransfer: (r) {
+      onIncomingTransfer: (r, _) {
         receivedRecords.add(r);
         if (!firstReceived.isCompleted) firstReceived.complete(r);
       },
@@ -182,7 +182,7 @@ void main() {
       ),
       httpClientFactory: () => HttpClient(context: securityContext),
       onPeersUpdated: (_) {},
-      onIncomingTransfer: (_) {},
+      onIncomingTransfer: (_, _) {},
       onStatusChanged: (_, _) {},
     );
 

@@ -11,8 +11,9 @@ class ProtocolConstants {
   static const int maxLanConcurrentRequests = 8;
   static const int maxWsPayloadBytes = 1 * 1024 * 1024; // 1 MiB
   static const int maxHistoryItems = 100;
-  static const int maxReplayEntries = 512;
-  static const int maxDisplayNameLength = 64;
+  static const int maxReplayEntries = 4096;
+  static const int maxDisplayNameRunes = 64;
+  static const int maxDisplayNameUtf8Bytes = 256;
   static const Duration lanRequestTimeout = Duration(seconds: 5);
   static const Duration announceInterval = Duration(seconds: 5);
   static const Duration peerExpiry = Duration(seconds: 15);
@@ -52,8 +53,7 @@ class TrustedPeer {
         name is! String ||
         !AppSettings.isValidIdentifier(id) ||
         !AppSettings.isValidSecret256(pub) ||
-        name.trim().isEmpty ||
-        name.length > ProtocolConstants.maxDisplayNameLength) {
+        !AppSettings.isValidDisplayName(name)) {
       throw const FormatException('Invalid TrustedPeer record');
     }
     return TrustedPeer(
@@ -134,8 +134,7 @@ class PairingInvite {
         peerPub is! String ||
         !AppSettings.isValidSecret256(peerPub) ||
         peerName is! String ||
-        peerName.trim().isEmpty ||
-        peerName.length > ProtocolConstants.maxDisplayNameLength) {
+        !AppSettings.isValidDisplayName(peerName)) {
       throw const FormatException('配对邀请码中的设备身份信息无效');
     }
     if (relayUrl.trim().isNotEmpty) {
@@ -200,6 +199,19 @@ class AppSettings {
   static final RegExp _idPattern = RegExp(r'^[a-zA-Z0-9_-]{4,64}$');
 
   static bool isValidIdentifier(String value) => _idPattern.hasMatch(value);
+
+  static bool isValidDisplayName(String value) {
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.runes.length > ProtocolConstants.maxDisplayNameRunes) {
+      return false;
+    }
+    if (utf8.encode(trimmed).length >
+        ProtocolConstants.maxDisplayNameUtf8Bytes) {
+      return false;
+    }
+    return true;
+  }
 
   static Uint8List decodeBase64UrlUnpadded(String value) {
     final rem = value.length % 4;

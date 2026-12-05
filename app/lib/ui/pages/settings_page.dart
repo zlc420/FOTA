@@ -43,9 +43,8 @@ class _SettingsPageState extends State<SettingsPage> {
     final deviceName = _deviceNameController.text.trim();
     final relayUrl = _relayUrlController.text.trim();
 
-    if (deviceName.isEmpty ||
-        deviceName.length > ProtocolConstants.maxDisplayNameLength) {
-      _showSnack('设备名称长度需在 1~64 字符之间');
+    if (!AppSettings.isValidDisplayName(deviceName)) {
+      _showSnack('设备名称长度需在 1~64 字符（且不超过 256 UTF-8 字节）之间');
       return;
     }
     if (relayUrl.isNotEmpty) {
@@ -130,6 +129,32 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _retryInitialize() async {
+    await widget.router.initialize();
+    if (!mounted) return;
+    if (widget.router.storageError == null) {
+      final s = widget.router.settings;
+      _deviceNameController.text = s.deviceName;
+      _relayUrlController.text = s.relayUrl;
+      setState(() {
+        _routePreference = s.routePreference;
+        _autoCopy = s.autoCopyIncomingText;
+      });
+    }
+  }
+
+  Future<void> _resetCredentials() async {
+    await widget.router.resetCredentialsAndStart();
+    if (!mounted) return;
+    final s = widget.router.settings;
+    _deviceNameController.text = s.deviceName;
+    _relayUrlController.text = s.relayUrl;
+    setState(() {
+      _routePreference = s.routePreference;
+      _autoCopy = s.autoCopyIncomingText;
+    });
+  }
+
   void _showSnack(String msg) {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
@@ -138,12 +163,13 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final s = widget.router.settings;
     final storageErr = widget.router.storageError;
+    final hasStorageErr = storageErr != null;
     final trustedPeers = s.trustedPeers.values.toList(growable: false);
 
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
-        if (storageErr != null) ...[
+        if (hasStorageErr) ...[
           Card(
             color: Theme.of(context).colorScheme.errorContainer,
             child: Padding(
@@ -162,14 +188,13 @@ class _SettingsPageState extends State<SettingsPage> {
                     spacing: 8,
                     children: [
                       FilledButton.tonal(
-                        onPressed: () => widget.router.initialize(),
+                        onPressed: _retryInitialize,
                         child: const Text('重试读取'),
                       ),
                       if (storageErr.kind ==
                           StorageFailureKind.credentialsMissing)
                         OutlinedButton(
-                          onPressed: () =>
-                              widget.router.resetCredentialsAndStart(),
+                          onPressed: _resetCredentials,
                           child: const Text('显式重置本机凭据'),
                         ),
                     ],
@@ -182,6 +207,7 @@ class _SettingsPageState extends State<SettingsPage> {
         ],
         TextField(
           controller: _deviceNameController,
+          enabled: !hasStorageErr,
           decoration: const InputDecoration(
             labelText: '本机设备名称',
             border: OutlineInputBorder(),
@@ -209,12 +235,12 @@ class _SettingsPageState extends State<SettingsPage> {
                   runSpacing: 8,
                   children: [
                     FilledButton.tonalIcon(
-                      onPressed: _copyInvite,
+                      onPressed: hasStorageErr ? null : _copyInvite,
                       icon: const Icon(Icons.qr_code_2),
                       label: const Text('复制配对邀请码'),
                     ),
                     OutlinedButton.icon(
-                      onPressed: _rotateNewGroup,
+                      onPressed: hasStorageErr ? null : _rotateNewGroup,
                       icon: const Icon(Icons.autorenew),
                       label: const Text('新建随机配对组'),
                     ),
@@ -223,13 +249,14 @@ class _SettingsPageState extends State<SettingsPage> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: _inviteInputController,
+                  enabled: !hasStorageErr,
                   decoration: InputDecoration(
                     labelText: '粘贴对端设备的 fota2: 配对邀请码',
                     border: const OutlineInputBorder(),
                     suffixIcon: IconButton(
                       tooltip: '导入配对邀请码',
                       icon: const Icon(Icons.check_circle_outline),
-                      onPressed: _importInvite,
+                      onPressed: hasStorageErr ? null : _importInvite,
                     ),
                   ),
                 ),
@@ -256,6 +283,7 @@ class _SettingsPageState extends State<SettingsPage> {
         const SizedBox(height: 12),
         TextField(
           controller: _relayUrlController,
+          enabled: !hasStorageErr,
           decoration: const InputDecoration(
             labelText: '云端中转 WebSocket 地址（公网必须 wss://）',
             hintText: 'wss://relay.example.com/ws',
@@ -283,11 +311,13 @@ class _SettingsPageState extends State<SettingsPage> {
               child: Text('仅云端加密中转'),
             ),
           ],
-          onChanged: (value) {
-            if (value != null) {
-              setState(() => _routePreference = value);
-            }
-          },
+          onChanged: hasStorageErr
+              ? null
+              : (value) {
+                  if (value != null) {
+                    setState(() => _routePreference = value);
+                  }
+                },
         ),
         const SizedBox(height: 8),
         SwitchListTile(
@@ -295,11 +325,11 @@ class _SettingsPageState extends State<SettingsPage> {
           title: const Text('收到文字后自动写入剪贴板'),
           subtitle: const Text('默认关闭；开启后仅将已配对且验签通过的文字自动写入剪贴板'),
           value: _autoCopy,
-          onChanged: (v) => setState(() => _autoCopy = v),
+          onChanged: hasStorageErr ? null : (v) => setState(() => _autoCopy = v),
         ),
         const SizedBox(height: 16),
         FilledButton.icon(
-          onPressed: _save,
+          onPressed: hasStorageErr ? null : _save,
           icon: const Icon(Icons.save),
           label: const Text('保存并应用'),
         ),

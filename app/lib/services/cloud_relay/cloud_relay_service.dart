@@ -9,7 +9,10 @@ import '../../core/platform/platform_adapter.dart';
 import '../router/inbound_guard.dart';
 
 typedef CloudPeersCallback = void Function(List<PeerDevice> peers);
-typedef CloudIncomingCallback = FutureOr<void> Function(TransferRecord record);
+typedef CloudIncomingCallback = FutureOr<void> Function(
+  TransferRecord record,
+  int capturedGeneration,
+);
 typedef CloudStatusCallback = void Function(bool connected, String? error);
 
 /// Wraps [HttpClient] so WebSocket upgrade requests NEVER follow HTTP redirects.
@@ -60,7 +63,8 @@ class CloudRelayService {
     required this.onPeersUpdated,
     required this.onIncomingTransfer,
     required this.onStatusChanged,
-    this.isGenerationCurrent,
+    this.captureGeneration,
+    this.isGenerationValid,
     this.httpClientFactory,
   });
 
@@ -69,7 +73,8 @@ class CloudRelayService {
   final CloudPeersCallback onPeersUpdated;
   final CloudIncomingCallback onIncomingTransfer;
   final CloudStatusCallback onStatusChanged;
-  final bool Function()? isGenerationCurrent;
+  final int Function()? captureGeneration;
+  final bool Function(int capturedGen)? isGenerationValid;
   final HttpClient Function()? httpClientFactory;
 
   WebSocket? _socket;
@@ -211,11 +216,12 @@ class CloudRelayService {
       }
 
       if (type == 'relay') {
+        final capturedGen = captureGeneration?.call() ?? 0;
+        final genValid = isGenerationValid;
         final outerFromDeviceId = map['fromDeviceId'] as String?;
         final payload = map['payload'];
         if (payload is! Map<String, dynamic>) return;
 
-        final genCheck = isGenerationCurrent;
         final decision = await inboundGuard.verifyAndAccept(
           message: payload,
           settings: connSettings,
@@ -224,11 +230,11 @@ class CloudRelayService {
           isGenerationCurrent: () =>
               gen == _connectGen &&
               _settings == connSettings &&
-              (genCheck == null || genCheck()),
+              (genValid == null || genValid(capturedGen)),
         );
         if (decision.status == InboundStatus.accepted &&
             decision.record != null) {
-          await onIncomingTransfer(decision.record!);
+          await onIncomingTransfer(decision.record!, capturedGen);
         }
       }
     } catch (_) {

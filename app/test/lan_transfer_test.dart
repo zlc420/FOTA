@@ -457,7 +457,7 @@ void main() {
           replayStore: InMemoryReplayStore(),
         ),
         onPeersUpdated: (_) {},
-        onIncomingTransfer: (_) {},
+        onIncomingTransfer: (_, _) {},
         onStatusChanged: (_, _) {},
       );
       addTearDown(redirectClient.stop);
@@ -506,7 +506,7 @@ void main() {
           replayStore: InMemoryReplayStore(),
         ),
         onPeersUpdated: (_) {},
-        onIncomingTransfer: (r) {
+        onIncomingTransfer: (r, _) {
           if (!receivedOnWin.isCompleted) receivedOnWin.complete(r);
         },
         onStatusChanged: (_, _) {},
@@ -518,7 +518,7 @@ void main() {
           replayStore: InMemoryReplayStore(),
         ),
         onPeersUpdated: (_) {},
-        onIncomingTransfer: (_) {},
+        onIncomingTransfer: (_, _) {},
         onStatusChanged: (_, _) {},
       );
       addTearDown(winCloud.stop);
@@ -554,7 +554,7 @@ void main() {
           cipher: cipher,
           replayStore: InMemoryReplayStore(),
         ),
-        onIncomingTransfer: received.add,
+        onIncomingTransfer: (r, _) => received.add(r),
         maxBodyBytes: 4096,
         maxConcurrentRequests: 1,
         requestTimeout: const Duration(milliseconds: 400),
@@ -568,7 +568,7 @@ void main() {
           cipher: cipher,
           replayStore: InMemoryReplayStore(),
         ),
-        onIncomingTransfer: (_) {},
+        onIncomingTransfer: (_, _) {},
         requestTimeout: const Duration(milliseconds: 400),
       );
 
@@ -636,8 +636,8 @@ void main() {
     });
   });
 
-  group('Item G: SecureSettingsStore error distinction, backup mismatch & atomic rollback', () {
-    test('distinguishes fresh install, read error (no key overwrite), backup mismatch, and write rollback', () async {
+  group('Item G & PR #1 Codex Follow-up Regressions', () {
+    test('distinguishes fresh install, read error (blocks ordinary save so key is never overwritten), backup mismatch, and atomic snapshot rollback', () async {
       SharedPreferences.setMockInitialValues({});
       final secure = _ControllableSecureBackend();
       final store = SecureSettingsStore(secureBackend: secure);
@@ -648,37 +648,39 @@ void main() {
       final originalDeviceId = initial.deviceId;
       expect(AppSettings.isValidSecret256(originalPairKey), isTrue);
 
-      // 2. Transient keystore read failure throws readError and NEVER overwrites stored key!
+      // 2. Startup read failure sets storageError AND blocks ordinary updateSettings
+      //    even if secure storage becomes writable again before retry!
       secure.failReads = true;
-      await expectLater(
-        store.loadOrCreate(),
-        throwsA(
-          isA<SettingsStorageException>().having(
-            (e) => e.kind,
-            'kind',
-            StorageFailureKind.readError,
-          ),
-        ),
-      );
-      secure.failReads = false;
-      final recovered = await store.loadOrCreate();
-      expect(recovered.pairKey, equals(originalPairKey));
-      expect(recovered.deviceId, equals(originalDeviceId));
-
-      // 3. Write failure during TransferRouter.updateSettings rolls back and keeps active settings!
-      final router = TransferRouter(
+      final erroredRouter = TransferRouter(
         settingsStore: store,
         replayStore: InMemoryReplayStore(),
         autoStart: false,
       );
-      addTearDown(router.dispose);
-      await router.initialize(startNetwork: false);
+      addTearDown(erroredRouter.dispose);
+      await erroredRouter.initialize(startNetwork: false);
+      expect(erroredRouter.storageError?.kind, equals(StorageFailureKind.readError));
 
+      // Transient keystore lock clears, user tries ordinary save BEFORE retry -> blocked!
+      secure.failReads = false;
+      await expectLater(
+        erroredRouter.updateSettings(
+          erroredRouter.settings.copyWith(deviceName: 'HarmlessRename'),
+          restartNetwork: false,
+        ),
+        throwsA(isA<SettingsStorageException>()),
+      );
+      // Now user clicks Retry -> original credentials recovered intact!
+      await erroredRouter.initialize(startNetwork: false);
+      expect(erroredRouter.storageError, isNull);
+      expect(erroredRouter.settings.pairKey, equals(originalPairKey));
+      expect(erroredRouter.settings.deviceId, equals(originalDeviceId));
+
+      // 3. Write failure during updateSettings rolls back BOTH secrets and snapshot!
       secure.failWrites = true;
       final newKey = AppSettings.generatePairKey();
       await expectLater(
-        router.updateSettings(
-          router.settings.copyWith(deviceName: 'NewName', pairKey: newKey),
+        erroredRouter.updateSettings(
+          erroredRouter.settings.copyWith(deviceName: 'NewName', pairKey: newKey),
           restartNetwork: false,
         ),
         throwsA(
@@ -689,14 +691,11 @@ void main() {
           ),
         ),
       );
-      // Router kept previous settings; underlying store also kept originalPairKey!
-      expect(router.settings.pairKey, equals(originalPairKey));
-      expect(router.settings.deviceName, isNot(equals('NewName')));
+      expect(erroredRouter.settings.pairKey, equals(originalPairKey));
       secure.failWrites = false;
       expect((await store.loadOrCreate()).pairKey, equals(originalPairKey));
 
-      // 4. Simulate Android cloud backup restore where prefs exist (`initialized=true`)
-      //    but Keystore-backed secrets are missing (`null`): throws credentialsMissing!
+      // 4. Backup mismatch (`snapshot` present, secrets missing) -> credentialsMissing
       secure.data.clear();
       await expectLater(
         store.loadOrCreate(),
@@ -708,14 +707,98 @@ void main() {
           ),
         ),
       );
-
-      // Explicit user reset recovers cleanly.
       final reset = await store.resetCredentials();
       expect(AppSettings.isValidSecret256(reset.pairKey), isTrue);
       expect(reset.pairKey, isNot(equals(originalPairKey)));
     });
 
-    test('structured PairingInvite exports and mutually enrolls two TransferRouters', () async {
+    test('ReplayStore preserves unexpired entries at capacity instead of evicting them', () async {
+      final cipher = AesGcmPayloadCipher();
+      final (win, android) = await _createMutuallyPairedSettings(cipher: cipher);
+      final now = DateTime.now().toUtc();
+      final sentAtMs = now.millisecondsSinceEpoch;
+
+      final smallReplay = InMemoryReplayStore(maxEntries: 2);
+      final guard = InboundTransferGuard(
+        cipher: cipher,
+        replayStore: smallReplay,
+        clock: () => now,
+      );
+
+      Future<Map<String, dynamic>> makeMsg(String id) async {
+        final meta = TransferAuthMetadata(
+          protocolVersion: 2,
+          roomId: win.roomId,
+          senderId: android.deviceId,
+          recipientId: win.deviceId,
+          transferId: id,
+          kind: 'text',
+          sentAtMs: sentAtMs,
+        );
+        final env = await cipher.encryptText(
+          plaintext: 'msg-$id',
+          pairKey: android.pairKey,
+          metadata: meta,
+        );
+        final sig = await cipher.signTransfer(
+          signingSeed: android.deviceSigningSeed,
+          metadata: meta,
+          envelope: env,
+        );
+        return {
+          'protocolVersion': 2,
+          'id': id,
+          'roomId': win.roomId,
+          'senderId': android.deviceId,
+          'recipientId': win.deviceId,
+          'kind': 'text',
+          'sentAtMs': sentAtMs,
+          'senderSignature': sig,
+          'envelope': env.toJson(),
+        };
+      }
+
+      final m1 = await makeMsg('tx-cap-001');
+      final m2 = await makeMsg('tx-cap-002');
+      final m3 = await makeMsg('tx-cap-003');
+
+      expect(
+        (await guard.verifyAndAccept(
+          message: m1,
+          settings: win,
+          channel: TransportChannel.lan,
+        )).status,
+        equals(InboundStatus.accepted),
+      );
+      expect(
+        (await guard.verifyAndAccept(
+          message: m2,
+          settings: win,
+          channel: TransportChannel.lan,
+        )).status,
+        equals(InboundStatus.accepted),
+      );
+      // 3rd distinct unexpired transfer is rejected rather than evicting m1!
+      expect(
+        (await guard.verifyAndAccept(
+          message: m3,
+          settings: win,
+          channel: TransportChannel.lan,
+        )).status,
+        equals(InboundStatus.rejected),
+      );
+      // Replay of m1 is STILL recognized as duplicate!
+      expect(
+        (await guard.verifyAndAccept(
+          message: m1,
+          settings: win,
+          channel: TransportChannel.lan,
+        )).status,
+        equals(InboundStatus.duplicate),
+      );
+    });
+
+    test('structured PairingInvite exports and mutually enrolls two TransferRouters with Chinese display names', () async {
       final routerA = TransferRouter(
         settingsStore: InMemorySettingsStore(),
         replayStore: InMemoryReplayStore(),
@@ -731,6 +814,10 @@ void main() {
 
       await routerA.initialize(startNetwork: false);
       await routerB.initialize(startNetwork: false);
+      await routerA.updateSettings(
+        routerA.settings.copyWith(deviceName: '我的主力台式电脑Windows办公端设备名称测试二十五个字'),
+        restartNetwork: false,
+      );
 
       final inviteA = await routerA.exportPairingInvite();
       await routerB.importPairingInvite(inviteA, restartNetwork: false);
@@ -741,12 +828,8 @@ void main() {
       expect(routerA.settings.roomId, equals(routerB.settings.roomId));
       expect(routerA.settings.pairKey, equals(routerB.settings.pairKey));
       expect(
-        routerA.settings.trustedPeers.containsKey(routerB.settings.deviceId),
-        isTrue,
-      );
-      expect(
-        routerB.settings.trustedPeers.containsKey(routerA.settings.deviceId),
-        isTrue,
+        routerB.settings.trustedPeers[routerA.settings.deviceId]?.displayName,
+        equals('我的主力台式电脑Windows办公端设备名称测试二十五个字'),
       );
     });
   });

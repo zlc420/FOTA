@@ -10,6 +10,7 @@ import '../router/inbound_guard.dart';
 
 typedef IncomingTransferCallback = FutureOr<void> Function(
   TransferRecord record,
+  int capturedGeneration,
 );
 
 class _PayloadTooLargeException implements Exception {
@@ -22,7 +23,8 @@ class LanTransferService {
     required this.cipher,
     required this.inboundGuard,
     required this.onIncomingTransfer,
-    this.isGenerationCurrent,
+    this.captureGeneration,
+    this.isGenerationValid,
     this.maxBodyBytes = ProtocolConstants.maxLanBodyBytes,
     this.maxAckBytes = ProtocolConstants.maxLanAckBytes,
     this.maxConcurrentRequests = ProtocolConstants.maxLanConcurrentRequests,
@@ -32,7 +34,8 @@ class LanTransferService {
   final PayloadCipher cipher;
   final InboundTransferGuard inboundGuard;
   final IncomingTransferCallback onIncomingTransfer;
-  final bool Function()? isGenerationCurrent;
+  final int Function()? captureGeneration;
+  final bool Function(int capturedGen)? isGenerationValid;
   final int maxBodyBytes;
   final int maxAckBytes;
   final int maxConcurrentRequests;
@@ -118,6 +121,8 @@ class LanTransferService {
       }
 
       if (request.method == 'POST' && request.uri.path == '/api/v1/transfer') {
+        final capturedGen = captureGeneration?.call() ?? 0;
+        final genValid = isGenerationValid;
         final rawBody = await _readBoundedBody(
           request,
           contentLength: request.contentLength,
@@ -135,19 +140,19 @@ class LanTransferService {
           return;
         }
 
-        final genCheck = isGenerationCurrent;
         final decision = await inboundGuard.verifyAndAccept(
           message: decoded,
           settings: settings,
           channel: TransportChannel.lan,
           isGenerationCurrent: () =>
-              _settings == settings && (genCheck == null || genCheck()),
+              _settings == settings &&
+              (genValid == null || genValid(capturedGen)),
         );
 
         switch (decision.status) {
           case InboundStatus.accepted:
             final record = decision.record!;
-            await onIncomingTransfer(record);
+            await onIncomingTransfer(record, capturedGen);
             final ackBody = await _buildSignedAck(
               settings: settings,
               senderId: decision.senderId!,

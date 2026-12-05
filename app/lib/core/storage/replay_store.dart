@@ -4,11 +4,21 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/app_config.dart';
 
+class ReplayCapacityExceededException implements Exception {
+  const ReplayCapacityExceededException();
+
+  @override
+  String toString() =>
+      'ReplayCapacityExceededException: active anti-replay window is full';
+}
+
 /// Persistent metadata-only anti-replay store partitioned by
 /// `(roomId, keyEpoch, senderId, transferId)`.
 ///
 /// Stores ONLY expiration timestamps (`expiresAtMs`) — never plaintext message
-/// content — and enforces bounded capacity + expiry cleanup.
+/// content — and NEVER evicts unexpired entries (rejecting new arrivals with
+/// [ReplayCapacityExceededException] if all [maxEntries] slots hold active,
+/// unexpired transfers).
 abstract class ReplayStore {
   Future<bool> checkAndRecord({
     required String partitionKey,
@@ -55,7 +65,7 @@ class PrefsReplayStore implements ReplayStore {
           });
         }
       } catch (_) {
-        // Ignore corrupt replay cache and rebuild cleanly.
+        // Rebuild cleanly if corrupt.
       }
     }
     _cache = loaded;
@@ -70,7 +80,7 @@ class PrefsReplayStore implements ReplayStore {
     final map = await _ensureLoaded();
     final nowMs = now.toUtc().millisecondsSinceEpoch;
 
-    // Evict expired entries first.
+    // Only evict expired entries; NEVER evict unexpired entries.
     map.removeWhere((_, expMs) => expMs <= nowMs);
 
     final existingExp = map[partitionKey];
@@ -78,14 +88,8 @@ class PrefsReplayStore implements ReplayStore {
       return false; // Duplicate within retention window
     }
 
-    // Enforce bounded capacity by evicting earliest-expiring entries.
     if (map.length >= maxEntries) {
-      final sorted = map.entries.toList()
-        ..sort((a, b) => a.value.compareTo(b.value));
-      final removeCount = (map.length - maxEntries) + 1;
-      for (var i = 0; i < removeCount && i < sorted.length; i++) {
-        map.remove(sorted[i].key);
-      }
+      throw const ReplayCapacityExceededException();
     }
 
     map[partitionKey] = now.toUtc().add(retention).millisecondsSinceEpoch;
@@ -123,12 +127,7 @@ class InMemoryReplayStore implements ReplayStore {
     }
 
     if (_entries.length >= maxEntries) {
-      final sorted = _entries.entries.toList()
-        ..sort((a, b) => a.value.compareTo(b.value));
-      final removeCount = (_entries.length - maxEntries) + 1;
-      for (var i = 0; i < removeCount && i < sorted.length; i++) {
-        _entries.remove(sorted[i].key);
-      }
+      throw const ReplayCapacityExceededException();
     }
 
     _entries[partitionKey] = now.toUtc().add(retention).millisecondsSinceEpoch;

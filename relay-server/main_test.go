@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -397,3 +398,46 @@ func TestSlowConsumerDeterministicallyIsolatedWithoutDisconnectingFastPeer(t *te
 		t.Fatalf("expected slow consumer to be evicted so room peers drop back to 2")
 	}
 }
+
+func TestUnwritableStateFileFailsRegistrationAndUnicodeDeviceNameAllowed(t *testing.T) {
+	blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+	unwritableCfg := DefaultHubConfig()
+	unwritableCfg.StateFilePath = filepath.Join(blockerFile, "relay-state.json")
+	hubBad := newTestHub(t, unwritableCfg)
+	// Replace parent path with a regular file after startup so runtime persistence fails.
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("create blocker file failed: %v", err)
+	}
+	srvBad := httptest.NewServer(newMux(hubBad))
+	defer srvBad.Close()
+
+	cFail := dialAuthedWS(t, srvBad.URL, "room-unwritable", testRoomTokenA, "win-1", testDevAuth1, "WinPC", "windows")
+	defer cFail.CloseNow()
+	expectPolicyViolationClose(t, cFail)
+
+	hubBad.mu.RLock()
+	_, regExists := hubBad.registry["room-unwritable"]
+	_, sessExists := hubBad.sessions["room-unwritable"]
+	hubBad.mu.RUnlock()
+	if regExists || sessExists {
+		t.Fatalf("expected failed state persistence to roll back registry and session")
+	}
+
+	// Verify 30-character Chinese deviceName (30 runes, 90 UTF-8 bytes) is accepted, while 65 runes is rejected.
+	srvOk := httptest.NewServer(newMux(newTestHub(t, DefaultHubConfig())))
+	defer srvOk.Close()
+
+	chineseName30 := strings.Repeat("隔空传", 10) // 30 runes, 90 bytes
+	cOk := dialAuthedWS(t, srvOk.URL, "room-utf8", testRoomTokenA, "win-utf8", testDevAuth1, chineseName30, "windows")
+	defer cOk.CloseNow()
+	env := readEnvelope(t, cOk)
+	if env.Type != "peers" || len(env.Peers) != 1 || env.Peers[0].DeviceName != chineseName30 {
+		t.Fatalf("expected 30-rune Chinese deviceName to succeed, got %+v", env)
+	}
+
+	tooLong65 := strings.Repeat("测", 65)
+	cTooLong := dialAuthedWS(t, srvOk.URL, "room-utf8", testRoomTokenA, "and-utf8", testDevAuth2, tooLong65, "android")
+	defer cTooLong.CloseNow()
+	expectPolicyViolationClose(t, cTooLong)
+}
+

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 )
@@ -406,8 +407,6 @@ func (h *Hub) register(c *Client, roomTokenHash [32]byte) error {
 			Members:   make(map[string]MemberRecord),
 			CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		}
-		h.registry[c.roomID] = reg
-		stateChanged = true
 	} else {
 		if !constantTimeHexEqual(reg.TokenHash, roomTokenHex) {
 			h.mu.Unlock()
@@ -415,23 +414,23 @@ func (h *Hub) register(c *Client, roomTokenHash [32]byte) error {
 		}
 	}
 
-	member, memberExists := reg.Members[c.info.DeviceID]
+	prevMember, memberExists := reg.Members[c.info.DeviceID]
+	updatedMember := prevMember
 	if memberExists {
-		if member.Revoked {
+		if prevMember.Revoked {
 			h.mu.Unlock()
 			return errDeviceRevoked
 		}
-		if !constantTimeHexEqual(member.DeviceAuthHash, devAuthHex) {
+		if !constantTimeHexEqual(prevMember.DeviceAuthHash, devAuthHex) {
 			h.mu.Unlock()
 			return errDeviceAuthMismatch
 		}
-		if c.info.PublicKey != "" && member.PublicKey != "" && member.PublicKey != c.info.PublicKey {
+		if c.info.PublicKey != "" && prevMember.PublicKey != "" && prevMember.PublicKey != c.info.PublicKey {
 			h.mu.Unlock()
 			return errDeviceAuthMismatch
 		}
-		if c.info.PublicKey != "" && member.PublicKey == "" {
-			member.PublicKey = c.info.PublicKey
-			reg.Members[c.info.DeviceID] = member
+		if c.info.PublicKey != "" && prevMember.PublicKey == "" {
+			updatedMember.PublicKey = c.info.PublicKey
 			stateChanged = true
 		}
 	} else {
@@ -439,7 +438,7 @@ func (h *Hub) register(c *Client, roomTokenHash [32]byte) error {
 			h.mu.Unlock()
 			return errRoomCapacityLimit
 		}
-		reg.Members[c.info.DeviceID] = MemberRecord{
+		updatedMember = MemberRecord{
 			DeviceAuthHash: devAuthHex,
 			PublicKey:      c.info.PublicKey,
 			RegisteredAt:   time.Now().UTC().Format(time.RFC3339),
@@ -448,16 +447,12 @@ func (h *Hub) register(c *Client, roomTokenHash [32]byte) error {
 	}
 
 	sess, sessExists := h.sessions[c.roomID]
-	if !sessExists {
-		sess = &RoomSession{clients: make(map[string]*Client)}
-		h.sessions[c.roomID] = sess
-	}
-
 	var replaced *Client
-	if existing, dup := sess.clients[c.info.DeviceID]; dup {
-		replaced = existing
-	} else {
-		if len(sess.clients) >= h.cfg.MaxClientsPerRoom {
+	if sessExists {
+		replaced = sess.clients[c.info.DeviceID]
+	}
+	if replaced == nil {
+		if sessExists && len(sess.clients) >= h.cfg.MaxClientsPerRoom {
 			h.mu.Unlock()
 			return errRoomCapacityLimit
 		}
@@ -465,15 +460,37 @@ func (h *Hub) register(c *Client, roomTokenHash [32]byte) error {
 			h.mu.Unlock()
 			return errServerCapacityLimit
 		}
-		h.totalSessions++
 	}
 
-	sess.clients[c.info.DeviceID] = c
+	if !roomExists {
+		stateChanged = true
+		h.registry[c.roomID] = reg
+	}
+	reg.Members[c.info.DeviceID] = updatedMember
+
 	if stateChanged {
 		if err := h.saveStateLocked(); err != nil {
-			log.Printf("warning: failed to persist relay state: %v", err)
+			// Undo in-memory registry changes so unpersisted admission is never acknowledged.
+			if !roomExists {
+				delete(h.registry, c.roomID)
+			} else if !memberExists {
+				delete(reg.Members, c.info.DeviceID)
+			} else {
+				reg.Members[c.info.DeviceID] = prevMember
+			}
+			h.mu.Unlock()
+			return fmt.Errorf("failed to persist admission state: %w", err)
 		}
 	}
+
+	if !sessExists {
+		sess = &RoomSession{clients: make(map[string]*Client)}
+		h.sessions[c.roomID] = sess
+	}
+	if replaced == nil {
+		h.totalSessions++
+	}
+	sess.clients[c.info.DeviceID] = c
 	h.mu.Unlock()
 
 	if replaced != nil {
@@ -510,14 +527,19 @@ func (h *Hub) revokeMember(actor *Client, targetDeviceID string) error {
 		h.mu.Unlock()
 		return errInvalidRoomAuth
 	}
-	m, exists := reg.Members[targetDeviceID]
+	prev, exists := reg.Members[targetDeviceID]
 	if !exists {
 		h.mu.Unlock()
 		return nil
 	}
-	m.Revoked = true
-	reg.Members[targetDeviceID] = m
-	_ = h.saveStateLocked()
+	updated := prev
+	updated.Revoked = true
+	reg.Members[targetDeviceID] = updated
+	if err := h.saveStateLocked(); err != nil {
+		reg.Members[targetDeviceID] = prev
+		h.mu.Unlock()
+		return err
+	}
 
 	var kicked *Client
 	if sess, sok := h.sessions[actor.roomID]; sok {
@@ -546,8 +568,13 @@ func (h *Hub) rotateRoomToken(actor *Client, newRoomToken string) error {
 		h.mu.Unlock()
 		return errInvalidRoomAuth
 	}
+	prevHex := reg.TokenHash
 	reg.TokenHash = newHex
-	_ = h.saveStateLocked()
+	if err := h.saveStateLocked(); err != nil {
+		reg.TokenHash = prevHex
+		h.mu.Unlock()
+		return err
+	}
 	h.mu.Unlock()
 	return nil
 }
@@ -721,7 +748,9 @@ func newMux(hub *Hub) *http.ServeMux {
 			len(roomToken) < 16 || len(roomToken) > maxTokenLen ||
 			len(deviceAuth) < 16 || len(deviceAuth) > maxTokenLen ||
 			len(publicKey) > maxTokenLen ||
-			len(deviceName) > maxNameLen ||
+			!utf8.ValidString(deviceName) ||
+			utf8.RuneCountInString(deviceName) > maxNameLen ||
+			len(deviceName) > maxNameLen*4 ||
 			len(platform) > maxPlatformLen {
 			_ = conn.Close(websocket.StatusPolicyViolation, "invalid auth field bounds")
 			return
@@ -756,7 +785,19 @@ func newMux(hub *Hub) *http.ServeMux {
 		roomTokenHash := sha256.Sum256([]byte(roomToken))
 		if err := hub.register(client, roomTokenHash); err != nil {
 			clientCancel()
-			_ = conn.Close(websocket.StatusPolicyViolation, err.Error())
+			reason := "registration rejected"
+			switch {
+			case errors.Is(err, errInvalidRoomAuth),
+				errors.Is(err, errDeviceAuthMismatch),
+				errors.Is(err, errDeviceRevoked),
+				errors.Is(err, errRoomCapacityLimit),
+				errors.Is(err, errServerCapacityLimit):
+				reason = err.Error()
+			default:
+				log.Printf("relay registration error: %v", err)
+				reason = "admission persistence failed"
+			}
+			_ = conn.Close(websocket.StatusPolicyViolation, reason)
 			return
 		}
 
