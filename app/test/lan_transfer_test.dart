@@ -921,5 +921,123 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 100));
       expect(router.history, isEmpty);
     });
+
+    test('PrefsReplayStore does not retain tentative cache entry when persistence throws, and SecureSettingsStore serializes concurrent saves', () async {
+      SharedPreferences.setMockInitialValues({});
+      var throwOnPrefs = false;
+      final realPrefs = await SharedPreferences.getInstance();
+
+      final replayStore = PrefsReplayStore(
+        prefsProvider: () async {
+          if (throwOnPrefs) {
+            throw StateError('Simulated disk error');
+          }
+          return realPrefs;
+        },
+      );
+
+      final now = DateTime.now().toUtc();
+      // Warm `_cache` first, then make persistence throw on a new transfer:
+      expect(
+        await replayStore.checkAndRecord(
+          partitionKey: 'warm-key',
+          now: now,
+          retention: const Duration(minutes: 10),
+        ),
+        isTrue,
+      );
+
+      throwOnPrefs = true;
+      await expectLater(
+        replayStore.checkAndRecord(
+          partitionKey: 'tentative-key-1',
+          now: now,
+          retention: const Duration(minutes: 10),
+        ),
+        throwsStateError,
+      );
+
+      // Once disk error clears, retrying `tentative-key-1` MUST succeed (not false duplicate)!
+      throwOnPrefs = false;
+      expect(
+        await replayStore.checkAndRecord(
+          partitionKey: 'tentative-key-1',
+          now: now,
+          retention: const Duration(minutes: 10),
+        ),
+        isTrue,
+      );
+
+      // Concurrent SecureSettingsStore saves: 1st fails read-back verification, 2nd succeeds ->
+      // 1st save's rollback MUST complete BEFORE 2nd save runs, leaving 2nd save's snapshot & key consistent!
+      SharedPreferences.setMockInitialValues({});
+      var corruptFirstVerify = false;
+      final baseBackend = _ControllableSecureBackend();
+      final flakyFirstVerifyBackend = _FirstVerifyFailBackend(
+        baseBackend,
+        shouldCorruptOnce: () {
+          if (corruptFirstVerify) {
+            corruptFirstVerify = false;
+            return true;
+          }
+          return false;
+        },
+      );
+
+      final store = SecureSettingsStore(secureBackend: flakyFirstVerifyBackend);
+      final initial = await store.loadOrCreate();
+      // Arm corruption for s1's read-back verification while concurrent s2 succeeds:
+      flakyFirstVerifyBackend.resetCounter();
+      corruptFirstVerify = true;
+
+      final s1 = initial.copyWith(
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+      );
+      final s2 = initial.copyWith(
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+      );
+
+      final f1 = store.save(s1);
+      final f2 = store.save(s2);
+
+      await expectLater(f1, throwsA(isA<SettingsStorageException>()));
+      await f2;
+
+      final loaded = await store.loadOrCreate();
+      expect(loaded.roomId, equals(s2.roomId));
+      expect(loaded.pairKey, equals(s2.pairKey));
+    });
   });
+}
+
+class _FirstVerifyFailBackend implements SecureKvBackend {
+  _FirstVerifyFailBackend(this._inner, {required this.shouldCorruptOnce});
+
+  final _ControllableSecureBackend _inner;
+  final bool Function() shouldCorruptOnce;
+  int _writesInTx = 0;
+
+  void resetCounter() => _writesInTx = 0;
+
+  @override
+  Future<String?> read(String key) async {
+    await Future<void>.delayed(const Duration(milliseconds: 2));
+    if (_writesInTx >= 3 && shouldCorruptOnce()) {
+      _writesInTx = 0;
+      return 'corrupted-readback';
+    }
+    return _inner.read(key);
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    await Future<void>.delayed(const Duration(milliseconds: 2));
+    _writesInTx++;
+    await _inner.write(key, value);
+  }
+
+  @override
+  Future<void> delete(String key) => _inner.delete(key);
 }

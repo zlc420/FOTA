@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -68,6 +69,22 @@ class SecureSettingsStore implements SettingsStore {
   final SecureKvBackend _secure;
   final Future<SharedPreferences> Function() _prefsProvider;
 
+  /// Serializes all read / write / verify / rollback transactions so overlapping
+  /// callers can never interleave or roll back over a newer committed state.
+  Future<void> _txLock = Future<void>.value();
+
+  Future<T> _runExclusive<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _txLock = _txLock.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
   /// Non-secret configuration is stored as ONE atomic JSON snapshot key so
   /// partial multi-key preference writes can never leave inconsistent state.
   static const _kSnapshot = 'fota.v2.settingsSnapshot';
@@ -77,7 +94,17 @@ class SecureSettingsStore implements SettingsStore {
   static const _kSigningSeed = 'fota.v2.secret.signingSeed';
 
   @override
-  Future<AppSettings> loadOrCreate() async {
+  Future<AppSettings> loadOrCreate() => _runExclusive(_loadOrCreateUnlocked);
+
+  @override
+  Future<void> save(AppSettings settings) =>
+      _runExclusive(() => _saveUnlocked(settings));
+
+  @override
+  Future<AppSettings> resetCredentials() =>
+      _runExclusive(_resetCredentialsUnlocked);
+
+  Future<AppSettings> _loadOrCreateUnlocked() async {
     final SharedPreferences prefs;
     try {
       prefs = await _prefsProvider();
@@ -119,7 +146,7 @@ class SecureSettingsStore implements SettingsStore {
         pairKey: AppSettings.generatePairKey(),
         relayUrl: '',
       );
-      await save(fresh);
+      await _saveUnlocked(fresh);
       return fresh;
     }
 
@@ -177,10 +204,10 @@ class SecureSettingsStore implements SettingsStore {
       deviceId: deviceId,
       deviceSecret: deviceSecret,
       deviceSigningSeed: signingSeed,
-      deviceName: (deviceName != null &&
-              AppSettings.isValidDisplayName(deviceName))
-          ? deviceName.trim()
-          : PlatformAdapter.defaultDeviceName,
+      deviceName:
+          (deviceName != null && AppSettings.isValidDisplayName(deviceName))
+              ? deviceName.trim()
+              : PlatformAdapter.defaultDeviceName,
       roomId: roomId,
       pairKey: pairKey,
       relayUrl: relayUrl,
@@ -207,8 +234,7 @@ class SecureSettingsStore implements SettingsStore {
     return Map.unmodifiable(out);
   }
 
-  @override
-  Future<void> save(AppSettings settings) async {
+  Future<void> _saveUnlocked(AppSettings settings) async {
     if (!AppSettings.isValidIdentifier(settings.deviceId) ||
         !AppSettings.isValidIdentifier(settings.roomId) ||
         !AppSettings.isValidDisplayName(settings.deviceName) ||
@@ -320,8 +346,7 @@ class SecureSettingsStore implements SettingsStore {
     } catch (_) {}
   }
 
-  @override
-  Future<AppSettings> resetCredentials() async {
+  Future<AppSettings> _resetCredentialsUnlocked() async {
     final fresh = AppSettings(
       deviceId: AppSettings.generateDeviceId(),
       deviceSecret: AppSettings.generateDeviceSecret(),
@@ -331,7 +356,7 @@ class SecureSettingsStore implements SettingsStore {
       pairKey: AppSettings.generatePairKey(),
       relayUrl: '',
     );
-    await save(fresh);
+    await _saveUnlocked(fresh);
     return fresh;
   }
 }

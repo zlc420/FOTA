@@ -39,17 +39,9 @@ class PrefsReplayStore implements ReplayStore {
   static const _kReplayKey = 'fota.v2.replayMetadata';
 
   Map<String, int>? _cache;
-  Future<void>? _loadFuture;
 
-  Future<Map<String, int>> _ensureLoaded() async {
+  Future<Map<String, int>> _ensureLoaded(SharedPreferences prefs) async {
     if (_cache != null) return _cache!;
-    _loadFuture ??= _loadFromPrefs();
-    await _loadFuture;
-    return _cache!;
-  }
-
-  Future<void> _loadFromPrefs() async {
-    final prefs = await _prefsProvider();
     final raw = prefs.getString(_kReplayKey);
     final loaded = <String, int>{};
     if (raw != null && raw.isNotEmpty) {
@@ -69,6 +61,7 @@ class PrefsReplayStore implements ReplayStore {
       }
     }
     _cache = loaded;
+    return _cache!;
   }
 
   @override
@@ -77,29 +70,37 @@ class PrefsReplayStore implements ReplayStore {
     required DateTime now,
     required Duration retention,
   }) async {
-    final map = await _ensureLoaded();
+    final prefs = await _prefsProvider();
+    final current = await _ensureLoaded(prefs);
     final nowMs = now.toUtc().millisecondsSinceEpoch;
 
-    // Only evict expired entries; NEVER evict unexpired entries.
-    map.removeWhere((_, expMs) => expMs <= nowMs);
+    // Build candidate map on a copy so exceptions/failures never leave tentative entries in `_cache`.
+    final nextMap = <String, int>{};
+    current.forEach((key, expMs) {
+      if (expMs > nowMs) {
+        nextMap[key] = expMs;
+      }
+    });
 
-    final existingExp = map[partitionKey];
+    final existingExp = nextMap[partitionKey];
     if (existingExp != null && existingExp > nowMs) {
+      _cache = nextMap;
       return false; // Duplicate within retention window
     }
 
-    if (map.length >= maxEntries) {
+    if (nextMap.length >= maxEntries) {
       throw const ReplayCapacityExceededException();
     }
 
-    map[partitionKey] = now.toUtc().add(retention).millisecondsSinceEpoch;
+    nextMap[partitionKey] = now.toUtc().add(retention).millisecondsSinceEpoch;
 
-    final prefs = await _prefsProvider();
-    final ok = await prefs.setString(_kReplayKey, jsonEncode(map));
+    final ok = await prefs.setString(_kReplayKey, jsonEncode(nextMap));
     if (!ok) {
-      map.remove(partitionKey);
       throw StateError('Failed to persist anti-replay state');
     }
+
+    // Publish in-memory cache update ONLY after persistence succeeds.
+    _cache = nextMap;
     return true;
   }
 }

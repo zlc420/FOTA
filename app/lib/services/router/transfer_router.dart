@@ -91,6 +91,19 @@ class TransferRouter extends ChangeNotifier {
   int _pairingGeneration = 0;
   bool _disposed = false;
   Future<void> _serviceOp = Future<void>.value();
+  Future<void> _settingsOp = Future<void>.value();
+
+  Future<T> _runSettingsOp<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _settingsOp = _settingsOp.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
 
   AppSettings get settings => _settings;
   PayloadCipher get cipher => _cipher;
@@ -102,33 +115,35 @@ class TransferRouter extends ChangeNotifier {
   bool get cloudConnected => _cloudConnected;
   String? get statusMessage => _storageError?.message ?? _statusMessage;
 
-  Future<void> initialize({bool startNetwork = true}) async {
-    if (!_hasExplicitSettings) {
-      try {
-        _settings = await _settingsStore.loadOrCreate();
-        _storageError = null;
-      } on SettingsStorageException catch (e) {
-        _storageError = e;
-        notifyListeners();
-        return;
-      }
-      notifyListeners();
-    }
-    if (startNetwork) {
-      await startServices();
-    }
-  }
+  Future<void> initialize({bool startNetwork = true}) =>
+      _runSettingsOp(() async {
+        if (!_hasExplicitSettings) {
+          try {
+            _settings = await _settingsStore.loadOrCreate();
+            _storageError = null;
+          } on SettingsStorageException catch (e) {
+            _storageError = e;
+            notifyListeners();
+            return;
+          }
+          notifyListeners();
+        }
+        if (startNetwork) {
+          await startServices();
+        }
+      });
 
-  Future<void> resetCredentialsAndStart({bool startNetwork = true}) async {
-    _settings = await _settingsStore.resetCredentials();
-    _storageError = null;
-    _pairingGeneration++;
-    _peers.clear();
-    notifyListeners();
-    if (startNetwork) {
-      await startServices();
-    }
-  }
+  Future<void> resetCredentialsAndStart({bool startNetwork = true}) =>
+      _runSettingsOp(() async {
+        _settings = await _settingsStore.resetCredentials();
+        _storageError = null;
+        _pairingGeneration++;
+        _peers.clear();
+        notifyListeners();
+        if (startNetwork) {
+          await startServices();
+        }
+      });
 
   Future<void> startServices() {
     _serviceOp = _serviceOp.then((_) => _startServicesLocked());
@@ -193,15 +208,16 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
-  /// Atomically persists [updated] to storage BEFORE switching active settings.
-  ///
-  /// Does NOT clear [ReplayStore] (entries are partitioned by roomId & keyEpoch).
-  /// Increments [_pairingGeneration] if pairing credentials or channel policy
-  /// changed so any in-flight verification from the prior generation is aborted.
   Future<void> updateSettings(
     AppSettings updated, {
     bool restartNetwork = true,
-  }) async {
+  }) =>
+      _runSettingsOp(() => _updateSettingsUnlocked(updated, restartNetwork));
+
+  Future<void> _updateSettingsUnlocked(
+    AppSettings updated,
+    bool restartNetwork,
+  ) async {
     if (_storageError != null) {
       throw _storageError!;
     }
@@ -227,53 +243,55 @@ class TransferRouter extends ChangeNotifier {
     if (_storageError != null) {
       throw _storageError!;
     }
-    final pubKey = await _cipher.derivePublicKey(_settings.deviceSigningSeed);
+    final s = _settings;
+    final pubKey = await _cipher.derivePublicKey(s.deviceSigningSeed);
     return PairingInvite(
-      roomId: _settings.roomId,
-      pairKey: _settings.pairKey,
-      deviceId: _settings.deviceId,
+      roomId: s.roomId,
+      pairKey: s.pairKey,
+      deviceId: s.deviceId,
       publicKey: pubKey,
-      displayName: _settings.deviceName,
-      relayUrl: _settings.relayUrl,
+      displayName: s.deviceName,
+      relayUrl: s.relayUrl,
     ).encode();
   }
 
   Future<TrustedPeer> importPairingInvite(
     String rawInvite, {
     bool restartNetwork = true,
-  }) async {
-    if (_storageError != null) {
-      throw _storageError!;
-    }
-    final invite = PairingInvite.decode(rawInvite);
-    if (invite.deviceId == _settings.deviceId) {
-      throw const FormatException('不能导入本机自己的配对邀请码');
-    }
+  }) =>
+      _runSettingsOp(() async {
+        if (_storageError != null) {
+          throw _storageError!;
+        }
+        final invite = PairingInvite.decode(rawInvite);
+        if (invite.deviceId == _settings.deviceId) {
+          throw const FormatException('不能导入本机自己的配对邀请码');
+        }
 
-    final peer = TrustedPeer(
-      deviceId: invite.deviceId,
-      publicKey: invite.publicKey,
-      displayName: invite.displayName,
-    );
+        final peer = TrustedPeer(
+          deviceId: invite.deviceId,
+          publicKey: invite.publicKey,
+          displayName: invite.displayName,
+        );
 
-    final sameGroup = invite.roomId == _settings.roomId &&
-        invite.pairKey == _settings.pairKey;
-    final updatedPeers = <String, TrustedPeer>{
-      if (sameGroup) ..._settings.trustedPeers,
-      peer.deviceId: peer,
-    };
+        final sameGroup = invite.roomId == _settings.roomId &&
+            invite.pairKey == _settings.pairKey;
+        final updatedPeers = <String, TrustedPeer>{
+          if (sameGroup) ..._settings.trustedPeers,
+          peer.deviceId: peer,
+        };
 
-    final updated = _settings.copyWith(
-      roomId: invite.roomId,
-      pairKey: invite.pairKey,
-      relayUrl:
-          invite.relayUrl.isNotEmpty ? invite.relayUrl : _settings.relayUrl,
-      trustedPeers: Map.unmodifiable(updatedPeers),
-    );
+        final updated = _settings.copyWith(
+          roomId: invite.roomId,
+          pairKey: invite.pairKey,
+          relayUrl:
+              invite.relayUrl.isNotEmpty ? invite.relayUrl : _settings.relayUrl,
+          trustedPeers: Map.unmodifiable(updatedPeers),
+        );
 
-    await updateSettings(updated, restartNetwork: restartNetwork);
-    return peer;
-  }
+        await _updateSettingsUnlocked(updated, restartNetwork);
+        return peer;
+      });
 
   void clearHistory() {
     _history.clear();
