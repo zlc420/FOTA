@@ -15,6 +15,7 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   final TextEditingController _textController = TextEditingController();
   bool _sending = false;
+  int _draftRevision = 0;
 
   @override
   void initState() {
@@ -49,6 +50,7 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     final draft = widget.router.consumeSharedDraft();
     if (draft == null) return;
+    _draftRevision++;
     _textController.text = draft;
     _textController.selection = TextSelection.collapsed(offset: draft.length);
     ScaffoldMessenger.of(context).showSnackBar(
@@ -74,11 +76,15 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _sendText({PeerDevice? target}) async {
     final text = _textController.text;
+    final sentRevision = _draftRevision;
     setState(() => _sending = true);
     final result = await widget.router.sendText(text, target: target);
     if (!mounted) return;
     setState(() => _sending = false);
-    if (result.shouldClearComposer) {
+    if (result.shouldClearComposer &&
+        _draftRevision == sentRevision &&
+        _textController.text == text) {
+      _draftRevision++;
       _textController.clear();
     }
     ScaffoldMessenger.of(context)
@@ -175,6 +181,7 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: _textController,
+                  onChanged: (_) => _draftRevision++,
                   minLines: 2,
                   maxLines: 4,
                   decoration: const InputDecoration(

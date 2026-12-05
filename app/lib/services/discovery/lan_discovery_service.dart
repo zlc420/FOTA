@@ -43,6 +43,7 @@ class LanDiscoveryService {
   final Map<String, DateTime> _lastSeen = {};
 
   bool get isRunning => _listenerSocket != null;
+  bool get hasActiveTimers => _announceTimer != null || _cleanupTimer != null;
 
   static Future<List<NetworkInterface>> _defaultInterfaceLister() {
     return NetworkInterface.list(
@@ -134,6 +135,9 @@ class LanDiscoveryService {
       );
 
       await _broadcastAnnounce(gen);
+      if (gen != _runGen || _listenerSocket != socket) {
+        return;
+      }
 
       _announceTimer = Timer.periodic(
         ProtocolConstants.announceInterval,
@@ -144,9 +148,11 @@ class LanDiscoveryService {
         (_) => _evictExpiredPeers(),
       );
     } catch (_) {
-      _listenerSocket?.close();
-      _listenerSocket = null;
-      await _releaseLockIfHeld();
+      if (gen == _runGen) {
+        _listenerSocket?.close();
+        _listenerSocket = null;
+        await _releaseLockIfHeld();
+      }
       // LAN discovery is best-effort; cloud relay remains available if UDP bind fails.
     }
   }

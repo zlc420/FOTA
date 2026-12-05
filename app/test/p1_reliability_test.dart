@@ -738,6 +738,110 @@ void main() {
       expect(router.pendingSharedDraft, isNull);
     });
   });
+
+  group('PR #2 Codex Review Regressions', () {
+    test('LanDiscoveryService.stop() during initial _broadcastAnnounce await does not install orphaned periodic timers', () async {
+      final enteredInterfaceLister = Completer<void>();
+      final releaseInterfaceLister = Completer<List<NetworkInterface>>();
+      final bridge = NoopPlatformBridge();
+
+      final discovery = LanDiscoveryService(
+        onPeerDiscovered: (_) {},
+        onPeerExpired: (_) {},
+        platformBridge: bridge,
+        interfaceLister: () {
+          if (!enteredInterfaceLister.isCompleted) {
+            enteredInterfaceLister.complete();
+          }
+          return releaseInterfaceLister.future;
+        },
+      );
+
+      final settings = AppSettings(
+        deviceId: 'disc-race-dev-01',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'DiscoveryRace',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: '',
+        discoveryPort: 0,
+        httpPort: 53318,
+      );
+
+      final startFuture = discovery.start(settings, boundHttpPort: 53318);
+      await enteredInterfaceLister.future.timeout(const Duration(seconds: 2));
+
+      // Stop service while start() is suspended inside await _broadcastAnnounce(gen)!
+      await discovery.stop();
+      releaseInterfaceLister.complete(const <NetworkInterface>[]);
+      await startFuture;
+
+      expect(discovery.isRunning, isFalse);
+      expect(discovery.hasActiveTimers, isFalse);
+      expect(bridge.multicastAcquireCount, equals(1));
+      expect(bridge.multicastReleaseCount, equals(1));
+    });
+
+    testWidgets('HomePage preserves newly shared draft when an earlier in-flight send completes', (tester) async {
+      final bridge = NoopPlatformBridge();
+      final router = _ControllableSendRouter(platformBridge: bridge);
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: false);
+
+      await tester.pumpWidget(FotaApp(router: router));
+      await tester.pumpAndSettle();
+
+      // Enter initial text and tap '发送文字':
+      await tester.enterText(find.byType(TextField).first, 'First outbound message');
+      await tester.tap(find.text('发送文字'));
+      await tester.pump();
+      expect(router.pendingSendCompleter, isNotNull);
+
+      // While earlier send is awaiting ACK, Android delivers a new Share Sheet intent
+      // (even if the user shares a brand-new URL):
+      bridge.pushSharedTextForTest('https://example.com/new-intent-during-send');
+      await tester.pumpAndSettle();
+
+      final tfDuring = tester.widget<TextField>(find.byType(TextField).first);
+      expect(
+        tfDuring.controller?.text,
+        equals('https://example.com/new-intent-during-send'),
+      );
+
+      // Now the earlier send completes with deliveredCount: 1 (shouldClearComposer == true):
+      router.pendingSendCompleter!.complete(
+        const SendResult(message: '已送达', deliveredCount: 1),
+      );
+      await tester.pumpAndSettle();
+
+      // Newly shared draft MUST be preserved rather than cleared!
+      final tfAfter = tester.widget<TextField>(find.byType(TextField).first);
+      expect(
+        tfAfter.controller?.text,
+        equals('https://example.com/new-intent-during-send'),
+      );
+    });
+  });
+}
+
+class _ControllableSendRouter extends TransferRouter {
+  _ControllableSendRouter({required PlatformBridge platformBridge})
+      : super(
+          settingsStore: InMemorySettingsStore(),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: platformBridge,
+          autoStart: false,
+        );
+
+  Completer<SendResult>? pendingSendCompleter;
+
+  @override
+  Future<SendResult> sendText(String text, {PeerDevice? target}) {
+    final c = Completer<SendResult>();
+    pendingSendCompleter = c;
+    return c.future;
+  }
 }
 
 extension on TransferRouter {
