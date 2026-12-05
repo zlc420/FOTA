@@ -1009,6 +1009,64 @@ void main() {
       expect(loaded.roomId, equals(s2.roomId));
       expect(loaded.pairKey, equals(s2.pairKey));
     });
+
+    test('migrates compatible legacy installation and blocks silent overwrite on incompatible legacy credentials', () async {
+      // 1. Compatible 256-bit legacy installation upgrades seamlessly:
+      final legacyKey = AppSettings.generatePairKey();
+      final legacySecret = AppSettings.generateDeviceSecret();
+      SharedPreferences.setMockInitialValues({
+        'fota.deviceId': 'legacy-dev-001',
+        'fota.deviceName': 'Legacy WinPC',
+        'fota.roomId': 'fota-legacy-room',
+        'fota.relayUrl': 'wss://relay.example.com/ws',
+        'fota.routePreference': 2,
+        'fota.autoCopyIncomingText': true,
+      });
+      final secure1 = _ControllableSecureBackend();
+      secure1.data['fota.secret.pairKey'] = legacyKey;
+      secure1.data['fota.secret.deviceSecret'] = legacySecret;
+
+      final store1 = SecureSettingsStore(secureBackend: secure1);
+      final migrated = await store1.loadOrCreate();
+      expect(migrated.deviceId, equals('legacy-dev-001'));
+      expect(migrated.deviceName, equals('Legacy WinPC'));
+      expect(migrated.roomId, equals('fota-legacy-room'));
+      expect(migrated.pairKey, equals(legacyKey));
+      expect(migrated.relayUrl, equals('wss://relay.example.com/ws'));
+      expect(migrated.routePreference, equals(TransferRoutePreference.cloudOnly));
+      expect(migrated.autoCopyIncomingText, isTrue);
+      expect(AppSettings.isValidSecret256(migrated.deviceSigningSeed), isTrue);
+
+      // 2. Incompatible weak-passphrase legacy installation is NOT silently overwritten!
+      SharedPreferences.setMockInitialValues({
+        'fota.deviceId': 'legacy-dev-002',
+        'fota.deviceName': 'Old Phone',
+        'fota.roomId': 'fota-home',
+        'fota.relayUrl': 'wss://relay.example.com/ws',
+      });
+      final secure2 = _ControllableSecureBackend();
+      secure2.data['fota.secret.pairKey'] = 'weak-passphrase-123';
+      secure2.data['fota.secret.deviceSecret'] = 'weak-secret-123';
+
+      final store2 = SecureSettingsStore(secureBackend: secure2);
+      await expectLater(
+        store2.loadOrCreate(),
+        throwsA(
+          isA<SettingsStorageException>().having(
+            (e) => e.kind,
+            'kind',
+            StorageFailureKind.credentialsMissing,
+          ),
+        ),
+      );
+      // Original legacy key is untouched until user explicitly resets:
+      expect(secure2.data['fota.secret.pairKey'], equals('weak-passphrase-123'));
+
+      final reset = await store2.resetCredentials();
+      expect(reset.deviceName, equals('Old Phone'));
+      expect(reset.relayUrl, equals('wss://relay.example.com/ws'));
+      expect(AppSettings.isValidSecret256(reset.pairKey), isTrue);
+    });
   });
 }
 

@@ -93,6 +93,16 @@ class SecureSettingsStore implements SettingsStore {
   static const _kDeviceSecret = 'fota.v2.secret.deviceSecret';
   static const _kSigningSeed = 'fota.v2.secret.signingSeed';
 
+  // Legacy (pre-v2 snapshot) keys from earlier Phase 1 builds:
+  static const _kLegacyDeviceId = 'fota.deviceId';
+  static const _kLegacyDeviceName = 'fota.deviceName';
+  static const _kLegacyRoomId = 'fota.roomId';
+  static const _kLegacyRelayUrl = 'fota.relayUrl';
+  static const _kLegacyRoutePreference = 'fota.routePreference';
+  static const _kLegacyAutoCopy = 'fota.autoCopyIncomingText';
+  static const _kLegacyPairKey = 'fota.secret.pairKey';
+  static const _kLegacyDeviceSecret = 'fota.secret.deviceSecret';
+
   @override
   Future<AppSettings> loadOrCreate() => _runExclusive(_loadOrCreateUnlocked);
 
@@ -121,10 +131,19 @@ class SecureSettingsStore implements SettingsStore {
     String? pairKey;
     String? deviceSecret;
     String? signingSeed;
+    String? legacyPairKey;
+    String? legacyDeviceSecret;
     try {
       pairKey = await _secure.read(_kPairKey);
       deviceSecret = await _secure.read(_kDeviceSecret);
       signingSeed = await _secure.read(_kSigningSeed);
+      if (rawSnapshot == null &&
+          pairKey == null &&
+          deviceSecret == null &&
+          signingSeed == null) {
+        legacyPairKey = await _secure.read(_kLegacyPairKey);
+        legacyDeviceSecret = await _secure.read(_kLegacyDeviceSecret);
+      }
     } catch (e) {
       throw SettingsStorageException(
         kind: StorageFailureKind.readError,
@@ -137,6 +156,64 @@ class SecureSettingsStore implements SettingsStore {
         pairKey == null &&
         deviceSecret == null &&
         signingSeed == null) {
+      final legacyDeviceId = prefs.getString(_kLegacyDeviceId);
+      final legacyDeviceName = prefs.getString(_kLegacyDeviceName);
+      final legacyRoomId = prefs.getString(_kLegacyRoomId);
+      final legacyRelayUrl = prefs.getString(_kLegacyRelayUrl);
+      final hasAnyLegacyState = legacyDeviceId != null ||
+          legacyDeviceName != null ||
+          legacyRoomId != null ||
+          legacyRelayUrl != null ||
+          prefs.containsKey(_kLegacyRoutePreference) ||
+          prefs.containsKey(_kLegacyAutoCopy) ||
+          legacyPairKey != null ||
+          legacyDeviceSecret != null;
+
+      if (hasAnyLegacyState) {
+        final relayCandidate = (legacyRelayUrl ?? '').trim();
+        final relayOk = relayCandidate.isEmpty ||
+            AppSettings.validateRelayUrl(relayCandidate).isValid;
+        final canMigrate = legacyDeviceId != null &&
+            AppSettings.isValidIdentifier(legacyDeviceId) &&
+            legacyRoomId != null &&
+            AppSettings.isValidIdentifier(legacyRoomId) &&
+            legacyPairKey != null &&
+            AppSettings.isValidSecret256(legacyPairKey) &&
+            legacyDeviceSecret != null &&
+            AppSettings.isValidSecret256(legacyDeviceSecret) &&
+            relayOk;
+
+        if (!canMigrate) {
+          throw const SettingsStorageException(
+            kind: StorageFailureKind.credentialsMissing,
+            message: '检测到旧版配对凭据不满足 v2 安全要求或已缺失，未自动覆盖原有配置；请显式重置本机凭据后重新配对',
+          );
+        }
+
+        final routeIndex = prefs.getInt(_kLegacyRoutePreference) ?? 0;
+        final routePref = (routeIndex >= 0 &&
+                routeIndex < TransferRoutePreference.values.length)
+            ? TransferRoutePreference.values[routeIndex]
+            : TransferRoutePreference.auto;
+        final migrated = AppSettings(
+          deviceId: legacyDeviceId,
+          deviceSecret: legacyDeviceSecret,
+          deviceSigningSeed: AppSettings.generateSigningSeed(),
+          deviceName: (legacyDeviceName != null &&
+                  AppSettings.isValidDisplayName(legacyDeviceName))
+              ? legacyDeviceName.trim()
+              : PlatformAdapter.defaultDeviceName,
+          roomId: legacyRoomId,
+          pairKey: legacyPairKey,
+          relayUrl: relayCandidate,
+          routePreference: routePref,
+          autoCopyIncomingText: prefs.getBool(_kLegacyAutoCopy) ?? false,
+        );
+        await _saveUnlocked(migrated);
+        await _purgeLegacyKeys(prefs);
+        return migrated;
+      }
+
       final fresh = AppSettings(
         deviceId: AppSettings.generateDeviceId(),
         deviceSecret: AppSettings.generateDeviceSecret(),
@@ -346,17 +423,41 @@ class SecureSettingsStore implements SettingsStore {
     } catch (_) {}
   }
 
+  Future<void> _purgeLegacyKeys(SharedPreferences prefs) async {
+    try {
+      await prefs.remove(_kLegacyDeviceId);
+      await prefs.remove(_kLegacyDeviceName);
+      await prefs.remove(_kLegacyRoomId);
+      await prefs.remove(_kLegacyRelayUrl);
+      await prefs.remove(_kLegacyRoutePreference);
+      await prefs.remove(_kLegacyAutoCopy);
+      await _secure.delete(_kLegacyPairKey);
+      await _secure.delete(_kLegacyDeviceSecret);
+    } catch (_) {
+      // Best-effort cleanup after v2 snapshot is safely committed.
+    }
+  }
+
   Future<AppSettings> _resetCredentialsUnlocked() async {
+    final prefs = await _prefsProvider();
+    final legacyName = prefs.getString(_kLegacyDeviceName);
+    final legacyRelay = (prefs.getString(_kLegacyRelayUrl) ?? '').trim();
     final fresh = AppSettings(
       deviceId: AppSettings.generateDeviceId(),
       deviceSecret: AppSettings.generateDeviceSecret(),
       deviceSigningSeed: AppSettings.generateSigningSeed(),
-      deviceName: PlatformAdapter.defaultDeviceName,
+      deviceName:
+          (legacyName != null && AppSettings.isValidDisplayName(legacyName))
+              ? legacyName.trim()
+              : PlatformAdapter.defaultDeviceName,
       roomId: AppSettings.generateRoomId(),
       pairKey: AppSettings.generatePairKey(),
-      relayUrl: '',
+      relayUrl: AppSettings.validateRelayUrl(legacyRelay).isValid
+          ? legacyRelay
+          : '',
     );
     await _saveUnlocked(fresh);
+    await _purgeLegacyKeys(prefs);
     return fresh;
   }
 }
