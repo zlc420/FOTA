@@ -92,7 +92,11 @@ class _HomePageState extends State<HomePage> {
                   runSpacing: 8,
                   children: [
                     _StatusChip(
-                      label: router.lanReady ? '局域网直连已就绪' : '局域网未启动',
+                      label: router.lanReady
+                          ? (peers.any((p) => p.isLanReachable)
+                              ? '局域网已发现对端'
+                              : '局域网已监听')
+                          : '局域网未启动',
                       active: router.lanReady,
                     ),
                     _StatusChip(

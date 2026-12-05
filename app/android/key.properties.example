@@ -1,0 +1,5 @@
+# Copy this file to app/android/key.properties (ignored by git) and fill in your release keystore details.
+storePassword=CHANGE_ME
+keyPassword=CHANGE_ME
+keyAlias=fota-release
+storeFile=/absolute/path/to/fota-release-keystore.jks

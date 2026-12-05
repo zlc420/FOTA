@@ -18,40 +18,63 @@ class HistoryPage extends StatelessWidget {
       );
     }
 
-    return ListView.separated(
-      padding: const EdgeInsets.all(16),
-      itemCount: items.length,
-      separatorBuilder: (_, _) => const SizedBox(height: 8),
-      itemBuilder: (context, index) {
-        final item = items[index];
-        final isSent = item.direction == TransferDirection.sent;
-        return Card(
-          child: ListTile(
-            leading: CircleAvatar(
-              child: Icon(isSent ? Icons.north_east : Icons.south_west),
-            ),
-            title: Text(
-              item.content,
-              maxLines: 3,
-              overflow: TextOverflow.ellipsis,
-            ),
-            subtitle: Text(
-              '${isSent ? '发给' : '来自'} ${item.peerName} · ${item.channel.label}',
-            ),
-            trailing: IconButton(
-              tooltip: '复制到剪贴板',
-              icon: const Icon(Icons.copy),
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: item.content));
-                if (!context.mounted) return;
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(content: Text('已复制到剪贴板')),
-                );
-              },
-            ),
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
+          child: Row(
+            children: [
+              Text(
+                '最近 ${items.length} 条记录（仅内存保留）',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const Spacer(),
+              TextButton.icon(
+                onPressed: router.clearHistory,
+                icon: const Icon(Icons.delete_outline, size: 18),
+                label: const Text('清空'),
+              ),
+            ],
           ),
-        );
-      },
+        ),
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.all(16),
+            itemCount: items.length,
+            separatorBuilder: (_, _) => const SizedBox(height: 8),
+            itemBuilder: (context, index) {
+              final item = items[index];
+              final isSent = item.direction == TransferDirection.sent;
+              return Card(
+                child: ListTile(
+                  leading: CircleAvatar(
+                    child: Icon(isSent ? Icons.north_east : Icons.south_west),
+                  ),
+                  title: Text(
+                    item.content,
+                    maxLines: 3,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    '${isSent ? '发给' : '来自'} ${item.peerName} · ${item.channel.label}',
+                  ),
+                  trailing: IconButton(
+                    tooltip: '复制到剪贴板',
+                    icon: const Icon(Icons.copy),
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: item.content));
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已复制到剪贴板')),
+                      );
+                    },
+                  ),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 }

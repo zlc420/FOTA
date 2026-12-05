@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -5,57 +7,69 @@ import '../../core/config/app_config.dart';
 import '../../core/crypto/payload_cipher.dart';
 import '../../core/models/models.dart';
 import '../../core/platform/platform_adapter.dart';
+import '../../core/storage/settings_store.dart';
 import '../cloud_relay/cloud_relay_service.dart';
 import '../discovery/lan_discovery_service.dart';
 import '../lan_transfer/lan_transfer_service.dart';
+import 'inbound_guard.dart';
 
 /// Unified controller orchestrating LAN direct transfer + Cloud encrypted relay.
 class TransferRouter extends ChangeNotifier {
   TransferRouter({
     AppSettings? initialSettings,
+    SettingsStore? settingsStore,
     PayloadCipher? cipher,
     bool autoStart = true,
-  })  : _settings = initialSettings ??
+  })  : _settingsStore = settingsStore ?? SecureSettingsStore(),
+        _hasExplicitSettings = initialSettings != null,
+        _settings = initialSettings ??
             AppSettings(
               deviceId: AppSettings.generateDeviceId(),
+              deviceSecret: AppSettings.generateDeviceSecret(),
               deviceName: PlatformAdapter.defaultDeviceName,
-              roomId: 'fota-home',
-              pairKey: 'fota-2026',
-              relayUrl: 'ws://127.0.0.1:8080/ws',
+              roomId: AppSettings.generateRoomId(),
+              pairKey: AppSettings.generatePairKey(),
+              relayUrl: '',
             ),
-        _cipher = cipher ?? const PairKeyCipher() {
+        _cipher = cipher ?? AesGcmPayloadCipher() {
+    _inboundGuard = InboundTransferGuard(cipher: _cipher);
     _lanDiscovery = LanDiscoveryService(
       onPeerDiscovered: _handleLanPeerDiscovered,
       onPeerExpired: _handleLanPeerExpired,
     );
     _lanTransfer = LanTransferService(
       cipher: _cipher,
+      inboundGuard: _inboundGuard,
       onIncomingTransfer: _handleIncomingTransfer,
     );
     _cloudRelay = CloudRelayService(
       cipher: _cipher,
+      inboundGuard: _inboundGuard,
       onPeersUpdated: _handleCloudPeersUpdated,
       onIncomingTransfer: _handleIncomingTransfer,
       onStatusChanged: _handleCloudStatusChanged,
     );
 
     if (autoStart) {
-      startServices();
+      unawaited(initialize());
     }
   }
 
-  AppSettings _settings;
+  final SettingsStore _settingsStore;
+  final bool _hasExplicitSettings;
   final PayloadCipher _cipher;
-
+  late final InboundTransferGuard _inboundGuard;
   late final LanDiscoveryService _lanDiscovery;
   late final LanTransferService _lanTransfer;
   late final CloudRelayService _cloudRelay;
 
+  AppSettings _settings;
   final Map<String, PeerDevice> _peers = {};
   final List<TransferRecord> _history = [];
 
   bool _cloudConnected = false;
   String? _statusMessage;
+  Future<void> _serviceOp = Future<void>.value();
 
   AppSettings get settings => _settings;
   List<PeerDevice> get peers => _peers.values.toList(growable: false);
@@ -64,23 +78,85 @@ class TransferRouter extends ChangeNotifier {
   bool get cloudConnected => _cloudConnected;
   String? get statusMessage => _statusMessage;
 
-  Future<void> startServices() async {
-    await _lanTransfer.start(_settings);
-    await _lanDiscovery.start(_settings);
-    if (_settings.routePreference != TransferRoutePreference.lanOnly) {
-      await _cloudRelay.start(_settings);
+  Future<void> initialize({bool startNetwork = true}) async {
+    if (!_hasExplicitSettings) {
+      _settings = await _settingsStore.loadOrCreate();
+      notifyListeners();
+    }
+    if (startNetwork) {
+      await startServices();
+    }
+  }
+
+  Future<void> startServices() {
+    _serviceOp = _serviceOp.then((_) => _startServicesLocked());
+    return _serviceOp;
+  }
+
+  Future<void> _startServicesLocked() async {
+    final snapshot = _settings;
+
+    if (snapshot.routePreference == TransferRoutePreference.cloudOnly) {
+      await _lanDiscovery.stop();
+      await _lanTransfer.stop();
+      _clearLanPeerStates();
     } else {
+      await _lanTransfer.start(snapshot);
+      await _lanDiscovery.start(snapshot);
+    }
+
+    if (snapshot.routePreference == TransferRoutePreference.lanOnly) {
       await _cloudRelay.stop();
       _cloudConnected = false;
+      _statusMessage = null;
+      _clearCloudPeerStates();
+    } else {
+      await _cloudRelay.start(snapshot);
     }
+
     notifyListeners();
+  }
+
+  void _clearLanPeerStates() {
+    final toRemove = <String>[];
+    _peers.forEach((id, peer) {
+      if (peer.cloudOnline) {
+        _peers[id] = peer.copyWith(clearLan: true);
+      } else {
+        toRemove.add(id);
+      }
+    });
+    for (final id in toRemove) {
+      _peers.remove(id);
+    }
+  }
+
+  void _clearCloudPeerStates() {
+    final toRemove = <String>[];
+    _peers.forEach((id, peer) {
+      if (peer.isLanReachable) {
+        _peers[id] = peer.copyWith(cloudOnline: false);
+      } else {
+        toRemove.add(id);
+      }
+    });
+    for (final id in toRemove) {
+      _peers.remove(id);
+    }
   }
 
   Future<void> updateSettings(AppSettings updated) async {
     _settings = updated;
     _peers.clear();
+    _inboundGuard.clear();
+    await _settingsStore.save(updated);
     notifyListeners();
     await startServices();
+  }
+
+  void clearHistory() {
+    _history.clear();
+    notifyListeners();
   }
 
   void _handleLanPeerDiscovered(PeerDevice lanPeer) {
@@ -149,7 +225,7 @@ class TransferRouter extends ChangeNotifier {
   }
 
   Future<void> _handleIncomingTransfer(TransferRecord record) async {
-    _history.insert(0, record);
+    _appendHistory(record);
     if (_settings.autoCopyIncomingText && record.kind == TransferKind.text) {
       try {
         await Clipboard.setData(ClipboardData(text: record.content));
@@ -160,80 +236,103 @@ class TransferRouter extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _appendHistory(TransferRecord record) {
+    _history.insert(0, record);
+    if (_history.length > ProtocolConstants.maxHistoryItems) {
+      _history.removeRange(
+        ProtocolConstants.maxHistoryItems,
+        _history.length,
+      );
+    }
+  }
+
   /// Send text to a specific peer or broadcast to all available peers.
   ///
-  /// Under [TransferRoutePreference.auto], prefers direct LAN transfer and
-  /// automatically falls back to encrypted cloud relay when LAN is unreachable.
+  /// Snapshots settings and peers before async I/O, preserves original
+  /// whitespace, and falls back to cloud per undelivered peer.
   Future<String> sendText(String text, {PeerDevice? target}) async {
-    final trimmed = text.trim();
-    if (trimmed.isEmpty) {
+    if (text.trim().isEmpty) {
       return '发送内容不能为空';
     }
 
-    final transferId = 'tx-${DateTime.now().millisecondsSinceEpoch}';
-    final pref = _settings.routePreference;
+    final snapshotSettings = _settings;
+    final transferId = AppSettings.generateTransferId();
+    final pref = snapshotSettings.routePreference;
 
     if (target != null) {
-      return _sendToSinglePeer(trimmed, transferId, target, pref);
+      return _sendToSinglePeer(
+        snapshotSettings,
+        text,
+        transferId,
+        target,
+        pref,
+      );
     }
 
-    // Broadcast mode: try LAN direct to LAN-reachable peers, and cloud relay for others.
+    final peerSnapshot = _peers.values.toList(growable: false);
+    final deliveredIds = <String>{};
     var lanSentCount = 0;
+    var cloudSubmittedCount = 0;
+
     if (pref != TransferRoutePreference.cloudOnly) {
-      for (final peer in _peers.values.where((p) => p.isLanReachable)) {
+      for (final peer in peerSnapshot.where((p) => p.isLanReachable)) {
         final ok = await _lanTransfer.sendTextDirect(
-          settings: _settings,
+          settings: snapshotSettings,
           peer: peer,
           transferId: transferId,
-          text: trimmed,
+          text: text,
         );
         if (ok) {
           lanSentCount++;
+          deliveredIds.add(peer.deviceId);
           _recordSent(
             id: '$transferId-${peer.deviceId}',
             channel: TransportChannel.lan,
             peerName: peer.deviceName,
-            content: trimmed,
+            content: text,
           );
         }
       }
     }
 
-    var cloudSent = false;
-    final needCloud = pref == TransferRoutePreference.cloudOnly ||
-        (pref == TransferRoutePreference.auto &&
-            (lanSentCount == 0 ||
-                _peers.values.any((p) => !p.isLanReachable && p.cloudOnline)));
+    if (pref != TransferRoutePreference.lanOnly && _cloudConnected) {
+      final remainingCloudPeers = peerSnapshot
+          .where((p) => p.cloudOnline && !deliveredIds.contains(p.deviceId))
+          .toList(growable: false);
 
-    if (needCloud && _cloudConnected) {
-      cloudSent = _cloudRelay.sendTextRelay(
-        settings: _settings,
-        transferId: transferId,
-        text: trimmed,
-      );
-      if (cloudSent) {
-        _recordSent(
-          id: '$transferId-cloud',
-          channel: TransportChannel.cloud,
-          peerName: '配对组 (${_settings.roomId})',
-          content: trimmed,
+      for (final peer in remainingCloudPeers) {
+        final ok = await _cloudRelay.sendTextRelay(
+          settings: snapshotSettings,
+          transferId: transferId,
+          text: text,
+          targetDeviceId: peer.deviceId,
         );
+        if (ok) {
+          cloudSubmittedCount++;
+          _recordSent(
+            id: '$transferId-${peer.deviceId}-cloud',
+            channel: TransportChannel.cloud,
+            peerName: peer.deviceName,
+            content: text,
+          );
+        }
       }
     }
 
-    if (lanSentCount > 0 && cloudSent) {
-      return '已通过局域网直连（$lanSentCount 台）+ 云端中转发送';
+    if (lanSentCount > 0 && cloudSubmittedCount > 0) {
+      return '已通过局域网直连送达 $lanSentCount 台 + 云端提交 $cloudSubmittedCount 台';
     }
     if (lanSentCount > 0) {
-      return '已通过局域网直连发送给 $lanSentCount 台设备';
+      return '已通过局域网直连送达 $lanSentCount 台设备';
     }
-    if (cloudSent) {
-      return '已通过云端加密中转发送';
+    if (cloudSubmittedCount > 0) {
+      return '已通过云端加密中转提交给 $cloudSubmittedCount 台设备';
     }
     return '未找到可用设备（请确认局域网同配对组或已连接云端中转）';
   }
 
   Future<String> _sendToSinglePeer(
+    AppSettings snapshotSettings,
     String text,
     String transferId,
     PeerDevice target,
@@ -241,7 +340,7 @@ class TransferRouter extends ChangeNotifier {
   ) async {
     if (pref != TransferRoutePreference.cloudOnly && target.isLanReachable) {
       final ok = await _lanTransfer.sendTextDirect(
-        settings: _settings,
+        settings: snapshotSettings,
         peer: target,
         transferId: transferId,
         text: text,
@@ -253,13 +352,13 @@ class TransferRouter extends ChangeNotifier {
           peerName: target.deviceName,
           content: text,
         );
-        return '已通过局域网直连发送给 ${target.deviceName}';
+        return '已通过局域网直连送达 ${target.deviceName}';
       }
     }
 
     if (pref != TransferRoutePreference.lanOnly && _cloudConnected) {
-      final ok = _cloudRelay.sendTextRelay(
-        settings: _settings,
+      final ok = await _cloudRelay.sendTextRelay(
+        settings: snapshotSettings,
         transferId: transferId,
         text: text,
         targetDeviceId: target.deviceId,
@@ -271,7 +370,7 @@ class TransferRouter extends ChangeNotifier {
           peerName: target.deviceName,
           content: text,
         );
-        return '已通过云端加密中转发送给 ${target.deviceName}';
+        return '已通过云端加密中转提交给 ${target.deviceName}';
       }
     }
 
@@ -293,8 +392,7 @@ class TransferRouter extends ChangeNotifier {
     required String peerName,
     required String content,
   }) {
-    _history.insert(
-      0,
+    _appendHistory(
       TransferRecord(
         id: id,
         direction: TransferDirection.sent,
@@ -310,9 +408,9 @@ class TransferRouter extends ChangeNotifier {
 
   @override
   void dispose() {
-    _lanDiscovery.stop();
-    _lanTransfer.stop();
-    _cloudRelay.stop();
+    unawaited(_lanDiscovery.stop());
+    unawaited(_lanTransfer.stop());
+    unawaited(_cloudRelay.stop());
     super.dispose();
   }
 }

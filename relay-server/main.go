@@ -1,27 +1,52 @@
 package main
 
 import (
-	"bufio"
-	"crypto/sha1"
-	"encoding/base64"
-	"encoding/binary"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/coder/websocket"
 )
 
 const (
-	wsGUID          = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
-	maxFramePayload = 10 * 1024 * 1024 // 10 MiB per relay frame
+	protocolVersion = 2
 )
+
+type HubConfig struct {
+	MaxRooms          int
+	MaxClientsPerRoom int
+	MaxTotalClients   int
+	MaxMessageBytes   int64
+	SendQueueSize     int
+	AuthTimeout       time.Duration
+	WriteTimeout      time.Duration
+	PingInterval      time.Duration
+	RateLimitPerSec   float64
+	RateBurst         float64
+}
+
+func DefaultHubConfig() HubConfig {
+	return HubConfig{
+		MaxRooms:          1000,
+		MaxClientsPerRoom: 32,
+		MaxTotalClients:   2000,
+		MaxMessageBytes:   1 * 1024 * 1024, // 1 MiB
+		SendQueueSize:     64,
+		AuthTimeout:       5 * time.Second,
+		WriteTimeout:      5 * time.Second,
+		PingInterval:      25 * time.Second,
+		RateLimitPerSec:   30,
+		RateBurst:         60,
+	}
+}
 
 type PeerInfo struct {
 	DeviceID   string `json:"deviceId"`
@@ -31,202 +56,269 @@ type PeerInfo struct {
 }
 
 type Envelope struct {
-	Type           string          `json:"type"`
-	RoomID         string          `json:"roomId,omitempty"`
-	FromDeviceID   string          `json:"fromDeviceId,omitempty"`
-	TargetDeviceID string          `json:"targetDeviceId,omitempty"`
-	Peers          []PeerInfo      `json:"peers,omitempty"`
-	Payload        json.RawMessage `json:"payload,omitempty"`
+	Type            string          `json:"type"`
+	ProtocolVersion int             `json:"protocolVersion,omitempty"`
+	RoomID          string          `json:"roomId,omitempty"`
+	RoomToken       string          `json:"roomToken,omitempty"`
+	DeviceID        string          `json:"deviceId,omitempty"`
+	DeviceAuth      string          `json:"deviceAuth,omitempty"`
+	DeviceName      string          `json:"deviceName,omitempty"`
+	Platform        string          `json:"platform,omitempty"`
+	FromDeviceID    string          `json:"fromDeviceId,omitempty"`
+	TargetDeviceID  string          `json:"targetDeviceId,omitempty"`
+	Peers           []PeerInfo      `json:"peers,omitempty"`
+	Payload         json.RawMessage `json:"payload,omitempty"`
+	Error           string          `json:"error,omitempty"`
+}
+
+type tokenBucket struct {
+	mu       sync.Mutex
+	tokens   float64
+	burst    float64
+	rate     float64
+	lastTime time.Time
+}
+
+func newTokenBucket(rate, burst float64) *tokenBucket {
+	return &tokenBucket{
+		tokens:   burst,
+		burst:    burst,
+		rate:     rate,
+		lastTime: time.Now(),
+	}
+}
+
+func (tb *tokenBucket) allow() bool {
+	tb.mu.Lock()
+	defer tb.mu.Unlock()
+
+	now := time.Now()
+	elapsed := now.Sub(tb.lastTime).Seconds()
+	tb.lastTime = now
+	tb.tokens += elapsed * tb.rate
+	if tb.tokens > tb.burst {
+		tb.tokens = tb.burst
+	}
+	if tb.tokens < 1 {
+		return false
+	}
+	tb.tokens -= 1
+	return true
 }
 
 type Client struct {
-	roomID   string
-	info     PeerInfo
-	conn     net.Conn
-	br       *bufio.Reader
-	writeMu  sync.Mutex
-	closed   bool
-	closedMu sync.Mutex
+	roomID         string
+	info           PeerInfo
+	deviceAuthHash [32]byte
+	conn           *websocket.Conn
+	sendCh         chan []byte
+	ctx            context.Context
+	cancel         context.CancelFunc
+	limiter        *tokenBucket
+	closeOnce      sync.Once
 }
 
-func (c *Client) sendJSON(v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return c.writeFrame(0x1, data)
-}
-
-func (c *Client) writeFrame(opcode byte, payload []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-
-	header := make([]byte, 0, 10)
-	header = append(header, 0x80|opcode)
-	length := len(payload)
-	switch {
-	case length <= 125:
-		header = append(header, byte(length))
-	case length <= 65535:
-		header = append(header, 126, byte(length>>8), byte(length))
+func (c *Client) enqueue(data []byte) bool {
+	select {
+	case <-c.ctx.Done():
+		return false
 	default:
-		header = append(header, 127)
-		var buf [8]byte
-		binary.BigEndian.PutUint64(buf[:], uint64(length))
-		header = append(header, buf[:]...)
 	}
 
-	if _, err := c.conn.Write(header); err != nil {
-		return err
+	select {
+	case c.sendCh <- data:
+		return true
+	default:
+		// Isolate slow consumer: disconnect rather than blocking other room peers.
+		c.closeWithStatus(websocket.StatusPolicyViolation, "slow consumer")
+		return false
 	}
-	if length > 0 {
-		if _, err := c.conn.Write(payload); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
-func (c *Client) readFrame() (byte, []byte, error) {
-	var hdr [2]byte
-	if _, err := io.ReadFull(c.br, hdr[:]); err != nil {
-		return 0, nil, err
-	}
-	opcode := hdr[0] & 0x0F
-	masked := (hdr[1] & 0x80) != 0
-	length := uint64(hdr[1] & 0x7F)
-
-	switch length {
-	case 126:
-		var ext [2]byte
-		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-			return 0, nil, err
-		}
-		length = uint64(binary.BigEndian.Uint16(ext[:]))
-	case 127:
-		var ext [8]byte
-		if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-			return 0, nil, err
-		}
-		length = binary.BigEndian.Uint64(ext[:])
-	}
-
-	if length > maxFramePayload {
-		return 0, nil, fmt.Errorf("frame too large: %d bytes", length)
-	}
-
-	var maskKey [4]byte
-	if masked {
-		if _, err := io.ReadFull(c.br, maskKey[:]); err != nil {
-			return 0, nil, err
-		}
-	}
-
-	payload := make([]byte, length)
-	if length > 0 {
-		if _, err := io.ReadFull(c.br, payload); err != nil {
-			return 0, nil, err
-		}
-	}
-
-	if masked {
-		for i := range payload {
-			payload[i] ^= maskKey[i%4]
-		}
-	}
-
-	return opcode, payload, nil
+func (c *Client) closeWithStatus(code websocket.StatusCode, reason string) {
+	c.closeOnce.Do(func() {
+		c.cancel()
+		_ = c.conn.Close(code, reason)
+	})
 }
 
-func (c *Client) close() {
-	c.closedMu.Lock()
-	if c.closed {
-		c.closedMu.Unlock()
-		return
+func (c *Client) writeLoop(writeTimeout, pingInterval time.Duration) {
+	ticker := time.NewTicker(pingInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case data := <-c.sendCh:
+			wctx, cancel := context.WithTimeout(c.ctx, writeTimeout)
+			err := c.conn.Write(wctx, websocket.MessageText, data)
+			cancel()
+			if err != nil {
+				c.closeWithStatus(websocket.StatusGoingAway, "write failed")
+				return
+			}
+		case <-ticker.C:
+			pctx, cancel := context.WithTimeout(c.ctx, writeTimeout)
+			err := c.conn.Ping(pctx)
+			cancel()
+			if err != nil {
+				c.closeWithStatus(websocket.StatusGoingAway, "ping timeout")
+				return
+			}
+		}
 	}
-	c.closed = true
-	c.closedMu.Unlock()
-	_ = c.conn.Close()
+}
+
+type Room struct {
+	tokenHash [32]byte
+	clients   map[string]*Client
 }
 
 type Hub struct {
+	cfg   HubConfig
 	mu    sync.RWMutex
-	rooms map[string]map[string]*Client
+	rooms map[string]*Room
+	total int
 }
 
-func NewHub() *Hub {
+func NewHub(cfg HubConfig) *Hub {
 	return &Hub{
-		rooms: make(map[string]map[string]*Client),
+		cfg:   cfg,
+		rooms: make(map[string]*Room),
 	}
 }
 
-func (h *Hub) register(c *Client) {
+var (
+	errInvalidRoomAuth     = errors.New("invalid room credentials")
+	errDeviceAuthMismatch  = errors.New("device identity mismatch")
+	errServerCapacityLimit = errors.New("server capacity limit reached")
+	errRoomCapacityLimit   = errors.New("room capacity limit reached")
+)
+
+func (h *Hub) register(c *Client, roomTokenHash [32]byte) error {
 	h.mu.Lock()
-	room, ok := h.rooms[c.roomID]
-	if !ok {
-		room = make(map[string]*Client)
+	room, exists := h.rooms[c.roomID]
+	if !exists {
+		if len(h.rooms) >= h.cfg.MaxRooms || h.total >= h.cfg.MaxTotalClients {
+			h.mu.Unlock()
+			return errServerCapacityLimit
+		}
+		room = &Room{
+			tokenHash: roomTokenHash,
+			clients:   make(map[string]*Client),
+		}
 		h.rooms[c.roomID] = room
+	} else {
+		if subtle.ConstantTimeCompare(room.tokenHash[:], roomTokenHash[:]) != 1 {
+			h.mu.Unlock()
+			return errInvalidRoomAuth
+		}
 	}
-	if old, exists := room[c.info.DeviceID]; exists {
-		old.close()
+
+	var replaced *Client
+	if existing, dup := room.clients[c.info.DeviceID]; dup {
+		if subtle.ConstantTimeCompare(existing.deviceAuthHash[:], c.deviceAuthHash[:]) != 1 {
+			h.mu.Unlock()
+			return errDeviceAuthMismatch
+		}
+		replaced = existing
+	} else {
+		if len(room.clients) >= h.cfg.MaxClientsPerRoom {
+			h.mu.Unlock()
+			return errRoomCapacityLimit
+		}
+		if h.total >= h.cfg.MaxTotalClients {
+			h.mu.Unlock()
+			return errServerCapacityLimit
+		}
+		h.total++
 	}
-	room[c.info.DeviceID] = c
+
+	room.clients[c.info.DeviceID] = c
 	h.mu.Unlock()
 
+	if replaced != nil {
+		replaced.closeWithStatus(websocket.StatusNormalClosure, "replaced by verified reconnect")
+	}
+
 	h.broadcastPeers(c.roomID)
+	return nil
 }
 
 func (h *Hub) unregister(c *Client) {
 	h.mu.Lock()
 	if room, ok := h.rooms[c.roomID]; ok {
-		if cur, exists := room[c.info.DeviceID]; exists && cur == c {
-			delete(room, c.info.DeviceID)
+		if cur, exists := room.clients[c.info.DeviceID]; exists && cur == c {
+			delete(room.clients, c.info.DeviceID)
+			h.total--
 		}
-		if len(room) == 0 {
+		if len(room.clients) == 0 {
 			delete(h.rooms, c.roomID)
 		}
 	}
 	h.mu.Unlock()
-	c.close()
 
+	c.closeWithStatus(websocket.StatusNormalClosure, "disconnected")
 	h.broadcastPeers(c.roomID)
 }
 
 func (h *Hub) broadcastPeers(roomID string) {
 	h.mu.RLock()
-	room := h.rooms[roomID]
-	peers := make([]PeerInfo, 0, len(room))
-	clients := make([]*Client, 0, len(room))
-	for _, client := range room {
+	room, ok := h.rooms[roomID]
+	if !ok {
+		h.mu.RUnlock()
+		return
+	}
+	peers := make([]PeerInfo, 0, len(room.clients))
+	clients := make([]*Client, 0, len(room.clients))
+	for _, client := range room.clients {
 		peers = append(peers, client.info)
 		clients = append(clients, client)
 	}
 	h.mu.RUnlock()
 
-	msg := Envelope{
-		Type:   "peers",
-		RoomID: roomID,
-		Peers:  peers,
+	data, err := json.Marshal(Envelope{
+		Type:            "peers",
+		ProtocolVersion: protocolVersion,
+		RoomID:          roomID,
+		Peers:           peers,
+	})
+	if err != nil {
+		return
 	}
 	for _, client := range clients {
-		_ = client.sendJSON(msg)
+		client.enqueue(data)
 	}
 }
 
 func (h *Hub) relay(sender *Client, env Envelope) {
-	env.Type = "relay"
-	env.RoomID = sender.roomID
-	env.FromDeviceID = sender.info.DeviceID
+	out := Envelope{
+		Type:            "relay",
+		ProtocolVersion: protocolVersion,
+		RoomID:          sender.roomID,
+		FromDeviceID:    sender.info.DeviceID,
+		TargetDeviceID:  env.TargetDeviceID,
+		Payload:         env.Payload,
+	}
+	data, err := json.Marshal(out)
+	if err != nil {
+		return
+	}
 
 	h.mu.RLock()
-	room := h.rooms[sender.roomID]
-	targets := make([]*Client, 0, len(room))
+	room, ok := h.rooms[sender.roomID]
+	if !ok {
+		h.mu.RUnlock()
+		return
+	}
+	targets := make([]*Client, 0, len(room.clients))
 	if env.TargetDeviceID != "" {
-		if target, ok := room[env.TargetDeviceID]; ok && target != sender {
+		if target, exists := room.clients[env.TargetDeviceID]; exists && target != sender {
 			targets = append(targets, target)
 		}
 	} else {
-		for id, client := range room {
+		for id, client := range room.clients {
 			if id != sender.info.DeviceID {
 				targets = append(targets, client)
 			}
@@ -235,46 +327,8 @@ func (h *Hub) relay(sender *Client, env Envelope) {
 	h.mu.RUnlock()
 
 	for _, target := range targets {
-		_ = target.sendJSON(env)
+		target.enqueue(data)
 	}
-}
-
-func computeAcceptKey(key string) string {
-	sum := sha1.Sum([]byte(key + wsGUID))
-	return base64.StdEncoding.EncodeToString(sum[:])
-}
-
-func upgradeWebSocket(w http.ResponseWriter, r *http.Request) (net.Conn, *bufio.Reader, error) {
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		return nil, nil, errors.New("missing websocket upgrade header")
-	}
-	key := r.Header.Get("Sec-WebSocket-Key")
-	if key == "" {
-		return nil, nil, errors.New("missing Sec-WebSocket-Key")
-	}
-	hj, ok := w.(http.Hijacker)
-	if !ok {
-		return nil, nil, errors.New("hijacking not supported")
-	}
-	conn, rw, err := hj.Hijack()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	accept := computeAcceptKey(key)
-	resp := "HTTP/1.1 101 Switching Protocols\r\n" +
-		"Upgrade: websocket\r\n" +
-		"Connection: Upgrade\r\n" +
-		"Sec-WebSocket-Accept: " + accept + "\r\n\r\n"
-	if _, err := rw.WriteString(resp); err != nil {
-		_ = conn.Close()
-		return nil, nil, err
-	}
-	if err := rw.Flush(); err != nil {
-		_ = conn.Close()
-		return nil, nil, err
-	}
-	return conn, rw.Reader, nil
 }
 
 func newMux(hub *Hub) *http.ServeMux {
@@ -283,20 +337,54 @@ func newMux(hub *Hub) *http.ServeMux {
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "ok",
-			"time":   time.Now().UTC().Format(time.RFC3339),
+			"status":          "ok",
+			"protocolVersion": protocolVersion,
+			"time":            time.Now().UTC().Format(time.RFC3339),
 		})
 	})
 
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		roomID := strings.TrimSpace(q.Get("room"))
-		deviceID := strings.TrimSpace(q.Get("deviceId"))
-		deviceName := strings.TrimSpace(q.Get("deviceName"))
-		platform := strings.TrimSpace(q.Get("platform"))
+		// Reject credentials passed via URL query string to prevent proxy log leakage.
+		if r.URL.RawQuery != "" {
+			http.Error(w, "credentials must be sent in the post-upgrade auth frame", http.StatusBadRequest)
+			return
+		}
 
-		if roomID == "" || deviceID == "" {
-			http.Error(w, "room and deviceId query parameters are required", http.StatusBadRequest)
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
+			InsecureSkipVerify: true, // Native mobile/desktop clients do not send browser Origin headers.
+		})
+		if err != nil {
+			return
+		}
+		conn.SetReadLimit(hub.cfg.MaxMessageBytes)
+
+		authCtx, authCancel := context.WithTimeout(r.Context(), hub.cfg.AuthTimeout)
+		msgType, rawAuth, err := conn.Read(authCtx)
+		authCancel()
+		if err != nil || msgType != websocket.MessageText {
+			_ = conn.Close(websocket.StatusPolicyViolation, "auth required")
+			return
+		}
+
+		var authEnv Envelope
+		if err := json.Unmarshal(rawAuth, &authEnv); err != nil || authEnv.Type != "auth" {
+			_ = conn.Close(websocket.StatusPolicyViolation, "invalid auth frame")
+			return
+		}
+		if authEnv.ProtocolVersion != protocolVersion {
+			_ = conn.Close(websocket.StatusPolicyViolation, "unsupported protocol version")
+			return
+		}
+
+		roomID := strings.TrimSpace(authEnv.RoomID)
+		roomToken := strings.TrimSpace(authEnv.RoomToken)
+		deviceID := strings.TrimSpace(authEnv.DeviceID)
+		deviceAuth := strings.TrimSpace(authEnv.DeviceAuth)
+		deviceName := strings.TrimSpace(authEnv.DeviceName)
+		platform := strings.TrimSpace(authEnv.Platform)
+
+		if len(roomID) < 4 || len(roomToken) < 16 || len(deviceID) < 4 || len(deviceAuth) < 16 {
+			_ = conn.Close(websocket.StatusPolicyViolation, "missing or weak auth fields")
 			return
 		}
 		if deviceName == "" {
@@ -306,12 +394,7 @@ func newMux(hub *Hub) *http.ServeMux {
 			platform = "unknown"
 		}
 
-		conn, br, err := upgradeWebSocket(w, r)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-
+		clientCtx, clientCancel := context.WithCancel(context.Background())
 		client := &Client{
 			roomID: roomID,
 			info: PeerInfo{
@@ -320,34 +403,43 @@ func newMux(hub *Hub) *http.ServeMux {
 				Platform:   platform,
 				JoinedAt:   time.Now().UTC().Format(time.RFC3339),
 			},
-			conn: conn,
-			br:   br,
+			deviceAuthHash: sha256.Sum256([]byte(deviceAuth)),
+			conn:           conn,
+			sendCh:         make(chan []byte, hub.cfg.SendQueueSize),
+			ctx:            clientCtx,
+			cancel:         clientCancel,
+			limiter:        newTokenBucket(hub.cfg.RateLimitPerSec, hub.cfg.RateBurst),
 		}
 
-		hub.register(client)
+		roomTokenHash := sha256.Sum256([]byte(roomToken))
+		if err := hub.register(client, roomTokenHash); err != nil {
+			clientCancel()
+			_ = conn.Close(websocket.StatusPolicyViolation, err.Error())
+			return
+		}
+
+		go client.writeLoop(hub.cfg.WriteTimeout, hub.cfg.PingInterval)
 		defer hub.unregister(client)
 
 		for {
-			opcode, payload, err := client.readFrame()
+			msgType, payload, err := conn.Read(client.ctx)
 			if err != nil {
 				return
 			}
-			switch opcode {
-			case 0x8: // close
-				_ = client.writeFrame(0x8, nil)
-				return
-			case 0x9: // ping
-				_ = client.writeFrame(0xA, payload)
-			case 0xA: // pong
+			if msgType != websocket.MessageText {
 				continue
-			case 0x1, 0x2:
-				var env Envelope
-				if err := json.Unmarshal(payload, &env); err != nil {
-					continue
-				}
-				if env.Type == "relay" {
-					hub.relay(client, env)
-				}
+			}
+			if !client.limiter.allow() {
+				client.closeWithStatus(websocket.StatusPolicyViolation, "rate limit exceeded")
+				return
+			}
+
+			var env Envelope
+			if err := json.Unmarshal(payload, &env); err != nil {
+				continue
+			}
+			if env.Type == "relay" && env.ProtocolVersion == protocolVersion && len(env.Payload) > 0 {
+				hub.relay(client, env)
 			}
 		}
 	})
@@ -360,10 +452,26 @@ func main() {
 	if port == "" {
 		port = "8080"
 	}
-	hub := NewHub()
-	addr := ":" + port
-	log.Printf("FOTA relay server listening on %s", addr)
-	if err := http.ListenAndServe(addr, newMux(hub)); err != nil {
+	hub := NewHub(DefaultHubConfig())
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           newMux(hub),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	certFile := os.Getenv("TLS_CERT_FILE")
+	keyFile := os.Getenv("TLS_KEY_FILE")
+	if certFile != "" && keyFile != "" {
+		log.Printf("FOTA relay server (TLS/WSS) listening on %s", srv.Addr)
+		if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
+	log.Printf("FOTA relay server listening on %s (terminate TLS at reverse proxy for production)", srv.Addr)
+	if err := srv.ListenAndServe(); err != nil {
 		log.Fatal(err)
 	}
 }
