@@ -23,7 +23,6 @@ class LanTransferService {
     required this.cipher,
     required this.inboundGuard,
     required this.onIncomingTransfer,
-    this.captureGeneration,
     this.isGenerationValid,
     this.maxBodyBytes = ProtocolConstants.maxLanBodyBytes,
     this.maxAckBytes = ProtocolConstants.maxLanAckBytes,
@@ -34,7 +33,6 @@ class LanTransferService {
   final PayloadCipher cipher;
   final InboundTransferGuard inboundGuard;
   final IncomingTransferCallback onIncomingTransfer;
-  final int Function()? captureGeneration;
   final bool Function(int capturedGen)? isGenerationValid;
   final int maxBodyBytes;
   final int maxAckBytes;
@@ -43,14 +41,19 @@ class LanTransferService {
 
   HttpServer? _server;
   AppSettings? _settings;
+  int _settingsGeneration = 0;
   int _inFlightRequests = 0;
 
   bool get isRunning => _server != null;
   int? get boundPort => _server?.port;
 
-  Future<void> start(AppSettings settings) async {
+  Future<void> start(
+    AppSettings settings, {
+    int settingsGeneration = 0,
+  }) async {
     await stop();
     _settings = settings;
+    _settingsGeneration = settingsGeneration;
 
     try {
       final server = await HttpServer.bind(
@@ -88,6 +91,7 @@ class LanTransferService {
 
   Future<void> _handleRequest(HttpRequest request) async {
     final settings = _settings;
+    final connGen = _settingsGeneration;
     if (settings == null) {
       request.response.statusCode = HttpStatus.serviceUnavailable;
       await request.response.close();
@@ -121,7 +125,6 @@ class LanTransferService {
       }
 
       if (request.method == 'POST' && request.uri.path == '/api/v1/transfer') {
-        final capturedGen = captureGeneration?.call() ?? 0;
         final genValid = isGenerationValid;
         final rawBody = await _readBoundedBody(
           request,
@@ -146,13 +149,14 @@ class LanTransferService {
           channel: TransportChannel.lan,
           isGenerationCurrent: () =>
               _settings == settings &&
-              (genValid == null || genValid(capturedGen)),
+              _settingsGeneration == connGen &&
+              (genValid == null || genValid(connGen)),
         );
 
         switch (decision.status) {
           case InboundStatus.accepted:
             final record = decision.record!;
-            await onIncomingTransfer(record, capturedGen);
+            await onIncomingTransfer(record, connGen);
             final ackBody = await _buildSignedAck(
               settings: settings,
               senderId: decision.senderId!,

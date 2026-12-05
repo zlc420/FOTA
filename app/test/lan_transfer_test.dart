@@ -832,5 +832,94 @@ void main() {
         equals('我的主力台式电脑Windows办公端设备名称测试二十五个字'),
       );
     });
+
+    test('rejects old-group frame arriving on still-open cloud connection after pairing generation advances', () async {
+      final cipher = AesGcmPayloadCipher();
+      WebSocket? serverSideClientSocket;
+      final authedCompleter = Completer<void>();
+
+      final relaySrv = await HttpServer.bind('127.0.0.1', 0);
+      addTearDown(() => relaySrv.close(force: true));
+      relaySrv.listen((req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        serverSideClientSocket = ws;
+        ws.listen((raw) {
+          final map = jsonDecode(raw as String) as Map<String, dynamic>;
+          if (map['type'] == 'auth' && !authedCompleter.isCompleted) {
+            authedCompleter.complete();
+          }
+        });
+      });
+
+      final (winOld, andOld) = await _createMutuallyPairedSettings(
+        cipher: cipher,
+        relayUrl: 'ws://127.0.0.1:${relaySrv.port}/ws',
+      );
+
+      final router = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          winOld.copyWith(routePreference: TransferRoutePreference.cloudOnly),
+        ),
+        replayStore: InMemoryReplayStore(),
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: true);
+      await authedCompleter.future.timeout(const Duration(seconds: 3));
+
+      // Advance router pairing generation WITHOUT restarting network yet (simulates
+      // the window before/without cloud reconnect).
+      await router.updateSettings(
+        router.settings.copyWith(
+          roomId: AppSettings.generateRoomId(),
+          pairKey: AppSettings.generatePairKey(),
+          trustedPeers: const <String, TrustedPeer>{},
+        ),
+        restartNetwork: false,
+      );
+
+      // Push a valid old-group signed relay frame down the still-open socket:
+      final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+      final meta = TransferAuthMetadata(
+        protocolVersion: 2,
+        roomId: winOld.roomId,
+        senderId: andOld.deviceId,
+        recipientId: winOld.deviceId,
+        transferId: 'tx-stale-conn-gen-01',
+        kind: 'text',
+        sentAtMs: nowMs,
+      );
+      final env = await cipher.encryptText(
+        plaintext: 'should-be-dropped',
+        pairKey: andOld.pairKey,
+        metadata: meta,
+      );
+      final sig = await cipher.signTransfer(
+        signingSeed: andOld.deviceSigningSeed,
+        metadata: meta,
+        envelope: env,
+      );
+      serverSideClientSocket!.add(jsonEncode({
+        'type': 'relay',
+        'protocolVersion': 2,
+        'roomId': winOld.roomId,
+        'fromDeviceId': andOld.deviceId,
+        'targetDeviceId': winOld.deviceId,
+        'payload': {
+          'protocolVersion': 2,
+          'id': 'tx-stale-conn-gen-01',
+          'roomId': winOld.roomId,
+          'senderId': andOld.deviceId,
+          'recipientId': winOld.deviceId,
+          'kind': 'text',
+          'sentAtMs': nowMs,
+          'senderSignature': sig,
+          'envelope': env.toJson(),
+        },
+      }));
+
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(router.history, isEmpty);
+    });
   });
 }

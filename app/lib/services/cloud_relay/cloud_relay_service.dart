@@ -63,7 +63,6 @@ class CloudRelayService {
     required this.onPeersUpdated,
     required this.onIncomingTransfer,
     required this.onStatusChanged,
-    this.captureGeneration,
     this.isGenerationValid,
     this.httpClientFactory,
   });
@@ -73,7 +72,6 @@ class CloudRelayService {
   final CloudPeersCallback onPeersUpdated;
   final CloudIncomingCallback onIncomingTransfer;
   final CloudStatusCallback onStatusChanged;
-  final int Function()? captureGeneration;
   final bool Function(int capturedGen)? isGenerationValid;
   final HttpClient Function()? httpClientFactory;
 
@@ -82,30 +80,43 @@ class CloudRelayService {
   StreamSubscription<dynamic>? _sub;
   Timer? _reconnectTimer;
   AppSettings? _settings;
+  int _settingsGeneration = 0;
   bool _disposed = false;
   bool _connected = false;
   int _connectGen = 0;
 
   bool get isConnected => _connected;
 
-  Future<void> start(AppSettings settings) async {
+  Future<void> start(
+    AppSettings settings, {
+    int settingsGeneration = 0,
+  }) async {
     _disposed = false;
     _settings = settings;
+    _settingsGeneration = settingsGeneration;
     final gen = ++_connectGen;
     await _disconnectOnly();
-    await _connect(gen);
+    await _connect(gen, settings, settingsGeneration);
   }
 
-  Future<void> _connect(int gen) async {
-    final settings = _settings;
-    if (_disposed || gen != _connectGen || settings == null) return;
+  Future<void> _connect(
+    int gen,
+    AppSettings connSettings,
+    int connGeneration,
+  ) async {
+    if (_disposed ||
+        gen != _connectGen ||
+        _settings != connSettings ||
+        _settingsGeneration != connGeneration) {
+      return;
+    }
 
-    if (settings.relayUrl.trim().isEmpty) {
+    if (connSettings.relayUrl.trim().isEmpty) {
       onStatusChanged(false, null);
       return;
     }
 
-    final validation = AppSettings.validateRelayUrl(settings.relayUrl);
+    final validation = AppSettings.validateRelayUrl(connSettings.relayUrl);
     if (!validation.isValid) {
       onStatusChanged(false, validation.error);
       return;
@@ -119,16 +130,16 @@ class CloudRelayService {
 
     try {
       final roomToken = await cipher.deriveRelayRoomToken(
-        pairKey: settings.pairKey,
-        roomId: settings.roomId,
+        pairKey: connSettings.pairKey,
+        roomId: connSettings.roomId,
       );
       final deviceAuth = await cipher.deriveDeviceAuthToken(
-        deviceSecret: settings.deviceSecret,
-        roomId: settings.roomId,
-        deviceId: settings.deviceId,
+        deviceSecret: connSettings.deviceSecret,
+        roomId: connSettings.roomId,
+        deviceId: connSettings.deviceId,
       );
       final publicKey = await cipher.derivePublicKey(
-        settings.deviceSigningSeed,
+        connSettings.deviceSigningSeed,
       );
 
       ws = await WebSocket.connect(
@@ -137,7 +148,10 @@ class CloudRelayService {
         maxPayloadLength: ProtocolConstants.maxWsPayloadBytes,
       ).timeout(const Duration(seconds: 5));
 
-      if (_disposed || gen != _connectGen) {
+      if (_disposed ||
+          gen != _connectGen ||
+          _settings != connSettings ||
+          _settingsGeneration != connGeneration) {
         await ws.close();
         rawHttpClient.close(force: true);
         return;
@@ -147,12 +161,12 @@ class CloudRelayService {
       ws.add(jsonEncode({
         'type': 'auth',
         'protocolVersion': ProtocolConstants.protocolVersion,
-        'roomId': settings.roomId,
+        'roomId': connSettings.roomId,
         'roomToken': roomToken,
-        'deviceId': settings.deviceId,
+        'deviceId': connSettings.deviceId,
         'deviceAuth': deviceAuth,
         'publicKey': publicKey,
-        'deviceName': settings.deviceName,
+        'deviceName': connSettings.deviceName,
         'platform': PlatformAdapter.currentPlatform.wireName,
       }));
 
@@ -162,15 +176,25 @@ class CloudRelayService {
       onStatusChanged(true, null);
 
       _sub = ws.listen(
-        (raw) => _handleMessage(raw, gen, settings),
-        onError: (Object _) => _handleDisconnect(gen, '云端中转连接异常'),
-        onDone: () => _handleDisconnect(gen, null),
+        (raw) => _handleMessage(raw, gen, connSettings, connGeneration),
+        onError: (Object _) => _handleDisconnect(
+          gen,
+          connSettings,
+          connGeneration,
+          '云端中转连接异常',
+        ),
+        onDone: () => _handleDisconnect(gen, connSettings, connGeneration, null),
       );
     } catch (_) {
       await ws?.close();
       rawHttpClient.close(force: true);
       if (gen == _connectGen) {
-        _handleDisconnect(gen, '未连接到云端中转服务（局域网直连仍可用）');
+        _handleDisconnect(
+          gen,
+          connSettings,
+          connGeneration,
+          '未连接到云端中转服务（局域网直连仍可用）',
+        );
       }
     }
   }
@@ -179,8 +203,12 @@ class CloudRelayService {
     dynamic raw,
     int gen,
     AppSettings connSettings,
+    int connGeneration,
   ) async {
-    if (gen != _connectGen || _settings != connSettings || raw is! String) {
+    if (gen != _connectGen ||
+        _settings != connSettings ||
+        _settingsGeneration != connGeneration ||
+        raw is! String) {
       return;
     }
     if (raw.length > ProtocolConstants.maxWsPayloadBytes) {
@@ -216,7 +244,6 @@ class CloudRelayService {
       }
 
       if (type == 'relay') {
-        final capturedGen = captureGeneration?.call() ?? 0;
         final genValid = isGenerationValid;
         final outerFromDeviceId = map['fromDeviceId'] as String?;
         final payload = map['payload'];
@@ -230,11 +257,12 @@ class CloudRelayService {
           isGenerationCurrent: () =>
               gen == _connectGen &&
               _settings == connSettings &&
-              (genValid == null || genValid(capturedGen)),
+              _settingsGeneration == connGeneration &&
+              (genValid == null || genValid(connGeneration)),
         );
         if (decision.status == InboundStatus.accepted &&
             decision.record != null) {
-          await onIncomingTransfer(decision.record!, capturedGen);
+          await onIncomingTransfer(decision.record!, connGeneration);
         }
       }
     } catch (_) {
@@ -300,7 +328,12 @@ class CloudRelayService {
     }
   }
 
-  void _handleDisconnect(int gen, String? error) {
+  void _handleDisconnect(
+    int gen,
+    AppSettings connSettings,
+    int connGeneration,
+    String? error,
+  ) {
     if (gen != _connectGen) return;
     _connected = false;
     final sub = _sub;
@@ -319,8 +352,11 @@ class CloudRelayService {
     if (!_disposed) {
       _reconnectTimer?.cancel();
       _reconnectTimer = Timer(const Duration(seconds: 6), () {
-        if (!_disposed && gen == _connectGen) {
-          unawaited(_connect(gen));
+        if (!_disposed &&
+            gen == _connectGen &&
+            _settings == connSettings &&
+            _settingsGeneration == connGeneration) {
+          unawaited(_connect(gen, connSettings, connGeneration));
         }
       });
     }

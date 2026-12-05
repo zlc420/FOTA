@@ -48,7 +48,6 @@ class TransferRouter extends ChangeNotifier {
       cipher: _cipher,
       inboundGuard: _inboundGuard,
       onIncomingTransfer: _handleIncomingTransfer,
-      captureGeneration: () => _pairingGeneration,
       isGenerationValid: (capturedGen) =>
           !_disposed &&
           _storageError == null &&
@@ -61,7 +60,6 @@ class TransferRouter extends ChangeNotifier {
       onPeersUpdated: _handleCloudPeersUpdated,
       onIncomingTransfer: _handleIncomingTransfer,
       onStatusChanged: _handleCloudStatusChanged,
-      captureGeneration: () => _pairingGeneration,
       isGenerationValid: (capturedGen) =>
           !_disposed &&
           _storageError == null &&
@@ -140,14 +138,19 @@ class TransferRouter extends ChangeNotifier {
   Future<void> _startServicesLocked() async {
     if (_disposed || _storageError != null) return;
     final snapshot = _settings;
+    final snapshotGen = _pairingGeneration;
 
     if (snapshot.routePreference == TransferRoutePreference.cloudOnly) {
       await _lanDiscovery.stop();
       await _lanTransfer.stop();
       _clearLanPeerStates();
     } else {
-      await _lanTransfer.start(snapshot);
+      await _lanTransfer.start(snapshot, settingsGeneration: snapshotGen);
       await _lanDiscovery.start(snapshot);
+    }
+
+    if (_disposed || _pairingGeneration != snapshotGen) {
+      return;
     }
 
     if (snapshot.routePreference == TransferRoutePreference.lanOnly) {
@@ -156,7 +159,7 @@ class TransferRouter extends ChangeNotifier {
       _statusMessage = null;
       _clearCloudPeerStates();
     } else {
-      await _cloudRelay.start(snapshot);
+      await _cloudRelay.start(snapshot, settingsGeneration: snapshotGen);
     }
 
     notifyListeners();
