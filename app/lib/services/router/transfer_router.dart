@@ -338,6 +338,7 @@ class TransferRouter extends ChangeNotifier {
         _pairingGeneration++;
         _peers.clear();
         _lanTransfer.abortActiveOutboundTransfers();
+        _cloudRelay.abortActiveOutboundTransfers();
         await _inboundFileCoordinator.abortAllSessions();
         await _platformBridge.configureDesktopIntegration(
           minimizeToTray: _settings.minimizeToTray,
@@ -450,9 +451,11 @@ class TransferRouter extends ChangeNotifier {
       _pairingGeneration++;
       _peers.clear();
       _lanTransfer.abortActiveOutboundTransfers();
+      _cloudRelay.abortActiveOutboundTransfers();
       await _inboundFileCoordinator.abortAllSessions();
     } else if (peersChanged) {
       _lanTransfer.abortActiveOutboundTransfers();
+      _cloudRelay.abortActiveOutboundTransfers();
     }
     if (desktopConfigChanged) {
       await _platformBridge.configureDesktopIntegration(
@@ -807,6 +810,32 @@ class TransferRouter extends ChangeNotifier {
       return SendResult(message: '存储异常：${_storageError!.message}');
     }
 
+    // Capture pairing generation, settings, and target peers BEFORE reading/hashing
+    // the file so changing groups during preparation never redirects the file to a new group!
+    final snapshotSettings = _settings;
+    final sendGen = _pairingGeneration;
+    final pref = snapshotSettings.routePreference;
+
+    TrustedPeer? singleTrustedTarget;
+    List<PeerDevice> broadcastPeerSnapshot = const <PeerDevice>[];
+    if (target != null) {
+      singleTrustedTarget = snapshotSettings.trustedPeers[target.deviceId];
+      if (singleTrustedTarget == null) {
+        return SendResult(
+          message: '设备 ${target.deviceName} 尚未完成双向配对认证，请在设置页导入其配对邀请码',
+        );
+      }
+    } else {
+      broadcastPeerSnapshot = _peers.values
+          .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
+          .toList(growable: false);
+      if (broadcastPeerSnapshot.isEmpty) {
+        return const SendResult(
+          message: '未找到已配对的在线设备（请先在设置页双向导入配对邀请码）',
+        );
+      }
+    }
+
     final PreparedOutboundFile prepared;
     try {
       prepared = await PreparedOutboundFile.prepare(
@@ -821,15 +850,19 @@ class TransferRouter extends ChangeNotifier {
       return SendResult(message: '准备文件失败：$e');
     }
 
-    final snapshotSettings = _settings;
-    final sendGen = _pairingGeneration;
-    final pref = snapshotSettings.routePreference;
+    if (_disposed || _storageError != null || _pairingGeneration != sendGen) {
+      return SendResult(
+        message: '发送已取消（配对组或通道配置已变更）',
+        failedCount: target != null ? 1 : broadcastPeerSnapshot.length,
+      );
+    }
 
     if (target != null) {
-      final trusted = snapshotSettings.trustedPeers[target.deviceId];
-      if (trusted == null) {
-        return SendResult(
-          message: '设备 ${target.deviceName} 尚未完成双向配对认证，请在设置页导入其配对邀请码',
+      final trusted = singleTrustedTarget!;
+      if (!_settings.trustedPeers.containsKey(target.deviceId)) {
+        return const SendResult(
+          message: '发送已取消（目标设备信任状态已变更）',
+          failedCount: 1,
         );
       }
       final outcome = await _deliverFileToSinglePeer(
@@ -853,17 +886,8 @@ class TransferRouter extends ChangeNotifier {
       );
     }
 
-    final peerSnapshot = _peers.values
-        .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
-        .toList(growable: false);
-    if (peerSnapshot.isEmpty) {
-      return const SendResult(
-        message: '未找到已配对的在线设备（请先在设置页双向导入配对邀请码）',
-      );
-    }
-
     final outcomes = await Future.wait(
-      peerSnapshot.map((peer) {
+      broadcastPeerSnapshot.map((peer) {
         final trusted = snapshotSettings.trustedPeers[peer.deviceId]!;
         return _deliverFileToSinglePeer(
           snapshotSettings: snapshotSettings,

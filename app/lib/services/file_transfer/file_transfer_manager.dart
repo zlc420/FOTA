@@ -536,7 +536,7 @@ class InboundFileCoordinator {
 
       if (!_didInitialSweep) {
         _didInitialSweep = true;
-        await _sweepOrphanPartFiles(stagingDir);
+        await _reconcileAndSweepStaging(stagingDir, receiveDir, now);
       }
       await _evictExpiredSessions(now);
 
@@ -657,6 +657,9 @@ class InboundFileCoordinator {
       // Final chunk arrived: verify whole-file length & SHA-256 before publishing!
       _sessions.remove(partitionKey);
       final partFile = session.partFile;
+      final commitJournalFile = File(
+        '${partFile.path.substring(0, partFile.path.length - 5)}.commit.json',
+      );
 
       try {
         final assembledLen = await partFile.length();
@@ -675,31 +678,7 @@ class InboundFileCoordinator {
 
         if (isGenerationCurrent != null && !isGenerationCurrent()) {
           await _safeDelete(partFile);
-          return const InboundFileChunkDecision.rejected('stale generation pre-commit');
-        }
-
-        final isFresh = await replayStore.checkAndRecord(
-          partitionKey: partitionKey,
-          now: now,
-          retention: _dedupRetention,
-        );
-        if (!isFresh) {
-          await _safeDelete(partFile);
-          return InboundFileChunkDecision.duplicate(
-            transferId: transferId,
-            senderId: senderId,
-            chunkIndex: chunkIndex,
-            totalChunks: totalChunks,
-            fileSha256: fileSha256,
-          );
-        }
-
-        if (isGenerationCurrent != null && !isGenerationCurrent()) {
-          await _safeDelete(partFile);
-          await replayStore.remove(partitionKey: partitionKey);
-          return const InboundFileChunkDecision.rejected(
-            'stale generation pre-publish',
-          );
+          return const InboundFileChunkDecision.rejected('stale generation pre-publish');
         }
 
         await receiveDir.create(recursive: true);
@@ -707,25 +686,69 @@ class InboundFileCoordinator {
         try {
           destFile = await _publishStagedFileAtomically(
             partFile: partFile,
+            commitJournalFile: commitJournalFile,
+            partitionKey: partitionKey,
+            totalBytes: session.totalBytes,
+            fileSha256: session.fileSha256,
+            now: now,
             dir: receiveDir,
             sanitizedName: session.sanitizedFileName,
           );
         } catch (_) {
           await _safeDelete(partFile);
-          await replayStore.remove(partitionKey: partitionKey);
+          await _safeDelete(commitJournalFile);
           return const InboundFileChunkDecision.rejected(
             'failed to publish file atomically',
           );
         }
 
-        if (isGenerationCurrent != null && !isGenerationCurrent()) {
+        try {
+          if (isGenerationCurrent != null && !isGenerationCurrent()) {
+            await _safeDelete(destFile);
+            await _safeDelete(partFile);
+            await _safeDelete(commitJournalFile);
+            return const InboundFileChunkDecision.rejected(
+              'stale generation pre-commit',
+            );
+          }
+
+          final isFresh = await replayStore.checkAndRecord(
+            partitionKey: partitionKey,
+            now: now,
+            retention: _dedupRetention,
+          );
+          if (!isFresh) {
+            await _safeDelete(destFile);
+            await _safeDelete(partFile);
+            await _safeDelete(commitJournalFile);
+            return InboundFileChunkDecision.duplicate(
+              transferId: transferId,
+              senderId: senderId,
+              chunkIndex: chunkIndex,
+              totalChunks: totalChunks,
+              fileSha256: fileSha256,
+            );
+          }
+
+          if (isGenerationCurrent != null && !isGenerationCurrent()) {
+            await _safeDelete(destFile);
+            await _safeDelete(partFile);
+            await replayStore.remove(partitionKey: partitionKey);
+            await _safeDelete(commitJournalFile);
+            return const InboundFileChunkDecision.rejected(
+              'stale generation post-commit',
+            );
+          }
+        } catch (_) {
           await _safeDelete(destFile);
           await _safeDelete(partFile);
-          await replayStore.remove(partitionKey: partitionKey);
+          await _safeDelete(commitJournalFile);
           return const InboundFileChunkDecision.rejected(
-            'stale generation post-publish',
+            'failed to commit anti-replay state',
           );
         }
+
+        await _safeDelete(commitJournalFile);
 
         final savedFileName =
             destFile.uri.pathSegments.isNotEmpty
@@ -756,6 +779,7 @@ class InboundFileCoordinator {
         );
       } catch (_) {
         await _safeDelete(partFile);
+        await _safeDelete(commitJournalFile);
         return const InboundFileChunkDecision.rejected('file finalization error');
       }
     });
@@ -788,6 +812,11 @@ class InboundFileCoordinator {
 
   Future<File> _publishStagedFileAtomically({
     required File partFile,
+    required File commitJournalFile,
+    required String partitionKey,
+    required int totalBytes,
+    required String fileSha256,
+    required DateTime now,
     required Directory dir,
     required String sanitizedName,
   }) async {
@@ -795,6 +824,30 @@ class InboundFileCoordinator {
     final hasExt = lastDot > 0 && lastDot < sanitizedName.length - 1;
     final stem = hasExt ? sanitizedName.substring(0, lastDot) : sanitizedName;
     final ext = hasExt ? sanitizedName.substring(lastDot) : '';
+    final expiresAtMs = now.add(_dedupRetention).millisecondsSinceEpoch;
+
+    Future<bool> attemptPublishTo(String candidatePath) async {
+      if (await FileSystemEntity.type(candidatePath, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        return false;
+      }
+      final tmpJournal = File('${commitJournalFile.path}.tmp');
+      await tmpJournal.writeAsString(
+        jsonEncode(<String, Object>{
+          'partitionKey': partitionKey,
+          'targetPath': candidatePath,
+          'totalBytes': totalBytes,
+          'fileSha256': fileSha256,
+          'expiresAtMs': expiresAtMs,
+        }),
+        flush: true,
+      );
+      await tmpJournal.rename(commitJournalFile.path);
+      return _AtomicFilePublisher.tryPublishNoOverwrite(
+        stagedFile: partFile,
+        targetPath: candidatePath,
+      );
+    }
 
     for (var attempt = 0; attempt < 1000; attempt++) {
       final suffix = attempt == 0 ? '' : ' ($attempt)';
@@ -804,11 +857,7 @@ class InboundFileCoordinator {
         ext: ext,
       );
       final candidatePath = '${dir.path}${Platform.pathSeparator}$candidateName';
-      final published = await _AtomicFilePublisher.tryPublishNoOverwrite(
-        stagedFile: partFile,
-        targetPath: candidatePath,
-      );
-      if (published) {
+      if (await attemptPublishTo(candidatePath)) {
         return File(candidatePath);
       }
     }
@@ -820,11 +869,7 @@ class InboundFileCoordinator {
         ext: ext,
       );
       final fallbackPath = '${dir.path}${Platform.pathSeparator}$fallbackName';
-      final published = await _AtomicFilePublisher.tryPublishNoOverwrite(
-        stagedFile: partFile,
-        targetPath: fallbackPath,
-      );
-      if (published) {
+      if (await attemptPublishTo(fallbackPath)) {
         return File(fallbackPath);
       }
     }
@@ -849,11 +894,85 @@ class InboundFileCoordinator {
     }
   }
 
-  Future<void> _sweepOrphanPartFiles(Directory stagingDir) async {
+  /// Reconciles any crash-interrupted `.commit.json` journals before sweeping
+  /// orphan `.staging` files:
+  /// - If the destination file was already atomically published (matching length
+  ///   and SHA-256) before the process crashed prior to `replayStore.checkAndRecord`,
+  ///   records the replay entry so retries receive a `duplicate` ACK instead of
+  ///   saving a duplicate file.
+  /// - If the crash occurred before atomic publication completed, removes the
+  ///   journal and staged `.part` file without recording replay state so sender
+  ///   retries deliver the file cleanly.
+  Future<void> _reconcileAndSweepStaging(
+    Directory stagingDir,
+    Directory receiveDir,
+    DateTime now,
+  ) async {
     try {
-      await for (final entity in stagingDir.list(followLinks: false)) {
-        if (entity is File) {
+      final canonicalReceiveDir =
+          await receiveDir.exists() ? await receiveDir.resolveSymbolicLinks() : null;
+      final entities = await stagingDir.list(followLinks: false).toList();
+
+      for (final entity in entities) {
+        if (entity is! File || !entity.path.endsWith('.commit.json')) {
+          continue;
+        }
+        final basePrefix = entity.path.substring(0, entity.path.length - 12);
+        final companionPart = File('$basePrefix.part');
+        try {
+          final raw = jsonDecode(await entity.readAsString());
+          if (raw is Map<String, dynamic> && canonicalReceiveDir != null) {
+            final partitionKey = raw['partitionKey'];
+            final targetPath = raw['targetPath'];
+            final totalBytes = raw['totalBytes'];
+            final fileSha256 = raw['fileSha256'];
+            final expiresAtMs = raw['expiresAtMs'];
+
+            if (partitionKey is String &&
+                partitionKey.isNotEmpty &&
+                targetPath is String &&
+                targetPath.isNotEmpty &&
+                totalBytes is int &&
+                fileSha256 is String &&
+                expiresAtMs is int) {
+              final targetType =
+                  await FileSystemEntity.type(targetPath, followLinks: false);
+              // On Windows, MoveFileExW moves `companionPart` away atomically on success.
+              final windowsPartStillPresent =
+                  Platform.isWindows && await companionPart.exists();
+              if (targetType == FileSystemEntityType.file &&
+                  !windowsPartStillPresent) {
+                final targetFile = File(targetPath);
+                final canonicalTarget = await targetFile.resolveSymbolicLinks();
+                if (File(canonicalTarget).parent.path == canonicalReceiveDir &&
+                    await targetFile.length() == totalBytes) {
+                  final actualSha =
+                      await cipher.computeStreamSha256(targetFile.openRead());
+                  if (actualSha == fileSha256 &&
+                      expiresAtMs > now.millisecondsSinceEpoch) {
+                    await replayStore.checkAndRecord(
+                      partitionKey: partitionKey,
+                      now: now,
+                      retention: Duration(
+                        milliseconds: expiresAtMs - now.millisecondsSinceEpoch,
+                      ),
+                    );
+                  }
+                }
+              }
+            }
+          }
+        } catch (_) {
+          // Ignore malformed journal and fall through to cleanup.
+        } finally {
+          await _safeDelete(companionPart);
           await _safeDelete(entity);
+        }
+      }
+
+      await for (final leftover in stagingDir.list(followLinks: false)) {
+        if (leftover is File) {
+          await _safeDelete(leftover);
         }
       }
     } catch (_) {}

@@ -141,17 +141,29 @@ class CloudRelayService {
 
   bool _isCompatibleActiveSession(
     AppSettings callerSettings,
-    int expectedGeneration,
-  ) {
+    int expectedGeneration, {
+    String? targetDeviceId,
+  }) {
     final active = _settings;
+    final genValid = isGenerationValid;
     return !_disposed &&
         _connected &&
         _socket != null &&
         active != null &&
         _settingsGeneration == expectedGeneration &&
+        (genValid == null || genValid(expectedGeneration)) &&
+        active.routePreference != TransferRoutePreference.lanOnly &&
         active.roomId == callerSettings.roomId &&
         active.pairKey == callerSettings.pairKey &&
-        active.deviceId == callerSettings.deviceId;
+        active.deviceId == callerSettings.deviceId &&
+        (targetDeviceId == null ||
+            active.trustedPeers.containsKey(targetDeviceId));
+  }
+
+  /// Immediately aborts any in-flight outbound Cloud ACK waiters when pairing
+  /// credentials, route preferences, or trusted peers change.
+  void abortActiveOutboundTransfers() {
+    _failAllPendingAcks();
   }
 
   /// Computes exponential backoff (`1s * 2^attempt`, capped at `60s`) with `±20%` jitter.
@@ -624,7 +636,11 @@ class CloudRelayService {
     int expectedGeneration = 0,
     void Function()? onSubmitted,
   }) async {
-    if (!_isCompatibleActiveSession(settings, expectedGeneration)) {
+    if (!_isCompatibleActiveSession(
+      settings,
+      expectedGeneration,
+      targetDeviceId: targetDeviceId,
+    )) {
       return CloudSendOutcome.failed;
     }
     if (!settings.trustedPeers.containsKey(targetDeviceId)) {
@@ -686,7 +702,11 @@ class CloudRelayService {
       for (var attempt = 0; attempt < maxSendAttempts; attempt++) {
         final ws = _socket;
         if (ws == null ||
-            !_isCompatibleActiveSession(settings, expectedGeneration)) {
+            !_isCompatibleActiveSession(
+              settings,
+              expectedGeneration,
+              targetDeviceId: targetDeviceId,
+            )) {
           return CloudSendOutcome.failed;
         }
 
@@ -698,7 +718,15 @@ class CloudRelayService {
           }
 
           final acked = await pending.completer.future.timeout(ackTimeout);
-          return acked ? CloudSendOutcome.delivered : CloudSendOutcome.failed;
+          if (!acked ||
+              !_isCompatibleActiveSession(
+                settings,
+                expectedGeneration,
+                targetDeviceId: targetDeviceId,
+              )) {
+            return CloudSendOutcome.failed;
+          }
+          return CloudSendOutcome.delivered;
         } on TimeoutException {
           // Proceed to next retry attempt using the identical transferId & frame.
         } catch (_) {
@@ -886,7 +914,11 @@ class CloudRelayService {
     void Function()? onSubmitted,
     void Function(int completedChunks, int totalChunks)? onProgress,
   }) async {
-    if (!_isCompatibleActiveSession(settings, expectedGeneration)) {
+    if (!_isCompatibleActiveSession(
+      settings,
+      expectedGeneration,
+      targetDeviceId: targetDeviceId,
+    )) {
       return CloudSendOutcome.failed;
     }
     if (!settings.trustedPeers.containsKey(targetDeviceId)) {
@@ -897,7 +929,11 @@ class CloudRelayService {
     try {
       await for (final (chunkIndex, clearBytes)
           in preparedFile.openVerifiedChunks()) {
-        if (!_isCompatibleActiveSession(settings, expectedGeneration)) {
+        if (!_isCompatibleActiveSession(
+          settings,
+          expectedGeneration,
+          targetDeviceId: targetDeviceId,
+        )) {
           return CloudSendOutcome.failed;
         }
 
@@ -968,7 +1004,11 @@ class CloudRelayService {
           for (var attempt = 0; attempt < maxSendAttempts; attempt++) {
             final ws = _socket;
             if (ws == null ||
-                !_isCompatibleActiveSession(settings, expectedGeneration)) {
+                !_isCompatibleActiveSession(
+                  settings,
+                  expectedGeneration,
+                  targetDeviceId: targetDeviceId,
+                )) {
               return CloudSendOutcome.failed;
             }
             try {
@@ -979,7 +1019,12 @@ class CloudRelayService {
               }
               final acked =
                   await pending.completer.future.timeout(fileChunkAckTimeout);
-              if (!acked) {
+              if (!acked ||
+                  !_isCompatibleActiveSession(
+                    settings,
+                    expectedGeneration,
+                    targetDeviceId: targetDeviceId,
+                  )) {
                 return CloudSendOutcome.failed;
               }
               chunkDelivered = true;

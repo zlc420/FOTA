@@ -1515,7 +1515,7 @@ void main() {
       expect(find.text('暂无隔空传送记录'), findsOneWidget);
     });
 
-    test('completed files stay hidden until replay commit succeeds and never leave empty/partial visible files on failure', () async {
+    test('atomic file publication rolls back on replay error and reconciles crash-interrupted .commit.json journals cleanly', () async {
       final cipher = AesGcmPayloadCipher();
       final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_atomic_pub_');
       addTearDown(() => tempRoot.delete(recursive: true));
@@ -1525,15 +1525,13 @@ void main() {
       final (senderSettings, receiverSettings) =
           await _createPairedDevices(cipher: cipher);
 
-      var visibleCountDuringReplayCommit = -1;
       var failReplayCommit = true;
+      final backingReplay = InMemoryReplayStore();
       final inspectingReplayStore = _InspectingReplayStore(
-        InMemoryReplayStore(),
+        backingReplay,
         onBeforeCommit: () async {
-          final visible = await scanReceivedDirectory(recvDirPath);
-          visibleCountDuringReplayCommit = visible.length;
           if (failReplayCommit) {
-            throw const FileSystemException('simulated crash/IO failure during replay save');
+            throw const FileSystemException('simulated IO error during replay save');
           }
         },
       );
@@ -1548,7 +1546,10 @@ void main() {
       final sha = await cipher.computeStreamSha256(Stream.value(payloadBytes));
       final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
 
-      Future<InboundFileChunkDecision> sendOneFile(String txId) async {
+      Future<InboundFileChunkDecision> sendTo(
+        InboundFileCoordinator targetCoord,
+        String txId,
+      ) async {
         final meta = FileChunkAuthMetadata(
           protocolVersion: ProtocolConstants.protocolVersion,
           roomId: senderSettings.roomId,
@@ -1574,7 +1575,7 @@ void main() {
           metadata: meta,
           envelope: env,
         );
-        return coordinator.verifyAndAcceptChunk(
+        return targetCoord.verifyAndAcceptChunk(
           settings: receiverSettings,
           channel: TransportChannel.lan,
           message: <String, dynamic>{
@@ -1598,10 +1599,9 @@ void main() {
         );
       }
 
-      // 1. Failure during replay commit: zero visible files during OR after failure!
-      final failedDecision = await sendOneFile('tx-atomic-fail-01');
+      // 1. Runtime replay save failure rolls back published file, part file, and journal:
+      final failedDecision = await sendTo(coordinator, 'tx-atomic-fail-01');
       expect(failedDecision.status, equals(InboundFileChunkStatus.rejected));
-      expect(visibleCountDuringReplayCommit, equals(0));
       expect(await scanReceivedDirectory(recvDirPath), isEmpty);
 
       // 2. Pre-create existing `atomic_doc.pdf` and verify atomic non-overwriting publish to `atomic_doc (1).pdf`:
@@ -1609,21 +1609,85 @@ void main() {
       await preExisting.writeAsBytes(const <int>[1, 2, 3, 4]);
 
       failReplayCommit = false;
-      visibleCountDuringReplayCommit = -1;
-      final okDecision = await sendOneFile('tx-atomic-ok-02');
+      final okDecision = await sendTo(coordinator, 'tx-atomic-ok-02');
       expect(okDecision.status, equals(InboundFileChunkStatus.completed));
-      // Only the pre-existing file was visible while replay commit ran:
-      expect(visibleCountDuringReplayCommit, equals(1));
-      // Pre-existing file was NOT overwritten:
       expect(await preExisting.readAsBytes(), equals(const <int>[1, 2, 3, 4]));
-      // Newly published file is `atomic_doc (1).pdf` with exact verified payload:
       expect(okDecision.record!.fileName, equals('atomic_doc (1).pdf'));
       expect(await File(okDecision.record!.savedPath!).readAsBytes(), equals(payloadBytes));
-      // Staging directory holds zero leftover files:
+
+      // 3. Simulate SIGKILL AFTER atomic publication and BEFORE replayStore persisted:
+      final keyEpoch = await cipher.computeKeyEpoch(receiverSettings.pairKey);
+      const crashedPublishedTxId = 'tx-crash-after-publish-03';
+      final crashedPublishedKey =
+          '${senderSettings.roomId}|$keyEpoch|${senderSettings.deviceId}|$crashedPublishedTxId';
+      final crashedPublishedPath =
+          '$recvDirPath${Platform.pathSeparator}atomic_doc (2).pdf';
+      await File(crashedPublishedPath).writeAsBytes(payloadBytes, flush: true);
       final stagingDir = Directory('$recvDirPath${Platform.pathSeparator}.staging');
-      if (await stagingDir.exists()) {
-        expect(await stagingDir.list().toList(), isEmpty);
-      }
+      await stagingDir.create(recursive: true);
+      final safeNameA =
+          base64UrlEncode(utf8.encode(crashedPublishedKey)).replaceAll('=', '');
+      await File('${stagingDir.path}${Platform.pathSeparator}$safeNameA.commit.json')
+          .writeAsString(
+        jsonEncode(<String, Object>{
+          'partitionKey': crashedPublishedKey,
+          'targetPath': crashedPublishedPath,
+          'totalBytes': payloadBytes.length,
+          'fileSha256': sha,
+          'expiresAtMs':
+              DateTime.now().toUtc().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+        }),
+        flush: true,
+      );
+
+      final freshReplayAfterPublishCrash = InMemoryReplayStore();
+      final recoveredCoordinatorA = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: freshReplayAfterPublishCrash,
+        receiveDirectoryProvider: () async => recvDirPath,
+      );
+      final retryAfterPublishCrash =
+          await sendTo(recoveredCoordinatorA, crashedPublishedTxId);
+      // Must recognize the already-published file via journal and return duplicate without creating (3):
+      expect(retryAfterPublishCrash.status, equals(InboundFileChunkStatus.duplicate));
+      expect(
+        await File('$recvDirPath${Platform.pathSeparator}atomic_doc (3).pdf').exists(),
+        isFalse,
+      );
+
+      // 4. Simulate SIGKILL BEFORE atomic publication completed (journal + .part exist, targetPath absent):
+      const crashedUnpublishedTxId = 'tx-crash-before-publish-04';
+      final crashedUnpublishedKey =
+          '${senderSettings.roomId}|$keyEpoch|${senderSettings.deviceId}|$crashedUnpublishedTxId';
+      final safeNameB =
+          base64UrlEncode(utf8.encode(crashedUnpublishedKey)).replaceAll('=', '');
+      await File('${stagingDir.path}${Platform.pathSeparator}$safeNameB.part')
+          .writeAsBytes(payloadBytes, flush: true);
+      await File('${stagingDir.path}${Platform.pathSeparator}$safeNameB.commit.json')
+          .writeAsString(
+        jsonEncode(<String, Object>{
+          'partitionKey': crashedUnpublishedKey,
+          'targetPath': '$recvDirPath${Platform.pathSeparator}atomic_doc (3).pdf',
+          'totalBytes': payloadBytes.length,
+          'fileSha256': sha,
+          'expiresAtMs':
+              DateTime.now().toUtc().add(const Duration(hours: 1)).millisecondsSinceEpoch,
+        }),
+        flush: true,
+      );
+
+      final freshReplayBeforePublishCrash = InMemoryReplayStore();
+      final recoveredCoordinatorB = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: freshReplayBeforePublishCrash,
+        receiveDirectoryProvider: () async => recvDirPath,
+      );
+      final retryBeforePublishCrash =
+          await sendTo(recoveredCoordinatorB, crashedUnpublishedTxId);
+      // Must NOT falsely return duplicate; retry completes and publishes `atomic_doc (3).pdf`!
+      expect(retryBeforePublishCrash.status, equals(InboundFileChunkStatus.completed));
+      expect(retryBeforePublishCrash.record!.fileName, equals('atomic_doc (3).pdf'));
+      expect(await stagingDir.list().toList(), isEmpty);
     });
 
     test('completed files whose names end in .part remain visible, exportable, and deletable across restarts', () async {
@@ -1701,6 +1765,180 @@ void main() {
       expect(await restartedRouter.exportOrRevealDiskFile(diskEntry), isTrue);
       expect(await restartedRouter.deleteReceivedDiskFile(diskEntry), isTrue);
       expect(restartedRouter.receivedFiles, isEmpty);
+    });
+
+    test('CloudRelayService checks isGenerationValid before transmitting subsequent file chunks and TransferRouter.sendFile captures generation before preparation', () async {
+      final cipher = AesGcmPayloadCipher();
+      final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_cloudgen_');
+      addTearDown(() => tempRoot.delete(recursive: true));
+
+      final sentChunkIndices = <int>[];
+      var routerGenerationValid = true;
+      final relayServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => relayServer.close(force: true));
+
+      final (senderSettings, receiverSettings) = await _createPairedDevices(
+        cipher: cipher,
+        relayUrl: 'ws://127.0.0.1:${relayServer.port}/ws',
+      );
+
+      relayServer.listen((req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        ws.listen((raw) async {
+          final map = jsonDecode(raw as String) as Map<String, dynamic>;
+          if (map['type'] == 'auth') {
+            ws.add(jsonEncode({
+              'type': 'peers',
+              'protocolVersion': 2,
+              'peers': [
+                {
+                  'deviceId': receiverSettings.deviceId,
+                  'deviceName': receiverSettings.deviceName,
+                  'platform': 'android',
+                }
+              ],
+            }));
+          } else if (map['type'] == 'relay') {
+            final payload = map['payload'] as Map<String, dynamic>;
+            if (payload['frameKind'] == 'file_chunk') {
+              final idx = payload['chunkIndex'] as int;
+              final total = payload['totalChunks'] as int;
+              final sha = payload['fileSha256'] as String;
+              final txId = payload['id'] as String;
+              sentChunkIndices.add(idx);
+
+              // Flip router generation invalid BEFORE CloudRelayService itself is restarted!
+              if (idx == 0) {
+                routerGenerationValid = false;
+              }
+
+              final ackAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+              final sig = await cipher.signCloudFileChunkAck(
+                signingSeed: receiverSettings.deviceSigningSeed,
+                ack: CloudFileChunkAckMetadata(
+                  protocolVersion: 2,
+                  roomId: senderSettings.roomId,
+                  senderId: senderSettings.deviceId,
+                  receiverId: receiverSettings.deviceId,
+                  transferId: txId,
+                  chunkIndex: idx,
+                  totalChunks: total,
+                  fileSha256: sha,
+                  status: idx == total - 1 ? 'received' : 'chunk_received',
+                  ackAtMs: ackAtMs,
+                ),
+              );
+              ws.add(jsonEncode({
+                'type': 'relay',
+                'protocolVersion': 2,
+                'roomId': senderSettings.roomId,
+                'fromDeviceId': receiverSettings.deviceId,
+                'targetDeviceId': senderSettings.deviceId,
+                'payload': {
+                  'frameKind': 'file_ack',
+                  'protocolVersion': 2,
+                  'roomId': senderSettings.roomId,
+                  'id': txId,
+                  'senderId': senderSettings.deviceId,
+                  'receiverId': receiverSettings.deviceId,
+                  'chunkIndex': idx,
+                  'totalChunks': total,
+                  'fileSha256': sha,
+                  'status': idx == total - 1 ? 'received' : 'chunk_received',
+                  'ackAtMs': ackAtMs,
+                  'signature': sig,
+                },
+              }));
+            }
+          }
+        });
+      });
+
+      final cloudRelay = CloudRelayService(
+        cipher: cipher,
+        inboundGuard: InboundTransferGuard(
+          cipher: cipher,
+          replayStore: InMemoryReplayStore(),
+        ),
+        onPeersUpdated: (_) {},
+        onIncomingTransfer: (_, _) {},
+        onStatusChanged: (_, _) {},
+        isGenerationValid: (_) => routerGenerationValid,
+      );
+      addTearDown(cloudRelay.stop);
+
+      await cloudRelay.start(senderSettings, settingsGeneration: 7);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final multiChunkFile = File('${tempRoot.path}/cloud_cancel.bin');
+      await multiChunkFile.writeAsBytes(Uint8List(600 * 1024));
+      final prepared = await PreparedOutboundFile.prepare(
+        file: multiChunkFile,
+        cipher: cipher,
+      );
+
+      final outcome = await cloudRelay.sendFileRelayWithAck(
+        settings: senderSettings,
+        expectedGeneration: 7,
+        transferId: AppSettings.generateTransferId(),
+        preparedFile: prepared,
+        targetDeviceId: receiverSettings.deviceId,
+      );
+      expect(outcome, equals(CloudSendOutcome.failed));
+      // Chunk 1 and 2 must NEVER be sent once `isGenerationValid` flipped false!
+      expect(sentChunkIndices, equals([0]));
+
+      // Part B: Verify `TransferRouter.sendFile` captures generation BEFORE `PreparedOutboundFile.prepare`:
+      final (group2Sender, group2Receiver) = await _createPairedDevices(cipher: cipher);
+      var group2ReceivedAny = false;
+      final group2Server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => group2Server.close(force: true));
+      group2Server.listen((req) async {
+        group2ReceivedAny = true;
+        req.response.statusCode = HttpStatus.serviceUnavailable;
+        await req.response.close();
+      });
+
+      final router = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          senderSettings.copyWith(
+            httpPort: 0,
+            discoveryPort: 0,
+            routePreference: TransferRoutePreference.lanOnly,
+          ),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempRoot.path}/r_recv',
+        ),
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: false);
+
+      // Start `sendFile` with a target from Group 1, and concurrently switch router to Group 2
+      // BEFORE `PreparedOutboundFile.prepare` finishes!
+      final group1Target = PeerDevice(
+        deviceId: receiverSettings.deviceId,
+        deviceName: receiverSettings.deviceName,
+        platform: DevicePlatform.android,
+        lanAddress: '127.0.0.1',
+        lanPort: group2Server.port,
+        lanLastSeen: DateTime.now(),
+      );
+      final sendFuture = router.sendFile(multiChunkFile, target: group1Target);
+      await router.updateSettings(
+        group2Sender.copyWith(
+          routePreference: TransferRoutePreference.lanOnly,
+          trustedPeers: group2Sender.trustedPeers,
+        ),
+        restartNetwork: false,
+      );
+      final sendRes = await sendFuture;
+      expect(sendRes.deliveredCount, equals(0));
+      expect(sendRes.failedCount, equals(1));
+      expect(group2ReceivedAny, isFalse);
+      expect(group2Receiver.deviceId, isNotEmpty);
     });
   });
 }
