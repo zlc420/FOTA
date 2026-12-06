@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/models.dart';
@@ -16,13 +18,15 @@ class _HomePageState extends State<HomePage> {
   final TextEditingController _textController = TextEditingController();
   bool _sending = false;
   int _draftRevision = 0;
+  SharedFileAttachment? _attachedFile;
+  int _fileDraftRevision = 0;
 
   @override
   void initState() {
     super.initState();
     widget.router.addListener(_onRouterChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _consumeSharedDraftIfPresent();
+      _consumeSharedDraftsIfPresent();
     });
   }
 
@@ -33,29 +37,45 @@ class _HomePageState extends State<HomePage> {
       oldWidget.router.removeListener(_onRouterChanged);
       widget.router.addListener(_onRouterChanged);
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _consumeSharedDraftIfPresent();
+        _consumeSharedDraftsIfPresent();
       });
     }
   }
 
   void _onRouterChanged() {
-    if (widget.router.pendingSharedDraft != null) {
+    if (widget.router.pendingSharedDraft != null ||
+        widget.router.pendingSharedFileDraft != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        _consumeSharedDraftIfPresent();
+        _consumeSharedDraftsIfPresent();
       });
     }
   }
 
-  void _consumeSharedDraftIfPresent() {
+  void _consumeSharedDraftsIfPresent() {
     if (!mounted) return;
-    final draft = widget.router.consumeSharedDraft();
-    if (draft == null) return;
-    _draftRevision++;
-    _textController.text = draft;
-    _textController.selection = TextSelection.collapsed(offset: draft.length);
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('已填入系统分享文本，点击发送即可隔空传送')),
-    );
+    final textDraft = widget.router.consumeSharedDraft();
+    if (textDraft != null) {
+      _draftRevision++;
+      _textController.text = textDraft;
+      _textController.selection =
+          TextSelection.collapsed(offset: textDraft.length);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已填入系统分享文本，点击发送即可隔空传送')),
+      );
+    }
+
+    final fileDraft = widget.router.consumeSharedFileDraft();
+    if (fileDraft != null) {
+      setState(() {
+        _fileDraftRevision++;
+        _attachedFile = fileDraft;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已载入分享文件「${fileDraft.fileName}」，点击发送文件即可隔空传送'),
+        ),
+      );
+    }
   }
 
   @override
@@ -91,6 +111,41 @@ class _HomePageState extends State<HomePage> {
         .showSnackBar(SnackBar(content: Text(result.message)));
   }
 
+  Future<void> _pickFile() async {
+    final picked = await widget.router.pickFile();
+    if (!mounted || picked == null) return;
+    setState(() {
+      _fileDraftRevision++;
+      _attachedFile = picked;
+    });
+  }
+
+  Future<void> _sendAttachedFile({PeerDevice? target}) async {
+    final attachment = _attachedFile;
+    if (attachment == null) return;
+    final sentFileRevision = _fileDraftRevision;
+
+    setState(() => _sending = true);
+    final result = await widget.router.sendFile(
+      File(attachment.path),
+      preferredFileName: attachment.fileName,
+      mimeHint: attachment.mimeType,
+      target: target,
+    );
+    if (!mounted) return;
+    setState(() {
+      _sending = false;
+      if (result.shouldClearComposer &&
+          _fileDraftRevision == sentFileRevision &&
+          _attachedFile?.path == attachment.path) {
+        _fileDraftRevision++;
+        _attachedFile = null;
+      }
+    });
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(result.message)));
+  }
+
   IconData _platformIcon(DevicePlatform platform) {
     switch (platform) {
       case DevicePlatform.android:
@@ -111,6 +166,7 @@ class _HomePageState extends State<HomePage> {
     final router = widget.router;
     final peers = router.peers;
     final colorScheme = Theme.of(context).colorScheme;
+    final attachment = _attachedFile;
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -189,6 +245,63 @@ class _HomePageState extends State<HomePage> {
                     border: OutlineInputBorder(),
                   ),
                 ),
+                if (attachment != null) ...[
+                  const SizedBox(height: 12),
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: colorScheme.secondaryContainer.withValues(alpha: 0.5),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Row(
+                      children: [
+                        Icon(
+                          attachment.isImage
+                              ? Icons.image_outlined
+                              : Icons.insert_drive_file_outlined,
+                          color: colorScheme.primary,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                attachment.fileName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodyMedium,
+                              ),
+                              Text(
+                                '${SharedFileAttachment.formatBytes(attachment.sizeBytes)} · ${attachment.mimeType}',
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                        FilledButton.tonalIcon(
+                          onPressed:
+                              _sending ? null : () => _sendAttachedFile(),
+                          icon: const Icon(Icons.upload_file, size: 18),
+                          label: const Text('发送文件'),
+                        ),
+                        IconButton(
+                          tooltip: '移除待发文件',
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: _sending
+                              ? null
+                              : () => setState(() {
+                                    _fileDraftRevision++;
+                                    _attachedFile = null;
+                                  }),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
                 const SizedBox(height: 12),
                 Wrap(
                   spacing: 12,
@@ -203,6 +316,11 @@ class _HomePageState extends State<HomePage> {
                       onPressed: _sending ? null : () => _sendText(),
                       icon: const Icon(Icons.send),
                       label: const Text('发送文字'),
+                    ),
+                    OutlinedButton.icon(
+                      onPressed: _sending ? null : _pickFile,
+                      icon: const Icon(Icons.attach_file),
+                      label: const Text('选择文件/图片'),
                     ),
                   ],
                 ),
@@ -264,6 +382,14 @@ class _HomePageState extends State<HomePage> {
                 trailing: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    if (attachment != null)
+                      IconButton(
+                        tooltip: '发送已选文件到此设备',
+                        icon: const Icon(Icons.upload_file),
+                        onPressed: _sending
+                            ? null
+                            : () => _sendAttachedFile(target: peer),
+                      ),
                     IconButton(
                       tooltip: '发送输入框文字到此设备',
                       icon: const Icon(Icons.send),

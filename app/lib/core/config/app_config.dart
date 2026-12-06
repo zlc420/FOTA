@@ -15,9 +15,19 @@ class ProtocolConstants {
   static const int maxDisplayNameRunes = 64;
   static const int maxDisplayNameUtf8Bytes = 256;
   static const int maxSharedTextChars = 65536;
+  static const int maxFileBytes = 20 * 1024 * 1024; // 20 MiB
+  static const int fileChunkSizeBytes = 256 * 1024; // 256 KiB per raw chunk
+  static const int maxFileChunks = 80; // ceil(20 MiB / 256 KiB)
+  static const int maxFileNameRunes = 120;
+  static const int maxFileNameUtf8Bytes = 255;
+  static const int maxMimeTypeLength = 128;
+  static const int maxConcurrentInboundFiles = 4;
   static const int cloudMaxSendAttempts = 2;
   static const Duration lanRequestTimeout = Duration(seconds: 5);
+  static const Duration lanFileChunkTimeout = Duration(seconds: 8);
   static const Duration cloudAckTimeout = Duration(seconds: 3);
+  static const Duration cloudFileChunkAckTimeout = Duration(seconds: 6);
+  static const Duration inboundFileSessionTtl = Duration(minutes: 3);
   static const Duration reconnectMinDelay = Duration(seconds: 1);
   static const Duration reconnectMaxDelay = Duration(seconds: 60);
   static const Duration announceInterval = Duration(seconds: 5);
@@ -183,6 +193,8 @@ class AppSettings {
     this.trustedPeers = const <String, TrustedPeer>{},
     this.routePreference = TransferRoutePreference.auto,
     this.autoCopyIncomingText = false,
+    this.minimizeToTray = true,
+    this.enableGlobalHotkey = true,
     this.discoveryPort = ProtocolConstants.defaultDiscoveryPort,
     this.httpPort = ProtocolConstants.defaultHttpPort,
   });
@@ -197,6 +209,8 @@ class AppSettings {
   final Map<String, TrustedPeer> trustedPeers;
   final TransferRoutePreference routePreference;
   final bool autoCopyIncomingText;
+  final bool minimizeToTray;
+  final bool enableGlobalHotkey;
   final int discoveryPort;
   final int httpPort;
 
@@ -311,6 +325,8 @@ class AppSettings {
     Map<String, TrustedPeer>? trustedPeers,
     TransferRoutePreference? routePreference,
     bool? autoCopyIncomingText,
+    bool? minimizeToTray,
+    bool? enableGlobalHotkey,
     int? discoveryPort,
     int? httpPort,
   }) {
@@ -325,6 +341,8 @@ class AppSettings {
       trustedPeers: trustedPeers ?? this.trustedPeers,
       routePreference: routePreference ?? this.routePreference,
       autoCopyIncomingText: autoCopyIncomingText ?? this.autoCopyIncomingText,
+      minimizeToTray: minimizeToTray ?? this.minimizeToTray,
+      enableGlobalHotkey: enableGlobalHotkey ?? this.enableGlobalHotkey,
       discoveryPort: discoveryPort ?? this.discoveryPort,
       httpPort: httpPort ?? this.httpPort,
     );

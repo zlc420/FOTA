@@ -203,6 +203,268 @@ class CloudAckMetadata {
   }
 }
 
+/// Canonical AAD & signature metadata binding every encrypted file chunk to its
+/// exact `(transferId, fileName, mimeType, totalBytes, totalChunks, fileSha256, chunkIndex, chunkPlainBytes)`.
+class FileChunkAuthMetadata {
+  const FileChunkAuthMetadata({
+    required this.protocolVersion,
+    required this.roomId,
+    required this.senderId,
+    required this.recipientId,
+    required this.transferId,
+    required this.fileName,
+    required this.mimeType,
+    required this.totalBytes,
+    required this.totalChunks,
+    required this.fileSha256,
+    required this.chunkIndex,
+    required this.chunkPlainBytes,
+    required this.sentAtMs,
+  });
+
+  final int protocolVersion;
+  final String roomId;
+  final String senderId;
+  final String recipientId;
+  final String transferId;
+  final String fileName;
+  final String mimeType;
+  final int totalBytes;
+  final int totalChunks;
+  final String fileSha256;
+  final int chunkIndex;
+  final int chunkPlainBytes;
+  final int sentAtMs;
+
+  static int expectedTotalChunksForSize(int totalBytes) {
+    if (totalBytes <= 0) return 1;
+    const cs = ProtocolConstants.fileChunkSizeBytes;
+    return (totalBytes + cs - 1) ~/ cs;
+  }
+
+  static int expectedChunkSize({
+    required int totalBytes,
+    required int totalChunks,
+    required int chunkIndex,
+  }) {
+    if (totalBytes == 0) return 0;
+    const cs = ProtocolConstants.fileChunkSizeBytes;
+    if (chunkIndex < totalChunks - 1) return cs;
+    return totalBytes - (totalChunks - 1) * cs;
+  }
+
+  void validateStrict() {
+    if (protocolVersion != ProtocolConstants.protocolVersion) {
+      throw const CipherAuthenticationException('Unsupported file protocolVersion');
+    }
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        !AppSettings.isValidIdentifier(recipientId) ||
+        !AppSettings.isValidIdentifier(transferId)) {
+      throw const CipherAuthenticationException('Invalid file chunk identifier');
+    }
+    if (fileName.trim().isEmpty ||
+        fileName.runes.length > ProtocolConstants.maxFileNameRunes ||
+        utf8.encode(fileName).length > ProtocolConstants.maxFileNameUtf8Bytes) {
+      throw const CipherAuthenticationException('Invalid fileName bounds');
+    }
+    if (mimeType.trim().isEmpty ||
+        mimeType.length > ProtocolConstants.maxMimeTypeLength) {
+      throw const CipherAuthenticationException('Invalid mimeType bounds');
+    }
+    if (totalBytes < 0 || totalBytes > ProtocolConstants.maxFileBytes) {
+      throw const CipherAuthenticationException('File size exceeds protocol limit');
+    }
+    final expectedChunks = expectedTotalChunksForSize(totalBytes);
+    if (totalChunks < 1 ||
+        totalChunks > ProtocolConstants.maxFileChunks ||
+        totalChunks != expectedChunks) {
+      throw const CipherAuthenticationException('Invalid totalChunks for totalBytes');
+    }
+    if (chunkIndex < 0 || chunkIndex >= totalChunks) {
+      throw const CipherAuthenticationException('chunkIndex out of bounds');
+    }
+    final expectedPlain = expectedChunkSize(
+      totalBytes: totalBytes,
+      totalChunks: totalChunks,
+      chunkIndex: chunkIndex,
+    );
+    if (chunkPlainBytes != expectedPlain) {
+      throw const CipherAuthenticationException('chunkPlainBytes mismatch');
+    }
+    if (!AppSettings.isValidSecret256(fileSha256)) {
+      throw const CipherAuthenticationException('Invalid 256-bit fileSha256');
+    }
+    if (sentAtMs <= 0) {
+      throw const CipherAuthenticationException('Invalid sentAtMs');
+    }
+  }
+
+  Uint8List toAadBytes() {
+    validateStrict();
+    return encodeLengthPrefixed([
+      'FOTA-FILE-CHUNK-AAD-v2',
+      protocolVersion,
+      roomId,
+      senderId,
+      recipientId,
+      transferId,
+      fileName,
+      mimeType,
+      totalBytes,
+      totalChunks,
+      fileSha256,
+      chunkIndex,
+      chunkPlainBytes,
+      sentAtMs,
+    ]);
+  }
+}
+
+class LanFileChunkAckMetadata {
+  const LanFileChunkAckMetadata({
+    required this.protocolVersion,
+    required this.roomId,
+    required this.senderId,
+    required this.receiverId,
+    required this.transferId,
+    required this.chunkIndex,
+    required this.totalChunks,
+    required this.fileSha256,
+    required this.status,
+    required this.ackAtMs,
+  });
+
+  final int protocolVersion;
+  final String roomId;
+  final String senderId;
+  final String receiverId;
+  final String transferId;
+  final int chunkIndex;
+  final int totalChunks;
+  final String fileSha256;
+  final String status;
+  final int ackAtMs;
+
+  void validateStrict() {
+    if (protocolVersion != ProtocolConstants.protocolVersion) {
+      throw const CipherAuthenticationException('Unsupported LAN file ACK version');
+    }
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        !AppSettings.isValidIdentifier(receiverId) ||
+        !AppSettings.isValidIdentifier(transferId)) {
+      throw const CipherAuthenticationException('Invalid LAN file ACK identifier');
+    }
+    if (totalChunks < 1 ||
+        totalChunks > ProtocolConstants.maxFileChunks ||
+        chunkIndex < 0 ||
+        chunkIndex >= totalChunks) {
+      throw const CipherAuthenticationException('Invalid LAN file ACK chunk bounds');
+    }
+    if (!AppSettings.isValidSecret256(fileSha256)) {
+      throw const CipherAuthenticationException('Invalid LAN file ACK fileSha256');
+    }
+    if (status != 'chunk_received' &&
+        status != 'received' &&
+        status != 'duplicate') {
+      throw const CipherAuthenticationException('Invalid LAN file ACK status');
+    }
+    if (ackAtMs <= 0) {
+      throw const CipherAuthenticationException('Invalid LAN file ACK timestamp');
+    }
+  }
+
+  Uint8List toTranscriptBytes() {
+    validateStrict();
+    return encodeLengthPrefixed([
+      'FOTA-LAN-FILE-ACK-v2',
+      protocolVersion,
+      roomId,
+      senderId,
+      receiverId,
+      transferId,
+      chunkIndex,
+      totalChunks,
+      fileSha256,
+      status,
+      ackAtMs,
+    ]);
+  }
+}
+
+class CloudFileChunkAckMetadata {
+  const CloudFileChunkAckMetadata({
+    required this.protocolVersion,
+    required this.roomId,
+    required this.senderId,
+    required this.receiverId,
+    required this.transferId,
+    required this.chunkIndex,
+    required this.totalChunks,
+    required this.fileSha256,
+    required this.status,
+    required this.ackAtMs,
+  });
+
+  final int protocolVersion;
+  final String roomId;
+  final String senderId;
+  final String receiverId;
+  final String transferId;
+  final int chunkIndex;
+  final int totalChunks;
+  final String fileSha256;
+  final String status;
+  final int ackAtMs;
+
+  void validateStrict() {
+    if (protocolVersion != ProtocolConstants.protocolVersion) {
+      throw const CipherAuthenticationException('Unsupported Cloud file ACK version');
+    }
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        !AppSettings.isValidIdentifier(receiverId) ||
+        !AppSettings.isValidIdentifier(transferId)) {
+      throw const CipherAuthenticationException('Invalid Cloud file ACK identifier');
+    }
+    if (totalChunks < 1 ||
+        totalChunks > ProtocolConstants.maxFileChunks ||
+        chunkIndex < 0 ||
+        chunkIndex >= totalChunks) {
+      throw const CipherAuthenticationException('Invalid Cloud file ACK chunk bounds');
+    }
+    if (!AppSettings.isValidSecret256(fileSha256)) {
+      throw const CipherAuthenticationException('Invalid Cloud file ACK fileSha256');
+    }
+    if (status != 'chunk_received' &&
+        status != 'received' &&
+        status != 'duplicate') {
+      throw const CipherAuthenticationException('Invalid Cloud file ACK status');
+    }
+    if (ackAtMs <= 0) {
+      throw const CipherAuthenticationException('Invalid Cloud file ACK timestamp');
+    }
+  }
+
+  Uint8List toTranscriptBytes() {
+    validateStrict();
+    return encodeLengthPrefixed([
+      'FOTA-CLOUD-FILE-ACK-v2',
+      protocolVersion,
+      roomId,
+      senderId,
+      receiverId,
+      transferId,
+      chunkIndex,
+      totalChunks,
+      fileSha256,
+      status,
+      ackAtMs,
+    ]);
+  }
+}
+
 class EncryptedEnvelope {
   const EncryptedEnvelope({
     required this.nonce,
@@ -253,6 +515,18 @@ abstract class PayloadCipher {
     required TransferAuthMetadata metadata,
   });
 
+  Future<EncryptedEnvelope> encryptFileChunk({
+    required Uint8List clearBytes,
+    required String pairKey,
+    required FileChunkAuthMetadata metadata,
+  });
+
+  Future<Uint8List> decryptFileChunk({
+    required EncryptedEnvelope envelope,
+    required String pairKey,
+    required FileChunkAuthMetadata metadata,
+  });
+
   Future<String> derivePublicKey(String signingSeed);
 
   Future<String> signTransfer({
@@ -265,6 +539,19 @@ abstract class PayloadCipher {
     required String publicKey,
     required String signature,
     required TransferAuthMetadata metadata,
+    required EncryptedEnvelope envelope,
+  });
+
+  Future<String> signFileChunk({
+    required String signingSeed,
+    required FileChunkAuthMetadata metadata,
+    required EncryptedEnvelope envelope,
+  });
+
+  Future<void> verifyFileChunkSignature({
+    required String publicKey,
+    required String signature,
+    required FileChunkAuthMetadata metadata,
     required EncryptedEnvelope envelope,
   });
 
@@ -289,6 +576,30 @@ abstract class PayloadCipher {
     required String signature,
     required CloudAckMetadata ack,
   });
+
+  Future<String> signLanFileChunkAck({
+    required String signingSeed,
+    required LanFileChunkAckMetadata ack,
+  });
+
+  Future<void> verifyLanFileChunkAckSignature({
+    required String publicKey,
+    required String signature,
+    required LanFileChunkAckMetadata ack,
+  });
+
+  Future<String> signCloudFileChunkAck({
+    required String signingSeed,
+    required CloudFileChunkAckMetadata ack,
+  });
+
+  Future<void> verifyCloudFileChunkAckSignature({
+    required String publicKey,
+    required String signature,
+    required CloudFileChunkAckMetadata ack,
+  });
+
+  Future<String> computeStreamSha256(Stream<List<int>> byteStream);
 
   Future<String> computeKeyEpoch(String pairKey);
 
@@ -553,6 +864,238 @@ class AesGcmPayloadCipher implements PayloadCipher {
         'Cloud ACK Ed25519 verification failed',
       );
     }
+  }
+
+  Uint8List _buildFileChunkSigTranscript(
+    FileChunkAuthMetadata metadata,
+    EncryptedEnvelope envelope,
+  ) {
+    metadata.validateStrict();
+    return encodeLengthPrefixed([
+      'FOTA-FILE-CHUNK-SIG-v2',
+      metadata.protocolVersion,
+      metadata.roomId,
+      metadata.senderId,
+      metadata.recipientId,
+      metadata.transferId,
+      metadata.fileName,
+      metadata.mimeType,
+      metadata.totalBytes,
+      metadata.totalChunks,
+      metadata.fileSha256,
+      metadata.chunkIndex,
+      metadata.chunkPlainBytes,
+      metadata.sentAtMs,
+      envelope.nonce,
+      envelope.ciphertext,
+      envelope.mac,
+    ]);
+  }
+
+  @override
+  Future<EncryptedEnvelope> encryptFileChunk({
+    required Uint8List clearBytes,
+    required String pairKey,
+    required FileChunkAuthMetadata metadata,
+  }) async {
+    final keyBytes = _decodeKey256(pairKey, 'pairKey');
+    final aad = metadata.toAadBytes();
+    if (clearBytes.length != metadata.chunkPlainBytes) {
+      throw const CipherAuthenticationException(
+        'clearBytes length does not match metadata.chunkPlainBytes',
+      );
+    }
+    final chunkKey = await _deriveSubkey(
+      ikmBytes: keyBytes,
+      salt: 'fota-v2-salt:${metadata.roomId}',
+      info: 'fota-v2-file-chunk-key',
+    );
+    final nonce = _freshNonce();
+    final secretBox = await _aesGcm.encrypt(
+      clearBytes,
+      secretKey: chunkKey,
+      nonce: nonce,
+      aad: aad,
+    );
+    return EncryptedEnvelope(
+      nonce: base64Encode(secretBox.nonce),
+      ciphertext: base64Encode(secretBox.cipherText),
+      mac: base64Encode(secretBox.mac.bytes),
+    );
+  }
+
+  @override
+  Future<Uint8List> decryptFileChunk({
+    required EncryptedEnvelope envelope,
+    required String pairKey,
+    required FileChunkAuthMetadata metadata,
+  }) async {
+    final keyBytes = _decodeKey256(pairKey, 'pairKey');
+    final aad = metadata.toAadBytes();
+    final chunkKey = await _deriveSubkey(
+      ikmBytes: keyBytes,
+      salt: 'fota-v2-salt:${metadata.roomId}',
+      info: 'fota-v2-file-chunk-key',
+    );
+    try {
+      final nonce = base64Decode(envelope.nonce);
+      final cipherText = base64Decode(envelope.ciphertext);
+      final macBytes = base64Decode(envelope.mac);
+      if (nonce.length != 12 || macBytes.length != 16) {
+        throw const CipherAuthenticationException('Invalid AEAD nonce or MAC length');
+      }
+      final box = SecretBox(cipherText, nonce: nonce, mac: Mac(macBytes));
+      final clearList = await _aesGcm.decrypt(
+        box,
+        secretKey: chunkKey,
+        aad: aad,
+      );
+      if (clearList.length != metadata.chunkPlainBytes) {
+        throw const CipherAuthenticationException('Decrypted chunk length mismatch');
+      }
+      return Uint8List.fromList(clearList);
+    } on CipherAuthenticationException {
+      rethrow;
+    } on SecretBoxAuthenticationError {
+      throw const CipherAuthenticationException('File chunk AEAD authentication failed');
+    } catch (_) {
+      throw const CipherAuthenticationException('Malformed encrypted file chunk');
+    }
+  }
+
+  @override
+  Future<String> signFileChunk({
+    required String signingSeed,
+    required FileChunkAuthMetadata metadata,
+    required EncryptedEnvelope envelope,
+  }) async {
+    final seedBytes = _decodeKey256(signingSeed, 'signingSeed');
+    final kp = await _ed25519.newKeyPairFromSeed(seedBytes);
+    final sig = await _ed25519.sign(
+      _buildFileChunkSigTranscript(metadata, envelope),
+      keyPair: kp,
+    );
+    return base64UrlEncode(sig.bytes).replaceAll('=', '');
+  }
+
+  @override
+  Future<void> verifyFileChunkSignature({
+    required String publicKey,
+    required String signature,
+    required FileChunkAuthMetadata metadata,
+    required EncryptedEnvelope envelope,
+  }) async {
+    final pubBytes = _decodeKey256(publicKey, 'publicKey');
+    final Uint8List sigBytes;
+    try {
+      sigBytes = AppSettings.decodeBase64UrlUnpadded(signature);
+    } catch (_) {
+      throw const CipherAuthenticationException('Malformed file chunk signature');
+    }
+    if (sigBytes.length != 64) {
+      throw const CipherAuthenticationException('Invalid file chunk signature length');
+    }
+    final ok = await _ed25519.verify(
+      _buildFileChunkSigTranscript(metadata, envelope),
+      signature: Signature(
+        sigBytes,
+        publicKey: SimplePublicKey(pubBytes, type: KeyPairType.ed25519),
+      ),
+    );
+    if (!ok) {
+      throw const CipherAuthenticationException('File chunk Ed25519 verification failed');
+    }
+  }
+
+  @override
+  Future<String> signLanFileChunkAck({
+    required String signingSeed,
+    required LanFileChunkAckMetadata ack,
+  }) async {
+    final seedBytes = _decodeKey256(signingSeed, 'signingSeed');
+    final kp = await _ed25519.newKeyPairFromSeed(seedBytes);
+    final sig = await _ed25519.sign(ack.toTranscriptBytes(), keyPair: kp);
+    return base64UrlEncode(sig.bytes).replaceAll('=', '');
+  }
+
+  @override
+  Future<void> verifyLanFileChunkAckSignature({
+    required String publicKey,
+    required String signature,
+    required LanFileChunkAckMetadata ack,
+  }) async {
+    final pubBytes = _decodeKey256(publicKey, 'publicKey');
+    final Uint8List sigBytes;
+    try {
+      sigBytes = AppSettings.decodeBase64UrlUnpadded(signature);
+    } catch (_) {
+      throw const CipherAuthenticationException('Malformed LAN file ACK signature');
+    }
+    if (sigBytes.length != 64) {
+      throw const CipherAuthenticationException('Invalid LAN file ACK signature length');
+    }
+    final ok = await _ed25519.verify(
+      ack.toTranscriptBytes(),
+      signature: Signature(
+        sigBytes,
+        publicKey: SimplePublicKey(pubBytes, type: KeyPairType.ed25519),
+      ),
+    );
+    if (!ok) {
+      throw const CipherAuthenticationException('LAN file ACK Ed25519 verification failed');
+    }
+  }
+
+  @override
+  Future<String> signCloudFileChunkAck({
+    required String signingSeed,
+    required CloudFileChunkAckMetadata ack,
+  }) async {
+    final seedBytes = _decodeKey256(signingSeed, 'signingSeed');
+    final kp = await _ed25519.newKeyPairFromSeed(seedBytes);
+    final sig = await _ed25519.sign(ack.toTranscriptBytes(), keyPair: kp);
+    return base64UrlEncode(sig.bytes).replaceAll('=', '');
+  }
+
+  @override
+  Future<void> verifyCloudFileChunkAckSignature({
+    required String publicKey,
+    required String signature,
+    required CloudFileChunkAckMetadata ack,
+  }) async {
+    final pubBytes = _decodeKey256(publicKey, 'publicKey');
+    final Uint8List sigBytes;
+    try {
+      sigBytes = AppSettings.decodeBase64UrlUnpadded(signature);
+    } catch (_) {
+      throw const CipherAuthenticationException('Malformed Cloud file ACK signature');
+    }
+    if (sigBytes.length != 64) {
+      throw const CipherAuthenticationException('Invalid Cloud file ACK signature length');
+    }
+    final ok = await _ed25519.verify(
+      ack.toTranscriptBytes(),
+      signature: Signature(
+        sigBytes,
+        publicKey: SimplePublicKey(pubBytes, type: KeyPairType.ed25519),
+      ),
+    );
+    if (!ok) {
+      throw const CipherAuthenticationException(
+        'Cloud file ACK Ed25519 verification failed',
+      );
+    }
+  }
+
+  @override
+  Future<String> computeStreamSha256(Stream<List<int>> byteStream) async {
+    final sink = _sha256.newHashSink();
+    await for (final chunk in byteStream) {
+      sink.add(chunk);
+    }
+    sink.close();
+    final hash = await sink.hash();
+    return base64UrlEncode(hash.bytes).replaceAll('=', '');
   }
 
   @override

@@ -3,4 +3,5 @@
     <exclude domain="sharedpref" path="FlutterSecureStorage"/>
     <exclude domain="sharedpref" path="FlutterSecureStorage.xml"/>
     <exclude domain="sharedpref" path="FlutterSharedPreferences.xml"/>
+    <exclude domain="file" path="received_files"/>
 </full-backup-content>

@@ -2,13 +2,20 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/config/app_config.dart';
+import '../../core/models/models.dart';
+import '../../core/platform/platform_adapter.dart';
 import '../../core/storage/settings_store.dart';
 import '../../services/router/transfer_router.dart';
 
 class SettingsPage extends StatefulWidget {
-  const SettingsPage({super.key, required this.router});
+  const SettingsPage({
+    super.key,
+    required this.router,
+    this.showDesktopOptionsOverride,
+  });
 
   final TransferRouter router;
+  final bool? showDesktopOptionsOverride;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -20,6 +27,8 @@ class _SettingsPageState extends State<SettingsPage> {
   final TextEditingController _inviteInputController = TextEditingController();
   late TransferRoutePreference _routePreference;
   late bool _autoCopy;
+  late bool _minimizeToTray;
+  late bool _enableGlobalHotkey;
 
   @override
   void initState() {
@@ -29,6 +38,8 @@ class _SettingsPageState extends State<SettingsPage> {
     _relayUrlController = TextEditingController(text: s.relayUrl);
     _routePreference = s.routePreference;
     _autoCopy = s.autoCopyIncomingText;
+    _minimizeToTray = s.minimizeToTray;
+    _enableGlobalHotkey = s.enableGlobalHotkey;
   }
 
   @override
@@ -60,12 +71,14 @@ class _SettingsPageState extends State<SettingsPage> {
       relayUrl: relayUrl,
       routePreference: _routePreference,
       autoCopyIncomingText: _autoCopy,
+      minimizeToTray: _minimizeToTray,
+      enableGlobalHotkey: _enableGlobalHotkey,
     );
 
     try {
       await widget.router.updateSettings(updated);
       if (!mounted) return;
-      _showSnack('配置已加密保存并重新连接通道');
+      _showSnack('配置已加密保存并应用');
     } on SettingsStorageException catch (e) {
       if (!mounted) return;
       _showSnack('保存失败：${e.message}');
@@ -139,6 +152,8 @@ class _SettingsPageState extends State<SettingsPage> {
       setState(() {
         _routePreference = s.routePreference;
         _autoCopy = s.autoCopyIncomingText;
+        _minimizeToTray = s.minimizeToTray;
+        _enableGlobalHotkey = s.enableGlobalHotkey;
       });
     }
   }
@@ -152,6 +167,8 @@ class _SettingsPageState extends State<SettingsPage> {
     setState(() {
       _routePreference = s.routePreference;
       _autoCopy = s.autoCopyIncomingText;
+      _minimizeToTray = s.minimizeToTray;
+      _enableGlobalHotkey = s.enableGlobalHotkey;
     });
   }
 
@@ -327,6 +344,27 @@ class _SettingsPageState extends State<SettingsPage> {
           value: _autoCopy,
           onChanged: hasStorageErr ? null : (v) => setState(() => _autoCopy = v),
         ),
+        if (widget.showDesktopOptionsOverride ??
+            (PlatformAdapter.currentPlatform == DevicePlatform.windows)) ...[
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('关闭窗口时最小化到系统托盘'),
+            subtitle: const Text('保持局域网与云端后台待命，可右键托盘图标打开或退出'),
+            value: _minimizeToTray,
+            onChanged: hasStorageErr
+                ? null
+                : (v) => setState(() => _minimizeToTray = v),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('启用全局剪贴板快传快捷键 (Ctrl+Alt+S)'),
+            subtitle: const Text('在任意窗口按下 Ctrl+Alt+S 即可一键加密发送当前剪贴板文本'),
+            value: _enableGlobalHotkey,
+            onChanged: hasStorageErr
+                ? null
+                : (v) => setState(() => _enableGlobalHotkey = v),
+          ),
+        ],
         const SizedBox(height: 16),
         FilledButton.icon(
           onPressed: hasStorageErr ? null : _save,

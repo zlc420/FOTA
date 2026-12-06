@@ -1,23 +1,43 @@
 package com.fota.fota_app
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.net.wifi.WifiManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Process
+import android.provider.OpenableColumns
+import android.system.Os
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.util.UUID
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL_NAME = "com.fota.fota_app/platform"
         private const val MULTICAST_TAG = "fota_lan_discovery"
         private const val MAX_SHARED_TEXT_CHARS = 65536
+        private const val MAX_FILE_BYTES = 20L * 1024L * 1024L // 20 MiB
+        private const val REQ_PICK_FILE = 49201
+        private const val REQ_EXPORT_FILE = 49202
     }
 
+    private val intakeExecutor = Executors.newSingleThreadExecutor()
     private var methodChannel: MethodChannel? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pendingSharedText: String? = null
+    private var pendingSharedFile: Map<String, Any>? = null
+    private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingExportResult: MethodChannel.Result? = null
+    private var pendingExportSourceFile: File? = null
+    private var shareGeneration: Long = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -49,25 +69,389 @@ class MainActivity : FlutterActivity() {
                     pendingSharedText = null
                     result.success(text)
                 }
+                "consumeSharedFile" -> {
+                    val fileMap = pendingSharedFile
+                    pendingSharedFile = null
+                    result.success(fileMap)
+                }
+                "pickFile" -> {
+                    if (pendingPickResult != null) {
+                        result.error("BUSY", "File picker is already active", null)
+                    } else {
+                        pendingPickResult = result
+                        val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                        try {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(pickIntent, REQ_PICK_FILE)
+                        } catch (t: Throwable) {
+                            pendingPickResult = null
+                            result.error("UNAVAILABLE", t.message, null)
+                        }
+                    }
+                }
+                "exportReceivedFile" -> {
+                    if (pendingExportResult != null) {
+                        result.error("BUSY", "Export dialog is already active", null)
+                        return@setMethodCallHandler
+                    }
+                    val rawPath = call.argument<String>("sourcePath")
+                    val suggestedName = call.argument<String>("suggestedName") ?: "received_file"
+                    val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                    if (rawPath.isNullOrBlank()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+
+                    val validatedSource = validateReceivedFileForExport(rawPath)
+                    if (validatedSource == null) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+
+                    pendingExportResult = result
+                    pendingExportSourceFile = validatedSource
+                    val createIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = mimeType
+                        putExtra(Intent.EXTRA_TITLE, suggestedName)
+                    }
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(createIntent, REQ_EXPORT_FILE)
+                    } catch (_: Throwable) {
+                        pendingExportResult = null
+                        pendingExportSourceFile = null
+                        result.success(false)
+                    }
+                }
+                "getDefaultReceiveDirectory" -> {
+                    val dir = File(applicationContext.noBackupFilesDir, "received_files")
+                    result.success(dir.absolutePath)
+                }
+                "listReceivedFiles" -> {
+                    intakeExecutor.execute {
+                        val entries = listReceivedFilesSafely()
+                        runOnUiThread {
+                            result.success(entries)
+                        }
+                    }
+                }
+                "deleteReceivedFile" -> {
+                    val rawPath = call.argument<String>("sourcePath")
+                    if (rawPath.isNullOrBlank()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    intakeExecutor.execute {
+                        val deleted = runCatching {
+                            val target = validateReceivedFileForExport(rawPath)
+                            target != null && target.delete()
+                        }.getOrDefault(false)
+                        runOnUiThread {
+                            result.success(deleted)
+                        }
+                    }
+                }
                 else -> result.notImplemented()
+            }
+        }
+
+        if (pendingSharedFile != null) {
+            channel.invokeMethod("onSharedFileAvailable", null)
+        }
+    }
+
+    private fun listReceivedFilesSafely(): List<Map<String, Any>> {
+        return try {
+            val rawDir = File(applicationContext.noBackupFilesDir, "received_files")
+            if (!rawDir.exists() || !rawDir.isDirectory) {
+                return emptyList()
+            }
+            val baseDir = rawDir.canonicalFile
+            val basePrefix = baseDir.path + File.separator
+            val items = rawDir.listFiles().orEmpty()
+                .mapNotNull { entry ->
+                    val name = entry.name
+                    if (name.isNullOrEmpty() || name.startsWith(".")) {
+                        return@mapNotNull null
+                    }
+                    val canonical = runCatching { entry.canonicalFile }.getOrNull()
+                        ?: return@mapNotNull null
+                    if (!canonical.path.startsWith(basePrefix) ||
+                        canonical.parentFile?.path != baseDir.path ||
+                        !canonical.isFile
+                    ) {
+                        return@mapNotNull null
+                    }
+                    mapOf<String, Any>(
+                        "name" to canonical.name,
+                        "path" to canonical.path,
+                        "size" to canonical.length(),
+                        "modifiedMs" to canonical.lastModified()
+                    )
+                }
+                .sortedWith(
+                    compareByDescending<Map<String, Any>> { it["modifiedMs"] as Long }
+                        .thenBy { it["name"] as String }
+                )
+            items
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun validateReceivedFileForExport(rawPath: String): File? {
+        return try {
+            val baseDir = File(applicationContext.noBackupFilesDir, "received_files").canonicalFile
+            val candidate = File(rawPath).canonicalFile
+            val basePrefix = baseDir.path + File.separator
+            if (!candidate.path.startsWith(basePrefix) || candidate.parentFile?.path != baseDir.path) {
+                null
+            } else if (!candidate.exists() || !candidate.isFile) {
+                null
+            } else {
+                candidate
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    @Deprecated("Deprecated in Android Activity, used by FlutterActivity plugin bridge")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_FILE) {
+            val callback = pendingPickResult
+            pendingPickResult = null
+            if (callback == null) return
+
+            val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (uri == null) {
+                callback.success(null)
+                return
+            }
+
+            intakeExecutor.execute {
+                val copied = copyExternalContentUriSafely(uri, "picked_intake")
+                runOnUiThread {
+                    callback.success(copied)
+                }
+            }
+            return
+        }
+
+        if (requestCode == REQ_EXPORT_FILE) {
+            val callback = pendingExportResult
+            val sourceFile = pendingExportSourceFile
+            pendingExportResult = null
+            pendingExportSourceFile = null
+            if (callback == null) return
+
+            val destUri = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (destUri == null || sourceFile == null) {
+                callback.success(false)
+                return
+            }
+
+            intakeExecutor.execute {
+                val exported = exportToContentUriSafely(sourceFile, destUri)
+                runOnUiThread {
+                    callback.success(exported)
+                }
             }
         }
     }
 
-    private fun captureSendIntent(incoming: Intent?, notifyFlutter: Boolean) {
-        if (incoming == null) return
-        if (incoming.action != Intent.ACTION_SEND) return
-        val mime = incoming.type ?: return
-        if (!mime.startsWith("text/", ignoreCase = true)) return
+    private fun isTrustedExternalContentUri(uri: Uri): Boolean {
+        if (!"content".equals(uri.scheme, ignoreCase = true)) {
+            return false
+        }
+        val rawAuthority = uri.authority ?: return false
+        val providerAuthority = rawAuthority.substringAfterLast('@')
+        if (providerAuthority.isEmpty() ||
+            providerAuthority.startsWith(packageName, ignoreCase = true)
+        ) {
+            return false
+        }
+        val providerInfo = runCatching {
+            @Suppress("DEPRECATION")
+            applicationContext.packageManager.resolveContentProvider(providerAuthority, 0)
+        }.getOrNull()
+        if (providerInfo?.applicationInfo?.uid == Process.myUid()) {
+            return false
+        }
+        return true
+    }
 
+    private fun exportToContentUriSafely(sourceFile: File, destUri: Uri): Boolean {
+        if (!isTrustedExternalContentUri(destUri)) {
+            return false
+        }
+        return try {
+            val resolver = applicationContext.contentResolver
+            val stream = runCatching { resolver.openOutputStream(destUri, "wt") }.getOrNull()
+                ?: resolver.openOutputStream(destUri, "w")
+            stream?.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+                true
+            } ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun captureSendIntent(incoming: Intent?, notifyFlutter: Boolean) {
+        if (incoming == null || incoming.action != Intent.ACTION_SEND) return
+        val mime = incoming.type ?: ""
+
+        // 1. Prefer EXTRA_STREAM when sharing an image or binary file:
+        val streamUri = extractStreamUri(incoming)
+        incoming.removeExtra(Intent.EXTRA_STREAM)
+        if (streamUri != null) {
+            incoming.removeExtra(Intent.EXTRA_TEXT)
+            val gen = ++shareGeneration
+            intakeExecutor.execute {
+                val copied = copyExternalContentUriSafely(streamUri, "shared_intake", mime)
+                if (copied != null) {
+                    runOnUiThread {
+                        if (gen == shareGeneration && !isDestroyed) {
+                            pendingSharedFile = copied
+                            if (notifyFlutter || methodChannel != null) {
+                                methodChannel?.invokeMethod("onSharedFileAvailable", null)
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
+
+        // 2. Otherwise handle plain text sharing:
+        if (!mime.startsWith("text/", ignoreCase = true)) return
         val rawText = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         incoming.removeExtra(Intent.EXTRA_TEXT)
         if (rawText.isNullOrBlank()) return
 
         pendingSharedText = truncateUtf16Safe(rawText, MAX_SHARED_TEXT_CHARS)
-
         if (notifyFlutter) {
             methodChannel?.invokeMethod("onSharedTextAvailable", null)
+        }
+    }
+
+    private fun extractStreamUri(intent: Intent): Uri? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+    }
+
+    /**
+     * Copies an external `content://` URI into a bounded private cache file while strictly
+     * blocking Confused-Deputy attacks against FOTA's own private UID/data directory.
+     */
+    private fun copyExternalContentUriSafely(
+        uri: Uri,
+        subdirName: String,
+        fallbackMime: String? = null
+    ): Map<String, Any>? {
+        if (!isTrustedExternalContentUri(uri)) {
+            return null
+        }
+
+        return try {
+            val resolver = applicationContext.contentResolver
+            val resolvedMime = resolver.getType(uri) ?: fallbackMime ?: "application/octet-stream"
+            val displayName = queryDisplayName(uri) ?: "shared_file"
+
+            resolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                val stat = Os.fstat(pfd.fileDescriptor)
+                // Kernel-level UID check: reject any FD owned by FOTA's own app UID!
+                if (stat.st_uid == Process.myUid()) {
+                    return null
+                }
+                if (stat.st_size > MAX_FILE_BYTES) {
+                    return null
+                }
+                val realPath = runCatching { Os.readlink("/proc/self/fd/${pfd.fd}") }.getOrNull()
+                val appDataPath = applicationInfo.dataDir
+                if (realPath != null &&
+                    (realPath.startsWith(appDataPath) ||
+                        realPath.contains("/$packageName/"))
+                ) {
+                    return null
+                }
+
+                val intakeDir = File(applicationContext.cacheDir, subdirName)
+                if (!intakeDir.exists()) {
+                    intakeDir.mkdirs()
+                }
+                intakeDir.listFiles()
+                    ?.sortedByDescending { it.lastModified() }
+                    ?.drop(3)
+                    ?.forEach { runCatching { it.delete() } }
+
+                val tempFile = File(intakeDir, "intake_${UUID.randomUUID()}.tmp")
+                var totalRead = 0L
+                FileInputStream(pfd.fileDescriptor).use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            totalRead += n
+                            if (totalRead > MAX_FILE_BYTES) {
+                                runCatching { tempFile.delete() }
+                                return null
+                            }
+                            output.write(buf, 0, n)
+                        }
+                        output.fd.sync()
+                    }
+                }
+
+                mapOf(
+                    "path" to tempFile.absolutePath,
+                    "name" to displayName,
+                    "size" to totalRead,
+                    "mimeType" to resolvedMime
+                )
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return try {
+            applicationContext.contentResolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME),
+                null,
+                null,
+                null
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) cursor.getString(idx) else null
+                } else {
+                    null
+                }
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -111,9 +495,14 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        shareGeneration++
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
+        pendingPickResult = null
+        pendingExportResult = null
+        pendingExportSourceFile = null
         releaseMulticast()
+        intakeExecutor.shutdownNow()
         super.onDestroy()
     }
 }

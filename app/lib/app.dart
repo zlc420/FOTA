@@ -29,7 +29,9 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
   }
 
   void _onRouterChanged() {
-    if (_router.pendingSharedDraft != null && _selectedIndex != 0 && mounted) {
+    final hasSharedDraft = _router.pendingSharedDraft != null ||
+        _router.pendingSharedFileDraft != null;
+    if (hasSharedDraft && _selectedIndex != 0 && mounted) {
       setState(() {
         _selectedIndex = 0;
       });
