@@ -11,7 +11,7 @@ FOTA 是一款类似微信输入法「跨设备复制粘贴 / 隔空传送」的
 FOTA/
 ├── app/             # Flutter 客户端（当前启用 Android + Windows）
 ├── relay-server/    # Go WebSocket 云端加密中转服务（coder/websocket + 持久成员准入）
-└── docs/            # 架构设计 (ARCHITECTURE.md)、协议规范 (PROTOCOL.md) 与审查记录 (reviews/)
+└── docs/            # 架构设计 (ARCHITECTURE.md)、协议规范 (PROTOCOL.md)、需求调研 (RESEARCH-UNMET-NEEDS.md) 与审查记录 (reviews/)
 ```
 
 ## 核心安全与功能特性（Phase 1 · Protocol v2）
@@ -72,5 +72,5 @@ flutter run -d android
 - [x] **Phase 1 P0（安全基线与自动化门禁）**：Protocol v2 AEAD + Ed25519 设备双向认证、持久防重放、WSS 握手防重定向、Go 持久准入与慢连接隔离、Android Release 签名门禁与备份排除规则
 - [x] **Phase 1 P1（传输可靠性与平台适配）**：云端端到端签名 ACK（`FOTA-CLOUD-ACK-v2`）与逐设备投递状态机、LAN→Cloud 幂等回退、抖动指数退避与前台恢复、多网卡定向广播、Android `MulticastLock` 与系统分享菜单
 - [ ] **Phase 1 发布前实机验收**：注入正式发布签名证书 + Android ↔ Windows 双端真机实测
-- [ ] **Phase 2**：流式文件/图片分片加密传输、Windows 系统托盘常驻与全局快捷键
-- [ ] **Phase 3**：启用 `iOS` 与 `macOS` 平台构建与系统能力适配
+- [ ] **Phase 2**：流式文件/图片分片加密传输（含断点续传）、Go 云端加密离线暂存队列（Offline Inbox）、接收端文件/图片可选直入系统剪贴板与临时缓存自动清理、Android 零权限快传入口（下拉快捷磁贴透明瞬时聚焦发送 + `PROCESS_TEXT` 划词直传）与验证码接收端阅后自动清理、Windows 系统托盘常驻与全局快捷键
+- [ ] **Phase 3**：启用 `iOS` 与 `macOS` 平台构建与系统能力适配（iOS Share Extension / 快捷指令、可选 HEIC→JPG 保 EXIF 兼容转换、macOS 菜单栏常驻与 Bonjour mDNS 适配）
