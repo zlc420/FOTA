@@ -132,6 +132,31 @@ class PeerDevice {
   }
 }
 
+/// Represents a local file selected via picker or received from Android Share Sheet.
+class SharedFileAttachment {
+  const SharedFileAttachment({
+    required this.path,
+    required this.fileName,
+    required this.sizeBytes,
+    this.mimeType = 'application/octet-stream',
+  });
+
+  final String path;
+  final String fileName;
+  final int sizeBytes;
+  final String mimeType;
+
+  bool get isImage => mimeType.toLowerCase().startsWith('image/');
+
+  static String formatBytes(int bytes) {
+    if (bytes < 1024) return '$bytes B';
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(1)} KB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(2)} MB';
+  }
+}
+
 class TransferRecord {
   const TransferRecord({
     required this.id,
@@ -144,6 +169,10 @@ class TransferRecord {
     this.deliveryStatus = DeliveryStatus.delivered,
     this.fileName,
     this.fileSize,
+    this.mimeType,
+    this.savedPath,
+    this.completedChunks,
+    this.totalChunks,
   });
 
   final String id;
@@ -156,11 +185,18 @@ class TransferRecord {
   final DeliveryStatus deliveryStatus;
   final String? fileName;
   final int? fileSize;
+  final String? mimeType;
+  final String? savedPath;
+  final int? completedChunks;
+  final int? totalChunks;
 
   TransferRecord copyWith({
     TransportChannel? channel,
     String? peerName,
     DeliveryStatus? deliveryStatus,
+    String? savedPath,
+    int? completedChunks,
+    int? totalChunks,
   }) {
     return TransferRecord(
       id: id,
@@ -173,6 +209,10 @@ class TransferRecord {
       deliveryStatus: deliveryStatus ?? this.deliveryStatus,
       fileName: fileName,
       fileSize: fileSize,
+      mimeType: mimeType,
+      savedPath: savedPath ?? this.savedPath,
+      completedChunks: completedChunks ?? this.completedChunks,
+      totalChunks: totalChunks ?? this.totalChunks,
     );
   }
 }

@@ -20,6 +20,11 @@ class ReplayCapacityExceededException implements Exception {
 /// [ReplayCapacityExceededException] if all [maxEntries] slots hold active,
 /// unexpired transfers).
 abstract class ReplayStore {
+  Future<bool> contains({
+    required String partitionKey,
+    required DateTime now,
+  });
+
   Future<bool> checkAndRecord({
     required String partitionKey,
     required DateTime now,
@@ -62,6 +67,18 @@ class PrefsReplayStore implements ReplayStore {
     }
     _cache = loaded;
     return _cache!;
+  }
+
+  @override
+  Future<bool> contains({
+    required String partitionKey,
+    required DateTime now,
+  }) async {
+    final prefs = await _prefsProvider();
+    final current = await _ensureLoaded(prefs);
+    final nowMs = now.toUtc().millisecondsSinceEpoch;
+    final expMs = current[partitionKey];
+    return expMs != null && expMs > nowMs;
   }
 
   @override
@@ -112,6 +129,16 @@ class InMemoryReplayStore implements ReplayStore {
   final Map<String, int> _entries = {};
 
   Map<String, int> get debugEntries => Map.unmodifiable(_entries);
+
+  @override
+  Future<bool> contains({
+    required String partitionKey,
+    required DateTime now,
+  }) async {
+    final nowMs = now.toUtc().millisecondsSinceEpoch;
+    final expMs = _entries[partitionKey];
+    return expMs != null && expMs > nowMs;
+  }
 
   @override
   Future<bool> checkAndRecord({

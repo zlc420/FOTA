@@ -2,32 +2,55 @@
 #define RUNNER_FLUTTER_WINDOW_H_
 
 #include <flutter/dart_project.h>
+#include <flutter/encodable_value.h>
 #include <flutter/flutter_view_controller.h>
+#include <flutter/method_channel.h>
 
 #include <memory>
+#include <mutex>
 
 #include "win32_window.h"
 
-// A window that does nothing but host a Flutter view.
+// Hosts the Flutter view and provides native Windows integration:
+// - System tray icon (`Shell_NotifyIconW`) & minimize-to-tray on close
+// - Global clipboard quick-send hotkey (`Ctrl+Alt+S`)
+// - Native file picker (`GetOpenFileNameW`) & Downloads directory resolution
 class FlutterWindow : public Win32Window {
  public:
-  // Creates a new FlutterWindow hosting a Flutter view running |project|.
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
 
  protected:
-  // Win32Window:
   bool OnCreate() override;
   void OnDestroy() override;
   LRESULT MessageHandler(HWND window, UINT const message, WPARAM const wparam,
                          LPARAM const lparam) noexcept override;
 
  private:
-  // The project to run.
-  flutter::DartProject project_;
+  struct BridgeSharedState {
+    std::mutex mutex;
+    bool alive = true;
+    bool file_dialog_open = false;
+  };
 
-  // The Flutter instance hosted by this window.
+  void SetupPlatformChannel();
+  void AddTrayIcon();
+  void RemoveTrayIcon();
+  void RestoreMainWindow();
+  void ShowTrayContextMenu();
+  void UpdateGlobalHotkey(bool enable);
+
+  flutter::DartProject project_;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      platform_channel_;
+  std::shared_ptr<BridgeSharedState> bridge_state_;
+
+  UINT taskbar_created_message_ = 0;
+  bool tray_added_ = false;
+  bool hotkey_registered_ = false;
+  bool minimize_to_tray_ = true;
+  bool is_quitting_ = false;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

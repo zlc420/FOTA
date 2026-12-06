@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import '../../core/config/app_config.dart';
 import '../../core/crypto/payload_cipher.dart';
 import '../../core/models/models.dart';
 import '../../core/platform/platform_adapter.dart';
+import '../file_transfer/file_transfer_manager.dart';
 import '../router/inbound_guard.dart';
 
 typedef IncomingTransferCallback = FutureOr<void> Function(
@@ -23,21 +25,25 @@ class LanTransferService {
     required this.cipher,
     required this.inboundGuard,
     required this.onIncomingTransfer,
+    this.inboundFileCoordinator,
     this.isGenerationValid,
     this.maxBodyBytes = ProtocolConstants.maxLanBodyBytes,
     this.maxAckBytes = ProtocolConstants.maxLanAckBytes,
     this.maxConcurrentRequests = ProtocolConstants.maxLanConcurrentRequests,
     this.requestTimeout = ProtocolConstants.lanRequestTimeout,
+    this.fileChunkTimeout = ProtocolConstants.lanFileChunkTimeout,
   });
 
   final PayloadCipher cipher;
   final InboundTransferGuard inboundGuard;
   final IncomingTransferCallback onIncomingTransfer;
+  final InboundFileCoordinator? inboundFileCoordinator;
   final bool Function(int capturedGen)? isGenerationValid;
   final int maxBodyBytes;
   final int maxAckBytes;
   final int maxConcurrentRequests;
   final Duration requestTimeout;
+  final Duration fileChunkTimeout;
 
   HttpServer? _server;
   AppSettings? _settings;
@@ -194,6 +200,104 @@ class LanTransferService {
         }
       }
 
+      if (request.method == 'POST' && request.uri.path == '/api/v1/file-chunk') {
+        final coordinator = inboundFileCoordinator;
+        if (coordinator == null) {
+          request.response.statusCode = HttpStatus.notImplemented;
+          await request.response.close();
+          return;
+        }
+        final genValid = isGenerationValid;
+        final rawBody = await _readBoundedBody(
+          request,
+          contentLength: request.contentLength,
+          maxBytes: maxBodyBytes,
+          timeout: fileChunkTimeout,
+        ).timeout(fileChunkTimeout);
+
+        final decoded = jsonDecode(rawBody);
+        if (decoded is! Map<String, dynamic>) {
+          request.response
+            ..statusCode = HttpStatus.badRequest
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({'status': 'invalid_request'}));
+          await request.response.close();
+          return;
+        }
+
+        final decision = await coordinator.verifyAndAcceptChunk(
+          message: decoded,
+          settings: settings,
+          channel: TransportChannel.lan,
+          isGenerationCurrent: () =>
+              _settings == settings &&
+              _settingsGeneration == connGen &&
+              (genValid == null || genValid(connGen)),
+        );
+
+        switch (decision.status) {
+          case InboundFileChunkStatus.chunkAccepted:
+            final ackBody = await _buildSignedFileChunkAck(
+              settings: settings,
+              senderId: decision.senderId!,
+              transferId: decision.transferId!,
+              chunkIndex: decision.chunkIndex!,
+              totalChunks: decision.totalChunks!,
+              fileSha256: decision.fileSha256!,
+              status: 'chunk_received',
+            );
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode(ackBody));
+            await request.response.close();
+            return;
+
+          case InboundFileChunkStatus.completed:
+            await onIncomingTransfer(decision.record!, connGen);
+            final ackBody = await _buildSignedFileChunkAck(
+              settings: settings,
+              senderId: decision.senderId!,
+              transferId: decision.transferId!,
+              chunkIndex: decision.chunkIndex!,
+              totalChunks: decision.totalChunks!,
+              fileSha256: decision.fileSha256!,
+              status: 'received',
+            );
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode(ackBody));
+            await request.response.close();
+            return;
+
+          case InboundFileChunkStatus.duplicate:
+            final ackBody = await _buildSignedFileChunkAck(
+              settings: settings,
+              senderId: decision.senderId!,
+              transferId: decision.transferId!,
+              chunkIndex: decision.chunkIndex!,
+              totalChunks: decision.totalChunks!,
+              fileSha256: decision.fileSha256!,
+              status: 'duplicate',
+            );
+            request.response
+              ..statusCode = HttpStatus.ok
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode(ackBody));
+            await request.response.close();
+            return;
+
+          case InboundFileChunkStatus.rejected:
+            request.response
+              ..statusCode = HttpStatus.forbidden
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode({'status': 'rejected'}));
+            await request.response.close();
+            return;
+        }
+      }
+
       request.response.statusCode = HttpStatus.notFound;
       await request.response.close();
     } on _PayloadTooLargeException {
@@ -249,6 +353,45 @@ class LanTransferService {
     };
   }
 
+  Future<Map<String, dynamic>> _buildSignedFileChunkAck({
+    required AppSettings settings,
+    required String senderId,
+    required String transferId,
+    required int chunkIndex,
+    required int totalChunks,
+    required String fileSha256,
+    required String status,
+  }) async {
+    final ackAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final ackMeta = LanFileChunkAckMetadata(
+      protocolVersion: ProtocolConstants.protocolVersion,
+      roomId: settings.roomId,
+      senderId: senderId,
+      receiverId: settings.deviceId,
+      transferId: transferId,
+      chunkIndex: chunkIndex,
+      totalChunks: totalChunks,
+      fileSha256: fileSha256,
+      status: status,
+      ackAtMs: ackAtMs,
+    );
+    final signature = await cipher.signLanFileChunkAck(
+      signingSeed: settings.deviceSigningSeed,
+      ack: ackMeta,
+    );
+    return {
+      'protocolVersion': ProtocolConstants.protocolVersion,
+      'status': status,
+      'id': transferId,
+      'chunkIndex': chunkIndex,
+      'totalChunks': totalChunks,
+      'fileSha256': fileSha256,
+      'receiverId': settings.deviceId,
+      'ackAtMs': ackAtMs,
+      'signature': signature,
+    };
+  }
+
   Future<bool> sendTextDirect({
     required AppSettings settings,
     required PeerDevice peer,
@@ -274,6 +417,191 @@ class LanTransferService {
     } finally {
       client.close(force: true);
     }
+  }
+
+  Future<bool> sendFileDirect({
+    required AppSettings settings,
+    required PeerDevice peer,
+    required String transferId,
+    required PreparedOutboundFile preparedFile,
+    void Function(int completedChunks, int totalChunks)? onProgress,
+  }) async {
+    if (!peer.isLanReachable) return false;
+    final trustedPeer = settings.trustedPeers[peer.deviceId];
+    if (trustedPeer == null) return false;
+
+    final client = HttpClient()..connectionTimeout = fileChunkTimeout;
+    try {
+      await for (final (chunkIndex, clearBytes)
+          in preparedFile.openVerifiedChunks()) {
+        final chunkOk = await _executeBoundedFileChunkSend(
+          client: client,
+          settings: settings,
+          peer: peer,
+          trustedPeer: trustedPeer,
+          transferId: transferId,
+          preparedFile: preparedFile,
+          chunkIndex: chunkIndex,
+          clearBytes: clearBytes,
+        ).timeout(fileChunkTimeout);
+        if (!chunkOk) {
+          return false;
+        }
+        onProgress?.call(chunkIndex + 1, preparedFile.totalChunks);
+      }
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<bool> _executeBoundedFileChunkSend({
+    required HttpClient client,
+    required AppSettings settings,
+    required PeerDevice peer,
+    required TrustedPeer trustedPeer,
+    required String transferId,
+    required PreparedOutboundFile preparedFile,
+    required int chunkIndex,
+    required List<int> clearBytes,
+  }) async {
+    final watch = Stopwatch()..start();
+    Duration remaining() {
+      final left = fileChunkTimeout - watch.elapsed;
+      if (left <= Duration.zero) {
+        throw TimeoutException('LAN file chunk deadline exceeded');
+      }
+      return left;
+    }
+
+    final sentAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final metadata = FileChunkAuthMetadata(
+      protocolVersion: ProtocolConstants.protocolVersion,
+      roomId: settings.roomId,
+      senderId: settings.deviceId,
+      recipientId: peer.deviceId,
+      transferId: transferId,
+      fileName: preparedFile.sanitizedFileName,
+      mimeType: preparedFile.mimeType,
+      totalBytes: preparedFile.totalBytes,
+      totalChunks: preparedFile.totalChunks,
+      fileSha256: preparedFile.fileSha256,
+      chunkIndex: chunkIndex,
+      chunkPlainBytes: clearBytes.length,
+      sentAtMs: sentAtMs,
+    );
+    final envelope = await cipher.encryptFileChunk(
+      clearBytes: clearBytes is Uint8List ? clearBytes : Uint8List.fromList(clearBytes),
+      pairKey: settings.pairKey,
+      metadata: metadata,
+    );
+    final senderSignature = await cipher.signFileChunk(
+      signingSeed: settings.deviceSigningSeed,
+      metadata: metadata,
+      envelope: envelope,
+    );
+
+    final uri = Uri(
+      scheme: 'http',
+      host: peer.lanAddress,
+      port: peer.lanPort,
+      path: '/api/v1/file-chunk',
+    );
+    final req = await client.postUrl(uri).timeout(remaining());
+    req.followRedirects = false;
+    req.maxRedirects = 0;
+    req.headers.contentType = ContentType.json;
+
+    req.write(jsonEncode({
+      'protocolVersion': ProtocolConstants.protocolVersion,
+      'id': transferId,
+      'roomId': settings.roomId,
+      'senderId': settings.deviceId,
+      'senderPlatform': PlatformAdapter.currentPlatform.wireName,
+      'recipientId': peer.deviceId,
+      'kind': 'file',
+      'fileName': preparedFile.sanitizedFileName,
+      'mimeType': preparedFile.mimeType,
+      'totalBytes': preparedFile.totalBytes,
+      'totalChunks': preparedFile.totalChunks,
+      'fileSha256': preparedFile.fileSha256,
+      'chunkIndex': chunkIndex,
+      'chunkPlainBytes': clearBytes.length,
+      'sentAtMs': sentAtMs,
+      'senderSignature': senderSignature,
+      'envelope': envelope.toJson(),
+    }));
+
+    final resp = await req.close().timeout(remaining());
+    if (resp.statusCode != HttpStatus.ok) {
+      await resp.drain<void>().timeout(remaining());
+      return false;
+    }
+
+    final respText = await _readBoundedBody(
+      resp,
+      contentLength: resp.contentLength,
+      maxBytes: maxAckBytes,
+      timeout: remaining(),
+    ).timeout(remaining());
+
+    final ack = jsonDecode(respText);
+    if (ack is! Map<String, dynamic>) return false;
+
+    final version = ack['protocolVersion'];
+    final status = ack['status'];
+    final ackId = ack['id'];
+    final ackChunkIndex = ack['chunkIndex'];
+    final ackTotalChunks = ack['totalChunks'];
+    final ackSha = ack['fileSha256'];
+    final receiverId = ack['receiverId'];
+    final ackAtMs = ack['ackAtMs'];
+    final signature = ack['signature'];
+
+    final isFinalChunk = chunkIndex == preparedFile.totalChunks - 1;
+    final statusOk = isFinalChunk
+        ? (status == 'received' || status == 'duplicate')
+        : (status == 'chunk_received' || status == 'duplicate');
+
+    if (version != ProtocolConstants.protocolVersion ||
+        !statusOk ||
+        ackId != transferId ||
+        ackChunkIndex != chunkIndex ||
+        ackTotalChunks != preparedFile.totalChunks ||
+        ackSha != preparedFile.fileSha256 ||
+        receiverId != peer.deviceId ||
+        ackAtMs is! int ||
+        signature is! String ||
+        signature.isEmpty) {
+      return false;
+    }
+
+    final nowUtc = DateTime.now().toUtc();
+    final ackTime = DateTime.fromMillisecondsSinceEpoch(ackAtMs, isUtc: true);
+    if (nowUtc.difference(ackTime).abs() >
+        ProtocolConstants.messageFreshnessWindow) {
+      return false;
+    }
+
+    await cipher.verifyLanFileChunkAckSignature(
+      publicKey: trustedPeer.publicKey,
+      signature: signature,
+      ack: LanFileChunkAckMetadata(
+        protocolVersion: ProtocolConstants.protocolVersion,
+        roomId: settings.roomId,
+        senderId: settings.deviceId,
+        receiverId: peer.deviceId,
+        transferId: transferId,
+        chunkIndex: chunkIndex,
+        totalChunks: preparedFile.totalChunks,
+        fileSha256: preparedFile.fileSha256,
+        status: status as String,
+        ackAtMs: ackAtMs,
+      ),
+    );
+    return true;
   }
 
   Future<bool> _executeBoundedSend({

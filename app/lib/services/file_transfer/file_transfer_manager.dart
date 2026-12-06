@@ -1,0 +1,821 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart';
+
+import '../../core/config/app_config.dart';
+import '../../core/crypto/payload_cipher.dart';
+import '../../core/models/models.dart';
+import '../../core/storage/replay_store.dart';
+
+enum InboundFileChunkStatus {
+  chunkAccepted,
+  completed,
+  duplicate,
+  rejected,
+}
+
+class InboundFileChunkDecision {
+  const InboundFileChunkDecision._({
+    required this.status,
+    this.transferId,
+    this.senderId,
+    this.chunkIndex,
+    this.totalChunks,
+    this.fileSha256,
+    this.record,
+    this.reason,
+  });
+
+  const InboundFileChunkDecision.chunkAccepted({
+    required String transferId,
+    required String senderId,
+    required int chunkIndex,
+    required int totalChunks,
+    required String fileSha256,
+  }) : this._(
+          status: InboundFileChunkStatus.chunkAccepted,
+          transferId: transferId,
+          senderId: senderId,
+          chunkIndex: chunkIndex,
+          totalChunks: totalChunks,
+          fileSha256: fileSha256,
+        );
+
+  InboundFileChunkDecision.completed({
+    required TransferRecord record,
+    required String senderId,
+    required int chunkIndex,
+    required int totalChunks,
+    required String fileSha256,
+  }) : this._(
+          status: InboundFileChunkStatus.completed,
+          transferId: record.id,
+          senderId: senderId,
+          chunkIndex: chunkIndex,
+          totalChunks: totalChunks,
+          fileSha256: fileSha256,
+          record: record,
+        );
+
+  const InboundFileChunkDecision.duplicate({
+    required String transferId,
+    required String senderId,
+    required int chunkIndex,
+    required int totalChunks,
+    required String fileSha256,
+  }) : this._(
+          status: InboundFileChunkStatus.duplicate,
+          transferId: transferId,
+          senderId: senderId,
+          chunkIndex: chunkIndex,
+          totalChunks: totalChunks,
+          fileSha256: fileSha256,
+        );
+
+  const InboundFileChunkDecision.rejected(String reason)
+      : this._(status: InboundFileChunkStatus.rejected, reason: reason);
+
+  final InboundFileChunkStatus status;
+  final String? transferId;
+  final String? senderId;
+  final int? chunkIndex;
+  final int? totalChunks;
+  final String? fileSha256;
+  final TransferRecord? record;
+  final String? reason;
+}
+
+/// Cross-platform filename & MIME sanitizer blocking path traversal, control characters,
+/// trailing dots/spaces, and Windows reserved device names (`CON`, `NUL`, `COM1`, etc.).
+class FilePathSafety {
+  static final RegExp _forbiddenChars = RegExp(r'[<>:"/\\|?*\x00-\x1F\x7F]');
+  static final RegExp _windowsReservedNames = RegExp(
+    r'^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])$',
+    caseSensitive: false,
+  );
+  static final RegExp _safeMimePattern =
+      RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,62}/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]{0,62}$');
+
+  static String sanitizeFileName(String raw) {
+    final normalized = raw.replaceAll('\\', '/').trim();
+    final segments =
+        normalized.split('/').where((s) => s.trim().isNotEmpty).toList();
+    var candidate = segments.isEmpty ? '' : segments.last.trim();
+
+    candidate = candidate.replaceAll(_forbiddenChars, '_');
+    // Remove leading dots to prevent hidden dotfiles or '..' traversal:
+    while (candidate.startsWith('.')) {
+      candidate = 'file_${candidate.substring(1)}';
+    }
+    // Strip trailing dots and spaces (illegal on Win32 filesystems):
+    candidate = candidate.replaceAll(RegExp(r'[. ]+$'), '');
+
+    if (candidate.isEmpty) {
+      return 'transfer.bin';
+    }
+
+    // Check stem before the FIRST dot because Win32 treats `CON.txt.bak` as reserved `CON`.
+    final firstDot = candidate.indexOf('.');
+    final firstStem =
+        firstDot >= 0 ? candidate.substring(0, firstDot) : candidate;
+    if (_windowsReservedNames.hasMatch(firstStem)) {
+      candidate = '_$candidate';
+    }
+
+    // Enforce rune & UTF-8 byte bounds while preserving extension.
+    final lastDot = candidate.lastIndexOf('.');
+    String ext = '';
+    String stem = candidate;
+    if (lastDot > 0 && lastDot < candidate.length - 1) {
+      final rawExt = candidate.substring(lastDot);
+      if (rawExt.runes.length <= 20 && utf8.encode(rawExt).length <= 40) {
+        ext = rawExt;
+        stem = candidate.substring(0, lastDot);
+      }
+    }
+
+    final maxStemRunes =
+        (ProtocolConstants.maxFileNameRunes - ext.runes.length).clamp(1, 120);
+    if (stem.runes.length > maxStemRunes) {
+      stem = String.fromCharCodes(stem.runes.take(maxStemRunes));
+    }
+
+    while (stem.isNotEmpty &&
+        utf8.encode('$stem$ext').length >
+            ProtocolConstants.maxFileNameUtf8Bytes) {
+      final runes = stem.runes.toList(growable: false);
+      stem = String.fromCharCodes(runes.sublist(0, runes.length - 1));
+    }
+    stem = stem.replaceAll(RegExp(r'[. ]+$'), '');
+    if (stem.isEmpty) {
+      stem = 'transfer';
+    }
+    return '$stem$ext';
+  }
+
+  static String normalizeMimeType(String fileName, {String? hint}) {
+    if (hint != null) {
+      final trimmed = hint.split(';').first.trim().toLowerCase();
+      if (trimmed != '*/*' &&
+          trimmed.length <= ProtocolConstants.maxMimeTypeLength &&
+          _safeMimePattern.hasMatch(trimmed)) {
+        return trimmed;
+      }
+    }
+    final lower = fileName.toLowerCase();
+    if (lower.endsWith('.png')) return 'image/png';
+    if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+    if (lower.endsWith('.webp')) return 'image/webp';
+    if (lower.endsWith('.gif')) return 'image/gif';
+    if (lower.endsWith('.bmp')) return 'image/bmp';
+    if (lower.endsWith('.pdf')) return 'application/pdf';
+    if (lower.endsWith('.zip')) return 'application/zip';
+    if (lower.endsWith('.json')) return 'application/json';
+    if (lower.endsWith('.txt') ||
+        lower.endsWith('.md') ||
+        lower.endsWith('.csv') ||
+        lower.endsWith('.log')) {
+      return 'text/plain';
+    }
+    return 'application/octet-stream';
+  }
+}
+
+/// Immutable manifest computed once before transmitting a local file, with
+/// verified random-access chunk reading so mid-transfer file mutation is caught.
+class PreparedOutboundFile {
+  const PreparedOutboundFile._({
+    required this.file,
+    required this.sanitizedFileName,
+    required this.mimeType,
+    required this.totalBytes,
+    required this.totalChunks,
+    required this.fileSha256,
+  });
+
+  final File file;
+  final String sanitizedFileName;
+  final String mimeType;
+  final int totalBytes;
+  final int totalChunks;
+  final String fileSha256;
+
+  static Future<PreparedOutboundFile> prepare({
+    required File file,
+    required PayloadCipher cipher,
+    String? preferredFileName,
+    String? mimeHint,
+  }) async {
+    if (!await file.exists()) {
+      throw const FileSystemException('待发送文件不存在或已被移除');
+    }
+    final stat = await file.stat();
+    if (stat.type != FileSystemEntityType.file) {
+      throw const FileSystemException('仅支持发送普通文件');
+    }
+    final expectedSize = stat.size;
+    if (expectedSize < 0 || expectedSize > ProtocolConstants.maxFileBytes) {
+      throw FileSystemException(
+        '文件大小超过单次上限（最大 ${SharedFileAttachment.formatBytes(ProtocolConstants.maxFileBytes)}）',
+      );
+    }
+
+    final shaSink = Sha256().newHashSink();
+    var countedBytes = 0;
+    await for (final chunk in file.openRead()) {
+      countedBytes += chunk.length;
+      if (countedBytes > ProtocolConstants.maxFileBytes) {
+        throw const FileSystemException('读取过程中文件大小超出协议上限');
+      }
+      shaSink.add(chunk);
+    }
+    if (countedBytes != expectedSize) {
+      throw const FileSystemException('文件在准备发送期间发生变化，请重试');
+    }
+    shaSink.close();
+    final hash = await shaSink.hash();
+    final fileSha256 = base64UrlEncode(hash.bytes).replaceAll('=', '');
+
+    final rawName = (preferredFileName != null && preferredFileName.trim().isNotEmpty)
+        ? preferredFileName
+        : file.uri.pathSegments.isNotEmpty
+            ? file.uri.pathSegments.last
+            : 'transfer.bin';
+    final safeName = FilePathSafety.sanitizeFileName(rawName);
+    final safeMime = FilePathSafety.normalizeMimeType(safeName, hint: mimeHint);
+
+    return PreparedOutboundFile._(
+      file: file,
+      sanitizedFileName: safeName,
+      mimeType: safeMime,
+      totalBytes: countedBytes,
+      totalChunks: FileChunkAuthMetadata.expectedTotalChunksForSize(countedBytes),
+      fileSha256: fileSha256,
+    );
+  }
+
+  /// Opens a verified sequential reader over all chunks (`0 .. totalChunks - 1`),
+  /// validating on the final chunk that the source file did not mutate mid-send.
+  Stream<(int, Uint8List)> openVerifiedChunks() async* {
+    final raf = await file.open(mode: FileMode.read);
+    final runningSha = Sha256().newHashSink();
+    try {
+      final currentLen = await raf.length();
+      if (currentLen != totalBytes) {
+        throw const FileSystemException('发送过程中源文件大小发生变化');
+      }
+
+      if (totalBytes == 0) {
+        runningSha.close();
+        final h = await runningSha.hash();
+        final digest = base64UrlEncode(h.bytes).replaceAll('=', '');
+        if (digest != fileSha256) {
+          throw const FileSystemException('源文件摘要校验不一致');
+        }
+        yield (0, Uint8List(0));
+        return;
+      }
+
+      for (var index = 0; index < totalChunks; index++) {
+        final expectedLen = FileChunkAuthMetadata.expectedChunkSize(
+          totalBytes: totalBytes,
+          totalChunks: totalChunks,
+          chunkIndex: index,
+        );
+        final bytes = await raf.read(expectedLen);
+        if (bytes.length != expectedLen) {
+          throw const FileSystemException('源文件在分片读取过程中被截断');
+        }
+        runningSha.add(bytes);
+
+        if (index == totalChunks - 1) {
+          final endLen = await raf.length();
+          if (endLen != totalBytes) {
+            throw const FileSystemException('源文件在末片发送前发生变动');
+          }
+          runningSha.close();
+          final h = await runningSha.hash();
+          final digest = base64UrlEncode(h.bytes).replaceAll('=', '');
+          if (digest != fileSha256) {
+            throw const FileSystemException('源文件在发送过程中内容被修改，已中止发送');
+          }
+        }
+        yield (index, bytes);
+      }
+    } finally {
+      await raf.close();
+    }
+  }
+}
+
+class _InboundFileSession {
+  _InboundFileSession({
+    required this.partitionKey,
+    required this.senderId,
+    required this.transferId,
+    required this.sanitizedFileName,
+    required this.wireFileName,
+    required this.mimeType,
+    required this.totalBytes,
+    required this.totalChunks,
+    required this.fileSha256,
+    required this.partFile,
+    required this.updatedAt,
+  });
+
+  final String partitionKey;
+  final String senderId;
+  final String transferId;
+  final String sanitizedFileName;
+  final String wireFileName;
+  final String mimeType;
+  final int totalBytes;
+  final int totalChunks;
+  final String fileSha256;
+  final File partFile;
+  int nextChunkIndex = 0;
+  DateTime updatedAt;
+}
+
+/// Shared inbound security & staging coordinator for chunked file transfers across
+/// LAN and Cloud channels.
+///
+/// Guarantees:
+/// - Per-chunk Ed25519 signature + AES-256-GCM AAD verification before disk I/O
+/// - Bounded concurrent `.part` staging sessions (`maxConcurrentInboundFiles = 4`) + TTL cleanup
+/// - Whole-file SHA-256 verification before atomic exclusive publish (`O_EXCL` / `CREATE_NEW`)
+/// - Transactional ordering: disk publish succeeds BEFORE committing `ReplayStore`,
+///   and rolls back `destFile` if `ReplayStore` commit or generation check fails
+/// - Idempotent resume & duplicate ACKs across LAN -> Cloud fallback and chunk retries
+class InboundFileCoordinator {
+  InboundFileCoordinator({
+    required this.cipher,
+    required this.replayStore,
+    required this.receiveDirectoryProvider,
+    DateTime Function()? clock,
+    Duration freshnessWindow = ProtocolConstants.messageFreshnessWindow,
+    Duration dedupRetention = ProtocolConstants.dedupRetentionWindow,
+    this.sessionTtl = ProtocolConstants.inboundFileSessionTtl,
+    this.maxConcurrentSessions = ProtocolConstants.maxConcurrentInboundFiles,
+  })  : assert(dedupRetention > freshnessWindow),
+        _clock = clock ?? DateTime.now,
+        _freshnessWindow = freshnessWindow,
+        _dedupRetention = dedupRetention;
+
+  final PayloadCipher cipher;
+  final ReplayStore replayStore;
+  final Future<String> Function() receiveDirectoryProvider;
+  final DateTime Function() _clock;
+  final Duration _freshnessWindow;
+  final Duration _dedupRetention;
+  final Duration sessionTtl;
+  final int maxConcurrentSessions;
+
+  final Map<String, _InboundFileSession> _sessions = {};
+  bool _didInitialSweep = false;
+  Future<void> _serialLock = Future<void>.value();
+
+  int get activeSessionCount => _sessions.length;
+
+  Future<T> _runSerialized<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _serialLock = _serialLock.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<void> abortAllSessions() => _runSerialized(() async {
+        final entries = _sessions.values.toList(growable: false);
+        _sessions.clear();
+        for (final s in entries) {
+          await _safeDelete(s.partFile);
+        }
+      });
+
+  Future<InboundFileChunkDecision> verifyAndAcceptChunk({
+    required Map<String, dynamic> message,
+    required AppSettings settings,
+    required TransportChannel channel,
+    String? authenticatedOuterSenderId,
+    bool Function()? isGenerationCurrent,
+  }) async {
+    final version = message['protocolVersion'];
+    if (version is! int || version != ProtocolConstants.protocolVersion) {
+      return const InboundFileChunkDecision.rejected('unsupported protocol version');
+    }
+    if (message['encrypted'] == false) {
+      return const InboundFileChunkDecision.rejected('plaintext chunks forbidden');
+    }
+
+    final roomId = message['roomId'];
+    final transferId = message['id'];
+    final senderId = message['senderId'];
+    final recipientId = message['recipientId'];
+    final kind = message['kind'];
+    final fileName = message['fileName'];
+    final mimeType = message['mimeType'];
+    final totalBytes = message['totalBytes'];
+    final totalChunks = message['totalChunks'];
+    final fileSha256 = message['fileSha256'];
+    final chunkIndex = message['chunkIndex'];
+    final chunkPlainBytes = message['chunkPlainBytes'];
+    final sentAtMs = message['sentAtMs'];
+    final signature = message['senderSignature'];
+    final envelopeRaw = message['envelope'];
+
+    if (roomId is! String ||
+        !AppSettings.isValidIdentifier(roomId) ||
+        roomId != settings.roomId) {
+      return const InboundFileChunkDecision.rejected('room mismatch');
+    }
+    if (transferId is! String || !AppSettings.isValidIdentifier(transferId)) {
+      return const InboundFileChunkDecision.rejected('invalid transferId');
+    }
+    if (senderId is! String ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        senderId == settings.deviceId) {
+      return const InboundFileChunkDecision.rejected('invalid senderId');
+    }
+    if (channel == TransportChannel.cloud) {
+      if (authenticatedOuterSenderId == null ||
+          authenticatedOuterSenderId != senderId) {
+        return const InboundFileChunkDecision.rejected(
+          'cloud outer sender mismatch with inner sender',
+        );
+      }
+    }
+    if (recipientId is! String ||
+        !AppSettings.isValidIdentifier(recipientId) ||
+        recipientId != settings.deviceId) {
+      return const InboundFileChunkDecision.rejected('recipient mismatch');
+    }
+    if (kind != 'file') {
+      return const InboundFileChunkDecision.rejected('invalid file kind');
+    }
+    if (fileName is! String ||
+        mimeType is! String ||
+        totalBytes is! int ||
+        totalChunks is! int ||
+        fileSha256 is! String ||
+        chunkIndex is! int ||
+        chunkPlainBytes is! int ||
+        sentAtMs is! int ||
+        signature is! String ||
+        signature.isEmpty ||
+        envelopeRaw is! Map<String, dynamic>) {
+      return const InboundFileChunkDecision.rejected('malformed file chunk fields');
+    }
+
+    final trustedPeer = settings.trustedPeers[senderId];
+    if (trustedPeer == null) {
+      return const InboundFileChunkDecision.rejected('sender device is not paired');
+    }
+
+    final now = _clock();
+    final sentAt = DateTime.fromMillisecondsSinceEpoch(sentAtMs, isUtc: true);
+    if (now.toUtc().difference(sentAt).abs() > _freshnessWindow) {
+      return const InboundFileChunkDecision.rejected('chunk expired or clock skew');
+    }
+
+    final metadata = FileChunkAuthMetadata(
+      protocolVersion: version,
+      roomId: roomId,
+      senderId: senderId,
+      recipientId: recipientId,
+      transferId: transferId,
+      fileName: fileName,
+      mimeType: mimeType,
+      totalBytes: totalBytes,
+      totalChunks: totalChunks,
+      fileSha256: fileSha256,
+      chunkIndex: chunkIndex,
+      chunkPlainBytes: chunkPlainBytes,
+      sentAtMs: sentAtMs,
+    );
+
+    final Uint8List clearBytes;
+    final String keyEpoch;
+    try {
+      metadata.validateStrict();
+      final envelope = EncryptedEnvelope.fromJson(envelopeRaw);
+      await cipher.verifyFileChunkSignature(
+        publicKey: trustedPeer.publicKey,
+        signature: signature,
+        metadata: metadata,
+        envelope: envelope,
+      );
+      clearBytes = await cipher.decryptFileChunk(
+        envelope: envelope,
+        pairKey: settings.pairKey,
+        metadata: metadata,
+      );
+      keyEpoch = await cipher.computeKeyEpoch(settings.pairKey);
+    } on CipherAuthenticationException {
+      return const InboundFileChunkDecision.rejected('chunk authentication failed');
+    }
+
+    return _runSerialized(() async {
+      if (isGenerationCurrent != null && !isGenerationCurrent()) {
+        return const InboundFileChunkDecision.rejected('stale pairing generation');
+      }
+
+      final receiveRootPath = await receiveDirectoryProvider();
+      final receiveDir = Directory(receiveRootPath);
+      final stagingDir =
+          Directory('${receiveDir.path}${Platform.pathSeparator}.staging');
+      await stagingDir.create(recursive: true);
+
+      if (!_didInitialSweep) {
+        _didInitialSweep = true;
+        await _sweepOrphanPartFiles(stagingDir);
+      }
+      await _evictExpiredSessions(now);
+
+      final partitionKey = '$roomId|$keyEpoch|$senderId|$transferId';
+      final alreadyCompleted = await replayStore.contains(
+        partitionKey: partitionKey,
+        now: now,
+      );
+      if (alreadyCompleted) {
+        final leftover = _sessions.remove(partitionKey);
+        if (leftover != null) {
+          await _safeDelete(leftover.partFile);
+        }
+        return InboundFileChunkDecision.duplicate(
+          transferId: transferId,
+          senderId: senderId,
+          chunkIndex: chunkIndex,
+          totalChunks: totalChunks,
+          fileSha256: fileSha256,
+        );
+      }
+
+      var session = _sessions[partitionKey];
+      if (session == null) {
+        if (chunkIndex != 0) {
+          return const InboundFileChunkDecision.rejected(
+            'missing initial chunk 0 for file session',
+          );
+        }
+        if (_sessions.length >= maxConcurrentSessions) {
+          return const InboundFileChunkDecision.rejected(
+            'too many concurrent inbound file transfers',
+          );
+        }
+
+        final safePartName = base64UrlEncode(utf8.encode(partitionKey))
+            .replaceAll('=', '');
+        final partFile =
+            File('${stagingDir.path}${Platform.pathSeparator}$safePartName.part');
+        await _safeDelete(partFile);
+        await partFile.writeAsBytes(clearBytes, flush: true);
+
+        final sanitizedName = FilePathSafety.sanitizeFileName(fileName);
+        final safeMime =
+            FilePathSafety.normalizeMimeType(sanitizedName, hint: mimeType);
+        session = _InboundFileSession(
+          partitionKey: partitionKey,
+          senderId: senderId,
+          transferId: transferId,
+          sanitizedFileName: sanitizedName,
+          wireFileName: fileName,
+          mimeType: safeMime,
+          totalBytes: totalBytes,
+          totalChunks: totalChunks,
+          fileSha256: fileSha256,
+          partFile: partFile,
+          updatedAt: now,
+        )..nextChunkIndex = 1;
+        _sessions[partitionKey] = session;
+      } else {
+        // Verify immutable manifest consistency across chunks:
+        if (session.wireFileName != fileName ||
+            session.totalBytes != totalBytes ||
+            session.totalChunks != totalChunks ||
+            session.fileSha256 != fileSha256) {
+          _sessions.remove(partitionKey);
+          await _safeDelete(session.partFile);
+          return const InboundFileChunkDecision.rejected(
+            'inconsistent file manifest across chunks',
+          );
+        }
+
+        if (chunkIndex < session.nextChunkIndex) {
+          // Idempotent retry of an already-staged chunk (e.g. ACK timeout or LAN->Cloud resume):
+          session.updatedAt = now;
+          return InboundFileChunkDecision.chunkAccepted(
+            transferId: transferId,
+            senderId: senderId,
+            chunkIndex: chunkIndex,
+            totalChunks: totalChunks,
+            fileSha256: fileSha256,
+          );
+        }
+        if (chunkIndex > session.nextChunkIndex) {
+          return const InboundFileChunkDecision.rejected('out-of-order chunk');
+        }
+
+        final expectedOffset = chunkIndex * ProtocolConstants.fileChunkSizeBytes;
+        final currentLen =
+            await session.partFile.exists() ? await session.partFile.length() : -1;
+        if (currentLen != expectedOffset) {
+          _sessions.remove(partitionKey);
+          await _safeDelete(session.partFile);
+          return const InboundFileChunkDecision.rejected('staging file corrupted');
+        }
+
+        final raf = await session.partFile.open(mode: FileMode.append);
+        try {
+          await raf.writeFrom(clearBytes);
+          await raf.flush();
+        } finally {
+          await raf.close();
+        }
+        session.nextChunkIndex++;
+        session.updatedAt = now;
+      }
+
+      if (session.nextChunkIndex < session.totalChunks) {
+        return InboundFileChunkDecision.chunkAccepted(
+          transferId: transferId,
+          senderId: senderId,
+          chunkIndex: chunkIndex,
+          totalChunks: totalChunks,
+          fileSha256: fileSha256,
+        );
+      }
+
+      // Final chunk arrived: verify whole-file length & SHA-256 before publishing!
+      _sessions.remove(partitionKey);
+      final partFile = session.partFile;
+
+      try {
+        final assembledLen = await partFile.length();
+        if (assembledLen != session.totalBytes) {
+          await _safeDelete(partFile);
+          return const InboundFileChunkDecision.rejected('assembled size mismatch');
+        }
+
+        final actualSha256 = await cipher.computeStreamSha256(partFile.openRead());
+        if (actualSha256 != session.fileSha256) {
+          await _safeDelete(partFile);
+          return const InboundFileChunkDecision.rejected(
+            'whole-file SHA-256 integrity check failed',
+          );
+        }
+
+        if (isGenerationCurrent != null && !isGenerationCurrent()) {
+          await _safeDelete(partFile);
+          return const InboundFileChunkDecision.rejected('stale generation pre-publish');
+        }
+
+        await receiveDir.create(recursive: true);
+        final destFile = await _reserveExclusiveDestination(
+          receiveDir,
+          session.sanitizedFileName,
+        );
+
+        try {
+          if (session.totalBytes > 0) {
+            final sink = destFile.openWrite(mode: FileMode.writeOnly);
+            try {
+              await sink.addStream(partFile.openRead());
+              await sink.flush();
+            } finally {
+              await sink.close();
+            }
+          }
+
+          if (isGenerationCurrent != null && !isGenerationCurrent()) {
+            await _safeDelete(destFile);
+            await _safeDelete(partFile);
+            return const InboundFileChunkDecision.rejected(
+              'stale generation pre-commit',
+            );
+          }
+
+          final isFresh = await replayStore.checkAndRecord(
+            partitionKey: partitionKey,
+            now: now,
+            retention: _dedupRetention,
+          );
+          if (!isFresh) {
+            await _safeDelete(destFile);
+            await _safeDelete(partFile);
+            return InboundFileChunkDecision.duplicate(
+              transferId: transferId,
+              senderId: senderId,
+              chunkIndex: chunkIndex,
+              totalChunks: totalChunks,
+              fileSha256: fileSha256,
+            );
+          }
+        } catch (_) {
+          await _safeDelete(destFile);
+          await _safeDelete(partFile);
+          return const InboundFileChunkDecision.rejected(
+            'failed to publish file or commit anti-replay state',
+          );
+        }
+
+        await _safeDelete(partFile);
+
+        final record = TransferRecord(
+          id: transferId,
+          direction: TransferDirection.received,
+          kind: TransferKind.file,
+          channel: channel,
+          peerName: trustedPeer.displayName,
+          content:
+              '${session.sanitizedFileName} (${SharedFileAttachment.formatBytes(session.totalBytes)})',
+          createdAt: now,
+          fileName: session.sanitizedFileName,
+          fileSize: session.totalBytes,
+          mimeType: session.mimeType,
+          savedPath: destFile.path,
+          completedChunks: session.totalChunks,
+          totalChunks: session.totalChunks,
+        );
+        return InboundFileChunkDecision.completed(
+          record: record,
+          senderId: senderId,
+          chunkIndex: chunkIndex,
+          totalChunks: totalChunks,
+          fileSha256: fileSha256,
+        );
+      } catch (_) {
+        await _safeDelete(partFile);
+        return const InboundFileChunkDecision.rejected('file finalization error');
+      }
+    });
+  }
+
+  Future<File> _reserveExclusiveDestination(
+    Directory dir,
+    String sanitizedName,
+  ) async {
+    final lastDot = sanitizedName.lastIndexOf('.');
+    final hasExt = lastDot > 0 && lastDot < sanitizedName.length - 1;
+    final stem = hasExt ? sanitizedName.substring(0, lastDot) : sanitizedName;
+    final ext = hasExt ? sanitizedName.substring(lastDot) : '';
+
+    for (var attempt = 0; attempt < 1000; attempt++) {
+      final candidateName =
+          attempt == 0 ? sanitizedName : '$stem ($attempt)$ext';
+      final candidate =
+          File('${dir.path}${Platform.pathSeparator}$candidateName');
+      try {
+        await candidate.create(exclusive: true);
+        return candidate;
+      } on FileSystemException {
+        // File already exists; try next suffix without overwriting.
+      }
+    }
+    final fallback = File(
+      '${dir.path}${Platform.pathSeparator}${stem}_${AppSettings.generateTransferId().substring(0, 8)}$ext',
+    );
+    await fallback.create(exclusive: true);
+    return fallback;
+  }
+
+  Future<void> _evictExpiredSessions(DateTime now) async {
+    final expiredKeys = <String>[];
+    _sessions.forEach((key, session) {
+      if (now.difference(session.updatedAt) > sessionTtl) {
+        expiredKeys.add(key);
+      }
+    });
+    for (final key in expiredKeys) {
+      final removed = _sessions.remove(key);
+      if (removed != null) {
+        await _safeDelete(removed.partFile);
+      }
+    }
+  }
+
+  Future<void> _sweepOrphanPartFiles(Directory stagingDir) async {
+    try {
+      await for (final entity in stagingDir.list(followLinks: false)) {
+        if (entity is File && entity.path.endsWith('.part')) {
+          await _safeDelete(entity);
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _safeDelete(File file) async {
+    try {
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } catch (_) {}
+  }
+}

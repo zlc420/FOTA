@@ -9,6 +9,16 @@ class HistoryPage extends StatelessWidget {
 
   final TransferRouter router;
 
+  IconData _leadingIcon(TransferRecord item) {
+    if (item.kind == TransferKind.file) {
+      final isImg = item.mimeType?.toLowerCase().startsWith('image/') ?? false;
+      return isImg ? Icons.image_outlined : Icons.insert_drive_file_outlined;
+    }
+    return item.direction == TransferDirection.sent
+        ? Icons.north_east
+        : Icons.south_west;
+  }
+
   @override
   Widget build(BuildContext context) {
     final items = router.history;
@@ -45,12 +55,28 @@ class HistoryPage extends StatelessWidget {
             itemBuilder: (context, index) {
               final item = items[index];
               final isSent = item.direction == TransferDirection.sent;
+              final isFile = item.kind == TransferKind.file;
               final statusSuffix =
                   isSent ? ' · ${item.deliveryStatus.label}' : '';
+              final chunkProgress = (isSent &&
+                      isFile &&
+                      item.totalChunks != null &&
+                      item.completedChunks != null &&
+                      item.deliveryStatus != DeliveryStatus.delivered)
+                  ? ' (${item.completedChunks}/${item.totalChunks})'
+                  : '';
+              final pathNote =
+                  (!isSent && item.savedPath != null && item.savedPath!.isNotEmpty)
+                      ? '\n已保存至：${item.savedPath}'
+                      : '';
+              final copyValue = (isFile && item.savedPath != null)
+                  ? item.savedPath!
+                  : item.content;
+
               return Card(
                 child: ListTile(
                   leading: CircleAvatar(
-                    child: Icon(isSent ? Icons.north_east : Icons.south_west),
+                    child: Icon(_leadingIcon(item)),
                   ),
                   title: Text(
                     item.content,
@@ -58,16 +84,24 @@ class HistoryPage extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                   subtitle: Text(
-                    '${isSent ? '发给' : '来自'} ${item.peerName} · ${item.channel.label}$statusSuffix',
+                    '${isSent ? '发给' : '来自'} ${item.peerName} · ${item.channel.label}$statusSuffix$chunkProgress$pathNote',
                   ),
                   trailing: IconButton(
-                    tooltip: '复制到剪贴板',
+                    tooltip: (isFile && item.savedPath != null)
+                        ? '复制文件保存路径'
+                        : '复制到剪贴板',
                     icon: const Icon(Icons.copy),
                     onPressed: () async {
-                      await Clipboard.setData(ClipboardData(text: item.content));
+                      await Clipboard.setData(ClipboardData(text: copyValue));
                       if (!context.mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('已复制到剪贴板')),
+                        SnackBar(
+                          content: Text(
+                            (isFile && item.savedPath != null)
+                                ? '已复制文件保存路径'
+                                : '已复制到剪贴板',
+                          ),
+                        ),
                       );
                     },
                   ),

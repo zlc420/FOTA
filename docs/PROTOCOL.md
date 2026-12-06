@@ -1,7 +1,7 @@
 # FOTA 通信协议规范（v2）
 
-> 本规范对应 **Protocol v2**（Phase 1 安全基线）。旧版（v1）、未加密（`encrypted: false`）、未配对设备或签名/AEAD 校验失败的消息一律丢弃。  
-> **范围说明**：流式图片与文件传输属于 **Phase 2 规划**，当前 v2 仅开放 `kind: "text"`。
+> 本规范对应 **Protocol v2**（Phase 1 + Phase 2 完整基线）。旧版（v1）、未加密（`encrypted: false`）、未配对设备或签名/AEAD 校验失败的消息一律丢弃。  
+> **支持负载类型**：文本快传（`kind: "text"`）与流式分片加密图片/文件传输（`kind: "file"`，单文件上限 `20 MiB`，原始分片 `256 KiB`）。
 
 ## 1. 标识符、密钥规格与长度前缀编码
 
@@ -87,3 +87,16 @@
 - 消息时间窗：`|now - sentAtMs| <= 5 min`；
 - 去重保留期：`10 min`（仅存过期毫秒时间戳，活跃窗口上限 `4096` 条，无明文内容；容量满时拒绝新消息而绝不驱逐未过期记录）；
 - 磁盘写入成功后再发布内存去重缓存，且提交前后均复核当前配对代际与通道启用状态。
+
+## 7. 流式分片加密图片与文件传输（`kind: "file"`）
+
+- **容量与分片约束**：`0 <= totalBytes <= 20 MiB`，原始分片大小 `256 KiB`（最大 `80` 片）；HKDF 独立派生文件专用子密钥 `fota-v2-file-chunk-key`（与文本子密钥域隔离）。
+- **逐片 AAD 与签名绑定**：
+  - AAD：`encodeLengthPrefixed(["FOTA-FILE-CHUNK-AAD-v2", 2, roomId, senderId, recipientId, transferId, fileName, mimeType, totalBytes, totalChunks, fileSha256, chunkIndex, chunkPlainBytes, sentAtMs])`
+  - 发送端签名：对 `"FOTA-FILE-CHUNK-SIG-v2"` 加上 `(nonce, ciphertext, mac)` 进行 Ed25519 签名；发送端在末片发出前复核源文件长度与流式 SHA-256 未在读取期间变动。
+- **双通道逐片签名回执与停等流控**：
+  - LAN 直传（`POST /api/v1/file-chunk`）返回 `"FOTA-LAN-FILE-ACK-v2"` Ed25519 签名回执；云端中转（`frameKind: "file_chunk"` -> `"file_ack"`）返回 `"FOTA-CLOUD-FILE-ACK-v2"` Ed25519 签名回执。
+  - 中间分片状态为 `"chunk_received"`（或幂等重试 `"duplicate"`），末片状态必须为 `"received"` 或 `"duplicate"`；逐片停等确认确保云端中转单连接在途数据不超过 1 片，不触发慢连接保护。
+- **安全暂存与事务化落盘**：
+  - 接收端限制并发未完成文件会话（`4` 个，`3 min` TTL），写入 `.staging/*.part` 并在末片校验整文件流式 SHA-256 `== fileSha256`。
+  - 文件名经跨平台净化（剥离路径穿越、控制字符、尾随点/空格及 Windows 保留设备名 `CON`/`NUL`/`COM1` 等），通过原子排他创建（`O_EXCL` / `CREATE_NEW`）落盘且绝不覆盖已有文件，落盘成功后再提交防重放表；支持 LAN 半途中断后复用同一 `transferId` 在云端无缝续传剩余分片。

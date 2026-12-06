@@ -275,6 +275,8 @@ class SecureSettingsStore implements SettingsStore {
             ? TransferRoutePreference.values[routeIndex]
             : TransferRoutePreference.auto;
     final autoCopy = (snap['autoCopyIncomingText'] as bool?) ?? false;
+    final minimizeToTray = (snap['minimizeToTray'] as bool?) ?? true;
+    final enableGlobalHotkey = (snap['enableGlobalHotkey'] as bool?) ?? true;
     final trustedPeers = _decodeTrustedPeers(snap['trustedPeers']);
 
     return AppSettings(
@@ -291,6 +293,8 @@ class SecureSettingsStore implements SettingsStore {
       trustedPeers: trustedPeers,
       routePreference: routePreference,
       autoCopyIncomingText: autoCopy,
+      minimizeToTray: minimizeToTray,
+      enableGlobalHotkey: enableGlobalHotkey,
     );
   }
 
@@ -351,6 +355,8 @@ class SecureSettingsStore implements SettingsStore {
       'relayUrl': settings.relayUrl,
       'routePreference': settings.routePreference.index,
       'autoCopyIncomingText': settings.autoCopyIncomingText,
+      'minimizeToTray': settings.minimizeToTray,
+      'enableGlobalHotkey': settings.enableGlobalHotkey,
       'trustedPeers': settings.trustedPeers.map(
         (k, v) => MapEntry(k, v.toJson()),
       ),

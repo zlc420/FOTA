@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fota_app/core/config/app_config.dart';
@@ -8,6 +10,7 @@ import 'package:fota_app/core/crypto/payload_cipher.dart';
 import 'package:fota_app/core/models/models.dart';
 import 'package:fota_app/core/storage/replay_store.dart';
 import 'package:fota_app/services/cloud_relay/cloud_relay_service.dart';
+import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
 import 'package:fota_app/services/router/inbound_guard.dart';
 
 Future<bool> _hasBinary(String bin) async {
@@ -152,13 +155,21 @@ void main() {
 
     final receivedRecords = <TransferRecord>[];
     final firstReceived = Completer<TransferRecord>();
+    final fileReceived = Completer<TransferRecord>();
     final bothOnline = Completer<void>();
+    final winReplay = InMemoryReplayStore();
+    final winRecvDir = Directory('${tmpDir.path}/win_received')..createSync();
 
     final winRelay = CloudRelayService(
       cipher: cipher,
       inboundGuard: InboundTransferGuard(
         cipher: cipher,
-        replayStore: InMemoryReplayStore(),
+        replayStore: winReplay,
+      ),
+      inboundFileCoordinator: InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: winReplay,
+        receiveDirectoryProvider: () async => winRecvDir.path,
       ),
       httpClientFactory: () => HttpClient(context: securityContext),
       onPeersUpdated: (peers) {
@@ -169,7 +180,11 @@ void main() {
       },
       onIncomingTransfer: (r, _) {
         receivedRecords.add(r);
-        if (!firstReceived.isCompleted) firstReceived.complete(r);
+        if (r.kind == TransferKind.text && !firstReceived.isCompleted) {
+          firstReceived.complete(r);
+        } else if (r.kind == TransferKind.file && !fileReceived.isCompleted) {
+          fileReceived.complete(r);
+        }
       },
       onStatusChanged: (_, _) {},
     );
@@ -193,7 +208,7 @@ void main() {
     await andRelay.start(andSettings);
     await bothOnline.future.timeout(const Duration(seconds: 4));
 
-    // 5. Send authenticated E2EE transfer + verify Ed25519 Cloud ACK over live WSS Go relay
+    // 5. Send authenticated E2EE text + verify Ed25519 Cloud ACK over live WSS Go relay
     final outcome = await andRelay.sendTextRelayWithAck(
       settings: andSettings,
       transferId: 'tx-live-wss-001',
@@ -206,7 +221,30 @@ void main() {
     expect(record.content, equals('Live WSS Go Relay E2EE!'));
     expect(record.peerName, equals('AndroidWSS'));
 
-    // 6. Verify persistent state file was written by Go relay-server
+    // 6. Send multi-chunk (540 KiB = 3 chunks) E2EE binary file over live WSS Go relay
+    final rng = Random(99);
+    final rawFileBytes =
+        Uint8List.fromList(List<int>.generate(540 * 1024, (_) => rng.nextInt(256)));
+    final srcFile = File('${tmpDir.path}/live_wss_sample.png');
+    await srcFile.writeAsBytes(rawFileBytes, flush: true);
+
+    final prepared = await PreparedOutboundFile.prepare(
+      file: srcFile,
+      cipher: cipher,
+    );
+    final fileOutcome = await andRelay.sendFileRelayWithAck(
+      settings: andSettings,
+      transferId: 'tx-live-wss-file-002',
+      preparedFile: prepared,
+      targetDeviceId: 'win-wss-0001',
+    );
+    expect(fileOutcome, equals(CloudSendOutcome.delivered));
+
+    final fileRec = await fileReceived.future.timeout(const Duration(seconds: 6));
+    expect(fileRec.fileName, equals('live_wss_sample.png'));
+    expect(await File(fileRec.savedPath!).readAsBytes(), equals(rawFileBytes));
+
+    // 7. Verify persistent state file was written by Go relay-server
     final stateJson = await File(statePath).readAsString();
     final stateMap = jsonDecode(stateJson) as Map<String, dynamic>;
     expect((stateMap['rooms'] as Map).containsKey(roomId), isTrue);

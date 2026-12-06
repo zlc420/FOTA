@@ -3,16 +3,33 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 
+import '../../services/file_transfer/file_transfer_manager.dart';
 import '../config/app_config.dart';
+import '../models/models.dart';
 
 /// Injectable platform bridge for OS-native capabilities:
 /// - Android `WifiManager.MulticastLock` acquisition/release for reliable LAN UDP discovery
-/// - Android `Intent.ACTION_SEND` (`text/plain`) system share sheet intake
+/// - Android `Intent.ACTION_SEND` (`text/*` & `content://` image/file streams) intake
+/// - Native file picker (`ACTION_OPEN_DOCUMENT` on Android, `GetOpenFileNameW` on Windows)
+/// - Windows desktop system tray (`Shell_NotifyIconW`), close-to-tray, and global hotkey (`Ctrl+Alt+S`)
 abstract class PlatformBridge {
   Future<void> acquireMulticastLock();
   Future<void> releaseMulticastLock();
   Future<String?> pollSharedText();
   Stream<String> get sharedTextStream;
+
+  Future<SharedFileAttachment?> pollSharedFile();
+  Stream<SharedFileAttachment> get sharedFileStream;
+
+  Future<SharedFileAttachment?> pickFile();
+  Future<String> getDefaultReceiveDirectory();
+
+  Future<void> configureDesktopIntegration({
+    required bool minimizeToTray,
+    required bool enableGlobalHotkey,
+  });
+  Stream<void> get quickSendHotkeyStream;
+
   void dispose();
 }
 
@@ -20,9 +37,11 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   MethodChannelPlatformBridge({
     MethodChannel? channel,
     bool? isAndroidOverride,
+    bool? isWindowsOverride,
   })  : _channel = channel ?? const MethodChannel(channelName),
-        _isAndroid = isAndroidOverride ?? Platform.isAndroid {
-    if (_isAndroid) {
+        _isAndroid = isAndroidOverride ?? Platform.isAndroid,
+        _isWindows = isWindowsOverride ?? Platform.isWindows {
+    if (_isAndroid || _isWindows) {
       _channel.setMethodCallHandler(_handleNativeCall);
     }
   }
@@ -31,25 +50,53 @@ class MethodChannelPlatformBridge implements PlatformBridge {
 
   final MethodChannel _channel;
   final bool _isAndroid;
+  final bool _isWindows;
+
   final StreamController<String> _sharedTextController =
       StreamController<String>.broadcast();
+  final StreamController<SharedFileAttachment> _sharedFileController =
+      StreamController<SharedFileAttachment>.broadcast();
+  final StreamController<void> _quickSendHotkeyController =
+      StreamController<void>.broadcast();
+
   bool _disposed = false;
-  Future<String?>? _inFlightPoll;
+  Future<String?>? _inFlightTextPoll;
+  Future<SharedFileAttachment?>? _inFlightFilePoll;
 
   @override
   Stream<String> get sharedTextStream => _sharedTextController.stream;
 
+  @override
+  Stream<SharedFileAttachment> get sharedFileStream =>
+      _sharedFileController.stream;
+
+  @override
+  Stream<void> get quickSendHotkeyStream => _quickSendHotkeyController.stream;
+
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (_disposed) return null;
-    if (call.method == 'onSharedTextAvailable') {
-      await pollSharedText();
-    } else if (call.method == 'onSharedText' && call.arguments is String) {
-      _emitSanitized(call.arguments as String);
+    switch (call.method) {
+      case 'onSharedTextAvailable':
+        await pollSharedText();
+        break;
+      case 'onSharedText':
+        if (call.arguments is String) {
+          _emitSanitizedText(call.arguments as String);
+        }
+        break;
+      case 'onSharedFileAvailable':
+        await pollSharedFile();
+        break;
+      case 'onQuickSendHotkey':
+        if (!_quickSendHotkeyController.isClosed) {
+          _quickSendHotkeyController.add(null);
+        }
+        break;
     }
     return null;
   }
 
-  void _emitSanitized(String? raw) {
+  void _emitSanitizedText(String? raw) {
     final sanitized = _sanitizeSharedText(raw);
     if (sanitized != null && !_sharedTextController.isClosed) {
       _sharedTextController.add(sanitized);
@@ -68,14 +115,48 @@ class MethodChannelPlatformBridge implements PlatformBridge {
     return raw.substring(0, end);
   }
 
+  SharedFileAttachment? _parseFileAttachment(dynamic raw) {
+    if (raw is! Map) return null;
+    final path = raw['path'];
+    final name = raw['name'];
+    final size = raw['size'];
+    final mime = raw['mimeType'];
+
+    if (path is! String || path.trim().isEmpty) return null;
+    final int sizeBytes;
+    if (size is int) {
+      sizeBytes = size;
+    } else if (size is num) {
+      sizeBytes = size.toInt();
+    } else {
+      return null;
+    }
+    if (sizeBytes < 0 || sizeBytes > ProtocolConstants.maxFileBytes) {
+      return null;
+    }
+
+    final rawName = (name is String && name.trim().isNotEmpty)
+        ? name
+        : path.replaceAll('\\', '/').split('/').last;
+    final safeName = FilePathSafety.sanitizeFileName(rawName);
+    final safeMime = FilePathSafety.normalizeMimeType(
+      safeName,
+      hint: mime is String ? mime : null,
+    );
+    return SharedFileAttachment(
+      path: path,
+      fileName: safeName,
+      sizeBytes: sizeBytes,
+      mimeType: safeMime,
+    );
+  }
+
   @override
   Future<void> acquireMulticastLock() async {
     if (!_isAndroid || _disposed) return;
     try {
       await _channel.invokeMethod<bool>('acquireMulticastLock');
-    } catch (_) {
-      // Best-effort on emulators or non-Wi-Fi environments.
-    }
+    } catch (_) {}
   }
 
   @override
@@ -89,10 +170,10 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   @override
   Future<String?> pollSharedText() {
     if (!_isAndroid || _disposed) return Future<String?>.value(null);
-    _inFlightPoll ??= _doPollSharedText().whenComplete(() {
-      _inFlightPoll = null;
+    _inFlightTextPoll ??= _doPollSharedText().whenComplete(() {
+      _inFlightTextPoll = null;
     });
-    return _inFlightPoll!;
+    return _inFlightTextPoll!;
   }
 
   Future<String?> _doPollSharedText() async {
@@ -109,29 +190,136 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<SharedFileAttachment?> pollSharedFile() {
+    if (!_isAndroid || _disposed) {
+      return Future<SharedFileAttachment?>.value(null);
+    }
+    _inFlightFilePoll ??= _doPollSharedFile().whenComplete(() {
+      _inFlightFilePoll = null;
+    });
+    return _inFlightFilePoll!;
+  }
+
+  Future<SharedFileAttachment?> _doPollSharedFile() async {
+    try {
+      final raw =
+          await _channel.invokeMethod<Map<Object?, Object?>>('consumeSharedFile');
+      final attachment = _parseFileAttachment(raw);
+      if (attachment != null && !_sharedFileController.isClosed) {
+        _sharedFileController.add(attachment);
+      }
+      return attachment;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<SharedFileAttachment?> pickFile() async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return null;
+    try {
+      final raw =
+          await _channel.invokeMethod<Map<Object?, Object?>>('pickFile');
+      return _parseFileAttachment(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<String> getDefaultReceiveDirectory() async {
+    if ((_isAndroid || _isWindows) && !_disposed) {
+      try {
+        final nativeDir =
+            await _channel.invokeMethod<String>('getDefaultReceiveDirectory');
+        if (nativeDir != null && nativeDir.trim().isNotEmpty) {
+          return nativeDir;
+        }
+      } catch (_) {}
+    }
+
+    final env = Platform.environment;
+    if (_isWindows) {
+      final userProfile = env['USERPROFILE'];
+      if (userProfile != null && userProfile.isNotEmpty) {
+        return '$userProfile\\Downloads\\FOTA';
+      }
+      final localAppData = env['LOCALAPPDATA'];
+      if (localAppData != null && localAppData.isNotEmpty) {
+        return '$localAppData\\FOTA\\Received';
+      }
+    }
+    final home = env['HOME'];
+    if (home != null && home.isNotEmpty) {
+      return '$home${Platform.pathSeparator}Downloads${Platform.pathSeparator}FOTA';
+    }
+    return '${Directory.systemTemp.path}${Platform.pathSeparator}fota_received';
+  }
+
+  @override
+  Future<void> configureDesktopIntegration({
+    required bool minimizeToTray,
+    required bool enableGlobalHotkey,
+  }) async {
+    if (!_isWindows || _disposed) return;
+    try {
+      await _channel.invokeMethod<bool>('configureDesktopIntegration', {
+        'minimizeToTray': minimizeToTray,
+        'enableGlobalHotkey': enableGlobalHotkey,
+      });
+    } catch (_) {}
+  }
+
+  @override
   void dispose() {
     _disposed = true;
-    if (_isAndroid) {
+    if (_isAndroid || _isWindows) {
       _channel.setMethodCallHandler(null);
     }
     unawaited(_sharedTextController.close());
+    unawaited(_sharedFileController.close());
+    unawaited(_quickSendHotkeyController.close());
   }
 }
 
 class NoopPlatformBridge implements PlatformBridge {
-  NoopPlatformBridge();
+  NoopPlatformBridge({String? defaultReceiveDirectory})
+      : _defaultReceiveDir = defaultReceiveDirectory;
 
-  final StreamController<String> _controller =
+  final String? _defaultReceiveDir;
+  final StreamController<String> _textController =
       StreamController<String>.broadcast();
+  final StreamController<SharedFileAttachment> _fileController =
+      StreamController<SharedFileAttachment>.broadcast();
+  final StreamController<void> _hotkeyController =
+      StreamController<void>.broadcast();
+
   int multicastAcquireCount = 0;
   int multicastReleaseCount = 0;
+  bool? lastMinimizeToTray;
+  bool? lastEnableGlobalHotkey;
+  int desktopConfigCallCount = 0;
   String? pendingSharedText;
+  SharedFileAttachment? pendingSharedFile;
+  SharedFileAttachment? nextPickedFile;
 
   void pushSharedTextForTest(String text) {
-    pendingSharedText = text;
-    if (!_controller.isClosed) {
-      _controller.add(text);
-      pendingSharedText = null;
+    pendingSharedText = null;
+    if (!_textController.isClosed) {
+      _textController.add(text);
+    }
+  }
+
+  void pushSharedFileForTest(SharedFileAttachment attachment) {
+    pendingSharedFile = null;
+    if (!_fileController.isClosed) {
+      _fileController.add(attachment);
+    }
+  }
+
+  void triggerQuickSendHotkeyForTest() {
+    if (!_hotkeyController.isClosed) {
+      _hotkeyController.add(null);
     }
   }
 
@@ -149,17 +337,58 @@ class NoopPlatformBridge implements PlatformBridge {
   Future<String?> pollSharedText() async {
     final text = pendingSharedText;
     pendingSharedText = null;
-    if (text != null && !_controller.isClosed) {
-      _controller.add(text);
+    if (text != null && !_textController.isClosed) {
+      _textController.add(text);
     }
     return text;
   }
 
   @override
-  Stream<String> get sharedTextStream => _controller.stream;
+  Stream<String> get sharedTextStream => _textController.stream;
+
+  @override
+  Future<SharedFileAttachment?> pollSharedFile() async {
+    final file = pendingSharedFile;
+    pendingSharedFile = null;
+    if (file != null && !_fileController.isClosed) {
+      _fileController.add(file);
+    }
+    return file;
+  }
+
+  @override
+  Stream<SharedFileAttachment> get sharedFileStream => _fileController.stream;
+
+  @override
+  Future<SharedFileAttachment?> pickFile() async {
+    final picked = nextPickedFile;
+    nextPickedFile = null;
+    return picked;
+  }
+
+  @override
+  Future<String> getDefaultReceiveDirectory() async {
+    return _defaultReceiveDir ??
+        '${Directory.systemTemp.path}${Platform.pathSeparator}fota_test_received';
+  }
+
+  @override
+  Future<void> configureDesktopIntegration({
+    required bool minimizeToTray,
+    required bool enableGlobalHotkey,
+  }) async {
+    desktopConfigCallCount++;
+    lastMinimizeToTray = minimizeToTray;
+    lastEnableGlobalHotkey = enableGlobalHotkey;
+  }
+
+  @override
+  Stream<void> get quickSendHotkeyStream => _hotkeyController.stream;
 
   @override
   void dispose() {
-    unawaited(_controller.close());
+    unawaited(_textController.close());
+    unawaited(_fileController.close());
+    unawaited(_hotkeyController.close());
   }
 }

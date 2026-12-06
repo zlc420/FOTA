@@ -1,11 +1,74 @@
 #include "flutter_window.h"
 
+#include <windows.h>
+#include <commdlg.h>
+#include <objbase.h>
+#include <shellapi.h>
+#include <shlobj.h>
+
+#include <flutter/standard_method_codec.h>
+
+#include <cstdint>
 #include <optional>
+#include <string>
+#include <thread>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+#include "utils.h"
+
+namespace {
+
+constexpr char kPlatformChannelName[] = "com.fota.fota_app/platform";
+constexpr UINT kTrayCallbackMessage = WM_APP + 101;
+constexpr UINT kTrayIconId = 1;
+constexpr int kQuickSendHotkeyId = 1001;
+constexpr UINT_PTR kMenuOpenId = 2001;
+constexpr UINT_PTR kMenuQuickSendId = 2002;
+constexpr UINT_PTR kMenuQuitId = 2003;
+constexpr int64_t kMaxFileBytes = 20LL * 1024LL * 1024LL;  // 20 MiB
+
+std::string ResolveDefaultReceiveDirUtf8() {
+  PWSTR downloads_raw = nullptr;
+  HRESULT hr = ::SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT,
+                                      nullptr, &downloads_raw);
+  if (SUCCEEDED(hr) && downloads_raw != nullptr) {
+    std::wstring path(downloads_raw);
+    ::CoTaskMemFree(downloads_raw);
+    if (!path.empty()) {
+      path += L"\\FOTA";
+      return Utf8FromUtf16(path.c_str());
+    }
+  }
+
+  PWSTR local_app_data = nullptr;
+  hr = ::SHGetKnownFolderPath(FOLDERID_LocalAppData, KF_FLAG_DEFAULT, nullptr,
+                              &local_app_data);
+  if (SUCCEEDED(hr) && local_app_data != nullptr) {
+    std::wstring path(local_app_data);
+    ::CoTaskMemFree(local_app_data);
+    if (!path.empty()) {
+      path += L"\\FOTA\\Received";
+      return Utf8FromUtf16(path.c_str());
+    }
+  }
+  return std::string();
+}
+
+std::wstring ExtractBaseFileName(const std::wstring& full_path) {
+  size_t pos = full_path.find_last_of(L"\\/");
+  if (pos == std::wstring::npos) {
+    return full_path;
+  }
+  return full_path.substr(pos + 1);
+}
+
+}  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
-    : project_(project) {}
+    : project_(project),
+      bridge_state_(std::make_shared<BridgeSharedState>()) {}
 
 FlutterWindow::~FlutterWindow() {}
 
@@ -16,30 +79,284 @@ bool FlutterWindow::OnCreate() {
 
   RECT frame = GetClientArea();
 
-  // The size here must match the window dimensions to avoid unnecessary surface
-  // creation / destruction in the startup path.
   flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
       frame.right - frame.left, frame.bottom - frame.top, project_);
-  // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() || !flutter_controller_->view()) {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  SetupPlatformChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
+
+  taskbar_created_message_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+  AddTrayIcon();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
   });
-
-  // Flutter can complete the first frame before the "show window" callback is
-  // registered. The following call ensures a frame is pending to ensure the
-  // window is shown. It is a no-op if the first frame hasn't completed yet.
   flutter_controller_->ForceRedraw();
 
   return true;
 }
 
+void FlutterWindow::SetupPlatformChannel() {
+  platform_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), kPlatformChannelName,
+          &flutter::StandardMethodCodec::GetInstance());
+
+  platform_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        const std::string& method = call.method_name();
+
+        if (method == "configureDesktopIntegration") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args != nullptr) {
+            auto tray_it =
+                args->find(flutter::EncodableValue("minimizeToTray"));
+            if (tray_it != args->end()) {
+              if (const bool* val = std::get_if<bool>(&tray_it->second)) {
+                minimize_to_tray_ = *val;
+              }
+            }
+            auto hk_it =
+                args->find(flutter::EncodableValue("enableGlobalHotkey"));
+            if (hk_it != args->end()) {
+              if (const bool* val = std::get_if<bool>(&hk_it->second)) {
+                UpdateGlobalHotkey(*val);
+              }
+            }
+          }
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+
+        if (method == "getDefaultReceiveDirectory") {
+          std::string dir = ResolveDefaultReceiveDirUtf8();
+          if (dir.empty()) {
+            result->Success(flutter::EncodableValue());
+          } else {
+            result->Success(flutter::EncodableValue(dir));
+          }
+          return;
+        }
+
+        if (method == "pickFile") {
+          {
+            std::lock_guard<std::mutex> lock(bridge_state_->mutex);
+            if (!bridge_state_->alive) {
+              result->Success(flutter::EncodableValue());
+              return;
+            }
+            if (bridge_state_->file_dialog_open) {
+              result->Error("BUSY", "File picker dialog is already open");
+              return;
+            }
+            bridge_state_->file_dialog_open = true;
+          }
+
+          HWND owner_hwnd = GetHandle();
+          auto state = bridge_state_;
+          auto shared_result = std::shared_ptr<
+              flutter::MethodResult<flutter::EncodableValue>>(
+              std::move(result));
+
+          std::thread([owner_hwnd, state, shared_result]() {
+            HRESULT com_hr =
+                ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+            std::vector<wchar_t> file_buf(32768, L'\0');
+            OPENFILENAMEW ofn = {};
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = owner_hwnd;
+            ofn.lpstrFile = file_buf.data();
+            ofn.nMaxFile = static_cast<DWORD>(file_buf.size());
+            ofn.lpstrFilter =
+                L"All Files (*.*)\0*.*\0Images (*.png;*.jpg;*.jpeg;*.webp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0";
+            ofn.nFilterIndex = 1;
+            ofn.Flags =
+                OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+
+            BOOL picked = ::GetOpenFileNameW(&ofn);
+
+            flutter::EncodableValue response_val;
+            bool size_exceeded = false;
+
+            if (picked) {
+              std::wstring chosen_path(file_buf.data());
+              WIN32_FILE_ATTRIBUTE_DATA attr = {};
+              if (::GetFileAttributesExW(chosen_path.c_str(),
+                                         GetFileExInfoStandard, &attr) &&
+                  (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+                ULARGE_INTEGER ul = {};
+                ul.HighPart = attr.nFileSizeHigh;
+                ul.LowPart = attr.nFileSizeLow;
+                int64_t byte_size = static_cast<int64_t>(ul.QuadPart);
+                if (byte_size >= 0 && byte_size <= kMaxFileBytes) {
+                  std::wstring base_name = ExtractBaseFileName(chosen_path);
+                  flutter::EncodableMap file_map;
+                  file_map[flutter::EncodableValue("path")] =
+                      flutter::EncodableValue(
+                          Utf8FromUtf16(chosen_path.c_str()));
+                  file_map[flutter::EncodableValue("name")] =
+                      flutter::EncodableValue(Utf8FromUtf16(base_name.c_str()));
+                  file_map[flutter::EncodableValue("size")] =
+                      flutter::EncodableValue(byte_size);
+                  response_val = flutter::EncodableValue(file_map);
+                } else {
+                  size_exceeded = true;
+                }
+              }
+            }
+
+            if (SUCCEEDED(com_hr)) {
+              ::CoUninitialize();
+            }
+
+            std::lock_guard<std::mutex> lock(state->mutex);
+            state->file_dialog_open = false;
+            if (state->alive) {
+              if (size_exceeded) {
+                shared_result->Error("FILE_TOO_LARGE",
+                                     "Selected file exceeds 20 MiB limit");
+              } else {
+                shared_result->Success(response_val);
+              }
+            }
+          }).detach();
+          return;
+        }
+
+        result->NotImplemented();
+      });
+}
+
+void FlutterWindow::AddTrayIcon() {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return;
+  }
+
+  NOTIFYICONDATAW nid = {};
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = hwnd;
+  nid.uID = kTrayIconId;
+  nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  nid.uCallbackMessage = kTrayCallbackMessage;
+  nid.hIcon = ::LoadIconW(::GetModuleHandleW(nullptr),
+                          MAKEINTRESOURCEW(IDI_APP_ICON));
+  if (nid.hIcon == nullptr) {
+    nid.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
+  }
+  wcscpy_s(nid.szTip, L"FOTA 隔空传送");
+
+  if (::Shell_NotifyIconW(tray_added_ ? NIM_MODIFY : NIM_ADD, &nid)) {
+    tray_added_ = true;
+  }
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  HWND hwnd = GetHandle();
+  if (!tray_added_ || hwnd == nullptr) {
+    return;
+  }
+  NOTIFYICONDATAW nid = {};
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = hwnd;
+  nid.uID = kTrayIconId;
+  ::Shell_NotifyIconW(NIM_DELETE, &nid);
+  tray_added_ = false;
+}
+
+void FlutterWindow::RestoreMainWindow() {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return;
+  }
+  ::ShowWindow(hwnd, SW_SHOW);
+  if (::IsIconic(hwnd)) {
+    ::ShowWindow(hwnd, SW_RESTORE);
+  }
+  ::SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::ShowTrayContextMenu() {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return;
+  }
+
+  HMENU menu = ::CreatePopupMenu();
+  if (menu == nullptr) {
+    return;
+  }
+
+  ::AppendMenuW(menu, MF_STRING, kMenuOpenId, L"打开 FOTA 主界面");
+  ::AppendMenuW(menu, MF_STRING, kMenuQuickSendId,
+                L"一键发送剪贴板 (Ctrl+Alt+S)");
+  ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  ::AppendMenuW(menu, MF_STRING, kMenuQuitId, L"退出 FOTA");
+
+  POINT pt = {};
+  ::GetCursorPos(&pt);
+  ::SetForegroundWindow(hwnd);
+
+  int selected = static_cast<int>(::TrackPopupMenu(
+      menu,
+      TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+      pt.x, pt.y, 0, hwnd, nullptr));
+  ::PostMessageW(hwnd, WM_NULL, 0, 0);
+  ::DestroyMenu(menu);
+
+  if (selected == static_cast<int>(kMenuOpenId)) {
+    RestoreMainWindow();
+  } else if (selected == static_cast<int>(kMenuQuickSendId)) {
+    if (platform_channel_) {
+      platform_channel_->InvokeMethod(
+          "onQuickSendHotkey", std::make_unique<flutter::EncodableValue>());
+    }
+  } else if (selected == static_cast<int>(kMenuQuitId)) {
+    is_quitting_ = true;
+    UpdateGlobalHotkey(false);
+    RemoveTrayIcon();
+    ::DestroyWindow(hwnd);
+  }
+}
+
+void FlutterWindow::UpdateGlobalHotkey(bool enable) {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return;
+  }
+  if (!enable) {
+    if (hotkey_registered_) {
+      ::UnregisterHotKey(hwnd, kQuickSendHotkeyId);
+      hotkey_registered_ = false;
+    }
+    return;
+  }
+  if (!hotkey_registered_) {
+    if (::RegisterHotKey(hwnd, kQuickSendHotkeyId,
+                         MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'S')) {
+      hotkey_registered_ = true;
+    }
+  }
+}
+
 void FlutterWindow::OnDestroy() {
+  if (bridge_state_) {
+    std::lock_guard<std::mutex> lock(bridge_state_->mutex);
+    bridge_state_->alive = false;
+  }
+  UpdateGlobalHotkey(false);
+  RemoveTrayIcon();
+  if (platform_channel_) {
+    platform_channel_->SetMethodCallHandler(nullptr);
+    platform_channel_.reset();
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -51,7 +368,43 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
-  // Give Flutter, including plugins, an opportunity to handle window messages.
+  if (message == WM_CLOSE && minimize_to_tray_ && !is_quitting_ &&
+      tray_added_) {
+    ::ShowWindow(hwnd, SW_HIDE);
+    return 0;
+  }
+
+  if (message == WM_QUERYENDSESSION || message == WM_ENDSESSION) {
+    is_quitting_ = true;
+  }
+
+  if (message == kTrayCallbackMessage) {
+    UINT tray_event = LOWORD(lparam);
+    if (tray_event == WM_LBUTTONUP || tray_event == WM_LBUTTONDBLCLK) {
+      RestoreMainWindow();
+      return 0;
+    }
+    if (tray_event == WM_RBUTTONUP || tray_event == WM_CONTEXTMENU) {
+      ShowTrayContextMenu();
+      return 0;
+    }
+  }
+
+  if (message == WM_HOTKEY &&
+      static_cast<int>(wparam) == kQuickSendHotkeyId) {
+    if (platform_channel_) {
+      platform_channel_->InvokeMethod(
+          "onQuickSendHotkey", std::make_unique<flutter::EncodableValue>());
+    }
+    return 0;
+  }
+
+  if (taskbar_created_message_ != 0 && message == taskbar_created_message_) {
+    tray_added_ = false;
+    AddTrayIcon();
+    return 0;
+  }
+
   if (flutter_controller_) {
     std::optional<LRESULT> result =
         flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
