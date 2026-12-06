@@ -1514,7 +1514,227 @@ void main() {
       );
       expect(find.text('暂无隔空传送记录'), findsOneWidget);
     });
+
+    test('completed files stay hidden until replay commit succeeds and never leave empty/partial visible files on failure', () async {
+      final cipher = AesGcmPayloadCipher();
+      final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_atomic_pub_');
+      addTearDown(() => tempRoot.delete(recursive: true));
+      final recvDirPath = '${tempRoot.path}/recv';
+      await Directory(recvDirPath).create(recursive: true);
+
+      final (senderSettings, receiverSettings) =
+          await _createPairedDevices(cipher: cipher);
+
+      var visibleCountDuringReplayCommit = -1;
+      var failReplayCommit = true;
+      final inspectingReplayStore = _InspectingReplayStore(
+        InMemoryReplayStore(),
+        onBeforeCommit: () async {
+          final visible = await scanReceivedDirectory(recvDirPath);
+          visibleCountDuringReplayCommit = visible.length;
+          if (failReplayCommit) {
+            throw const FileSystemException('simulated crash/IO failure during replay save');
+          }
+        },
+      );
+
+      final coordinator = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: inspectingReplayStore,
+        receiveDirectoryProvider: () async => recvDirPath,
+      );
+
+      final payloadBytes = Uint8List.fromList(List<int>.generate(1024, (i) => (i * 7) & 0xff));
+      final sha = await cipher.computeStreamSha256(Stream.value(payloadBytes));
+      final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+
+      Future<InboundFileChunkDecision> sendOneFile(String txId) async {
+        final meta = FileChunkAuthMetadata(
+          protocolVersion: ProtocolConstants.protocolVersion,
+          roomId: senderSettings.roomId,
+          senderId: senderSettings.deviceId,
+          recipientId: receiverSettings.deviceId,
+          transferId: txId,
+          fileName: 'atomic_doc.pdf',
+          mimeType: 'application/pdf',
+          totalBytes: payloadBytes.length,
+          totalChunks: 1,
+          fileSha256: sha,
+          chunkIndex: 0,
+          chunkPlainBytes: payloadBytes.length,
+          sentAtMs: nowMs,
+        );
+        final env = await cipher.encryptFileChunk(
+          clearBytes: payloadBytes,
+          pairKey: senderSettings.pairKey,
+          metadata: meta,
+        );
+        final sig = await cipher.signFileChunk(
+          signingSeed: senderSettings.deviceSigningSeed,
+          metadata: meta,
+          envelope: env,
+        );
+        return coordinator.verifyAndAcceptChunk(
+          settings: receiverSettings,
+          channel: TransportChannel.lan,
+          message: <String, dynamic>{
+            'protocolVersion': ProtocolConstants.protocolVersion,
+            'id': txId,
+            'roomId': senderSettings.roomId,
+            'senderId': senderSettings.deviceId,
+            'recipientId': receiverSettings.deviceId,
+            'kind': 'file',
+            'fileName': 'atomic_doc.pdf',
+            'mimeType': 'application/pdf',
+            'totalBytes': payloadBytes.length,
+            'totalChunks': 1,
+            'fileSha256': sha,
+            'chunkIndex': 0,
+            'chunkPlainBytes': payloadBytes.length,
+            'sentAtMs': nowMs,
+            'senderSignature': sig,
+            'envelope': env.toJson(),
+          },
+        );
+      }
+
+      // 1. Failure during replay commit: zero visible files during OR after failure!
+      final failedDecision = await sendOneFile('tx-atomic-fail-01');
+      expect(failedDecision.status, equals(InboundFileChunkStatus.rejected));
+      expect(visibleCountDuringReplayCommit, equals(0));
+      expect(await scanReceivedDirectory(recvDirPath), isEmpty);
+
+      // 2. Pre-create existing `atomic_doc.pdf` and verify atomic non-overwriting publish to `atomic_doc (1).pdf`:
+      final preExisting = File('$recvDirPath${Platform.pathSeparator}atomic_doc.pdf');
+      await preExisting.writeAsBytes(const <int>[1, 2, 3, 4]);
+
+      failReplayCommit = false;
+      visibleCountDuringReplayCommit = -1;
+      final okDecision = await sendOneFile('tx-atomic-ok-02');
+      expect(okDecision.status, equals(InboundFileChunkStatus.completed));
+      // Only the pre-existing file was visible while replay commit ran:
+      expect(visibleCountDuringReplayCommit, equals(1));
+      // Pre-existing file was NOT overwritten:
+      expect(await preExisting.readAsBytes(), equals(const <int>[1, 2, 3, 4]));
+      // Newly published file is `atomic_doc (1).pdf` with exact verified payload:
+      expect(okDecision.record!.fileName, equals('atomic_doc (1).pdf'));
+      expect(await File(okDecision.record!.savedPath!).readAsBytes(), equals(payloadBytes));
+      // Staging directory holds zero leftover files:
+      final stagingDir = Directory('$recvDirPath${Platform.pathSeparator}.staging');
+      if (await stagingDir.exists()) {
+        expect(await stagingDir.list().toList(), isEmpty);
+      }
+    });
+
+    test('completed files whose names end in .part remain visible, exportable, and deletable across restarts', () async {
+      final cipher = AesGcmPayloadCipher();
+      final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_dotpart_');
+      addTearDown(() => tempRoot.delete(recursive: true));
+      final recvDir = '${tempRoot.path}/and_recv';
+
+      final (winSettings, andSettings) = await _createPairedDevices(cipher: cipher);
+      final receiverRouter = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          andSettings.copyWith(
+            httpPort: 0,
+            discoveryPort: 0,
+            routePreference: TransferRoutePreference.lanOnly,
+          ),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(defaultReceiveDirectory: recvDir),
+        autoStart: false,
+      );
+      final senderRouter = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          winSettings.copyWith(
+            httpPort: 0,
+            discoveryPort: 0,
+            routePreference: TransferRoutePreference.lanOnly,
+          ),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempRoot.path}/win_recv',
+        ),
+        autoStart: false,
+      );
+      addTearDown(senderRouter.dispose);
+
+      await receiverRouter.initialize(startNetwork: true);
+      await senderRouter.initialize(startNetwork: true);
+
+      final srcPartFile = File('${tempRoot.path}/archive_segment.part');
+      await srcPartFile.writeAsBytes(Uint8List.fromList(List<int>.generate(2048, (i) => i & 0xff)));
+
+      final sendRes = await senderRouter.sendFile(
+        srcPartFile,
+        target: PeerDevice(
+          deviceId: andSettings.deviceId,
+          deviceName: andSettings.deviceName,
+          platform: DevicePlatform.android,
+          lanAddress: '127.0.0.1',
+          lanPort: receiverRouter.lanBoundPort,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      expect(sendRes.deliveredCount, equals(1));
+      expect(receiverRouter.receivedFiles.map((f) => f.fileName), contains('archive_segment.part'));
+      receiverRouter.dispose();
+
+      // Restart router with empty history -> `archive_segment.part` MUST still appear:
+      final restartedBridge = NoopPlatformBridge(defaultReceiveDirectory: recvDir);
+      final restartedRouter = TransferRouter(
+        settingsStore: InMemorySettingsStore(andSettings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: restartedBridge,
+        autoStart: false,
+      );
+      addTearDown(restartedRouter.dispose);
+
+      await restartedRouter.initialize(startNetwork: false);
+      expect(restartedRouter.history, isEmpty);
+      expect(restartedRouter.receivedFiles.length, equals(1));
+      final diskEntry = restartedRouter.receivedFiles.single;
+      expect(diskEntry.fileName, equals('archive_segment.part'));
+
+      expect(await restartedRouter.exportOrRevealDiskFile(diskEntry), isTrue);
+      expect(await restartedRouter.deleteReceivedDiskFile(diskEntry), isTrue);
+      expect(restartedRouter.receivedFiles, isEmpty);
+    });
   });
+}
+
+class _InspectingReplayStore implements ReplayStore {
+  _InspectingReplayStore(this._inner, {required this.onBeforeCommit});
+
+  final InMemoryReplayStore _inner;
+  final Future<void> Function() onBeforeCommit;
+
+  @override
+  Future<bool> contains({
+    required String partitionKey,
+    required DateTime now,
+  }) =>
+      _inner.contains(partitionKey: partitionKey, now: now);
+
+  @override
+  Future<bool> checkAndRecord({
+    required String partitionKey,
+    required DateTime now,
+    required Duration retention,
+  }) async {
+    await onBeforeCommit();
+    return _inner.checkAndRecord(
+      partitionKey: partitionKey,
+      now: now,
+      retention: retention,
+    );
+  }
+
+  @override
+  Future<void> remove({required String partitionKey}) =>
+      _inner.remove(partitionKey: partitionKey);
 }
 
 class _SeededHistoryRouter extends TransferRouter {

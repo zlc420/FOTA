@@ -175,10 +175,7 @@ class MainActivity : FlutterActivity() {
             val items = rawDir.listFiles().orEmpty()
                 .mapNotNull { entry ->
                     val name = entry.name
-                    if (name.isNullOrEmpty() ||
-                        name.startsWith(".") ||
-                        name.endsWith(".part", ignoreCase = true)
-                    ) {
+                    if (name.isNullOrEmpty() || name.startsWith(".")) {
                         return@mapNotNull null
                     }
                     val canonical = runCatching { entry.canonicalFile }.getOrNull()

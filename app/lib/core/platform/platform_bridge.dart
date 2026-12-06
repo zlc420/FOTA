@@ -58,9 +58,7 @@ Future<List<ReceivedDiskFile>> scanReceivedDirectory(String dirPath) async {
     await for (final entity in dir.list(followLinks: false)) {
       if (entity is! File) continue;
       final name = _extractBaseName(entity.path);
-      if (name.isEmpty ||
-          name.startsWith('.') ||
-          name.toLowerCase().endsWith('.part')) {
+      if (name.isEmpty || name.startsWith('.')) {
         continue;
       }
       final entityType =
@@ -102,9 +100,7 @@ Future<bool> deleteFileInReceivedDirectory({
     if (!await dir.exists()) return false;
     final canonicalDir = await dir.resolveSymbolicLinks();
     final name = _extractBaseName(targetFilePath);
-    if (name.isEmpty ||
-        name.startsWith('.') ||
-        name.toLowerCase().endsWith('.part')) {
+    if (name.isEmpty || name.startsWith('.')) {
       return false;
     }
     final entityType =
@@ -266,9 +262,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       if (path is! String || path.trim().isEmpty) continue;
       final fileName =
           (name is String && name.trim().isNotEmpty) ? name : _extractBaseName(path);
-      if (fileName.isEmpty ||
-          fileName.startsWith('.') ||
-          fileName.toLowerCase().endsWith('.part')) {
+      if (fileName.isEmpty || fileName.startsWith('.')) {
         continue;
       }
       final sizeBytes = size is int ? size : (size is num ? size.toInt() : 0);

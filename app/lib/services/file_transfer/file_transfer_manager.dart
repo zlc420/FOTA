@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' as ffi;
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -674,68 +675,57 @@ class InboundFileCoordinator {
 
         if (isGenerationCurrent != null && !isGenerationCurrent()) {
           await _safeDelete(partFile);
-          return const InboundFileChunkDecision.rejected('stale generation pre-publish');
+          return const InboundFileChunkDecision.rejected('stale generation pre-commit');
+        }
+
+        final isFresh = await replayStore.checkAndRecord(
+          partitionKey: partitionKey,
+          now: now,
+          retention: _dedupRetention,
+        );
+        if (!isFresh) {
+          await _safeDelete(partFile);
+          return InboundFileChunkDecision.duplicate(
+            transferId: transferId,
+            senderId: senderId,
+            chunkIndex: chunkIndex,
+            totalChunks: totalChunks,
+            fileSha256: fileSha256,
+          );
+        }
+
+        if (isGenerationCurrent != null && !isGenerationCurrent()) {
+          await _safeDelete(partFile);
+          await replayStore.remove(partitionKey: partitionKey);
+          return const InboundFileChunkDecision.rejected(
+            'stale generation pre-publish',
+          );
         }
 
         await receiveDir.create(recursive: true);
-        final destFile = await _reserveExclusiveDestination(
-          receiveDir,
-          session.sanitizedFileName,
-        );
-
+        final File destFile;
         try {
-          if (session.totalBytes > 0) {
-            final sink = destFile.openWrite(mode: FileMode.writeOnly);
-            try {
-              await sink.addStream(partFile.openRead());
-              await sink.flush();
-            } finally {
-              await sink.close();
-            }
-          }
-
-          if (isGenerationCurrent != null && !isGenerationCurrent()) {
-            await _safeDelete(destFile);
-            await _safeDelete(partFile);
-            return const InboundFileChunkDecision.rejected(
-              'stale generation pre-commit',
-            );
-          }
-
-          final isFresh = await replayStore.checkAndRecord(
-            partitionKey: partitionKey,
-            now: now,
-            retention: _dedupRetention,
+          destFile = await _publishStagedFileAtomically(
+            partFile: partFile,
+            dir: receiveDir,
+            sanitizedName: session.sanitizedFileName,
           );
-          if (!isFresh) {
-            await _safeDelete(destFile);
-            await _safeDelete(partFile);
-            return InboundFileChunkDecision.duplicate(
-              transferId: transferId,
-              senderId: senderId,
-              chunkIndex: chunkIndex,
-              totalChunks: totalChunks,
-              fileSha256: fileSha256,
-            );
-          }
-
-          if (isGenerationCurrent != null && !isGenerationCurrent()) {
-            await _safeDelete(destFile);
-            await _safeDelete(partFile);
-            await replayStore.remove(partitionKey: partitionKey);
-            return const InboundFileChunkDecision.rejected(
-              'stale generation post-commit',
-            );
-          }
         } catch (_) {
-          await _safeDelete(destFile);
           await _safeDelete(partFile);
+          await replayStore.remove(partitionKey: partitionKey);
           return const InboundFileChunkDecision.rejected(
-            'failed to publish file or commit anti-replay state',
+            'failed to publish file atomically',
           );
         }
 
-        await _safeDelete(partFile);
+        if (isGenerationCurrent != null && !isGenerationCurrent()) {
+          await _safeDelete(destFile);
+          await _safeDelete(partFile);
+          await replayStore.remove(partitionKey: partitionKey);
+          return const InboundFileChunkDecision.rejected(
+            'stale generation post-publish',
+          );
+        }
 
         final savedFileName =
             destFile.uri.pathSegments.isNotEmpty
@@ -796,10 +786,11 @@ class InboundFileCoordinator {
     return '$boundedStem$suffix$ext';
   }
 
-  Future<File> _reserveExclusiveDestination(
-    Directory dir,
-    String sanitizedName,
-  ) async {
+  Future<File> _publishStagedFileAtomically({
+    required File partFile,
+    required Directory dir,
+    required String sanitizedName,
+  }) async {
     final lastDot = sanitizedName.lastIndexOf('.');
     final hasExt = lastDot > 0 && lastDot < sanitizedName.length - 1;
     final stem = hasExt ? sanitizedName.substring(0, lastDot) : sanitizedName;
@@ -812,28 +803,35 @@ class InboundFileCoordinator {
         suffix: suffix,
         ext: ext,
       );
-      final candidate =
-          File('${dir.path}${Platform.pathSeparator}$candidateName');
-      try {
-        await candidate.create(exclusive: true);
-        return candidate;
-      } on PathExistsException {
-        // File already exists; try next suffix without overwriting.
-      } on FileSystemException {
-        if (await candidate.exists()) {
-          continue;
-        }
-        rethrow;
+      final candidatePath = '${dir.path}${Platform.pathSeparator}$candidateName';
+      final published = await _AtomicFilePublisher.tryPublishNoOverwrite(
+        stagedFile: partFile,
+        targetPath: candidatePath,
+      );
+      if (published) {
+        return File(candidatePath);
       }
     }
-    final fallbackName = _buildBoundedCandidateName(
-      stem: stem,
-      suffix: '_${AppSettings.generateTransferId().substring(0, 8)}',
-      ext: ext,
+
+    for (var fallbackAttempt = 0; fallbackAttempt < 8; fallbackAttempt++) {
+      final fallbackName = _buildBoundedCandidateName(
+        stem: stem,
+        suffix: '_${AppSettings.generateTransferId().substring(0, 8)}',
+        ext: ext,
+      );
+      final fallbackPath = '${dir.path}${Platform.pathSeparator}$fallbackName';
+      final published = await _AtomicFilePublisher.tryPublishNoOverwrite(
+        stagedFile: partFile,
+        targetPath: fallbackPath,
+      );
+      if (published) {
+        return File(fallbackPath);
+      }
+    }
+    throw FileSystemException(
+      'Unable to allocate non-colliding destination path',
+      dir.path,
     );
-    final fallback = File('${dir.path}${Platform.pathSeparator}$fallbackName');
-    await fallback.create(exclusive: true);
-    return fallback;
   }
 
   Future<void> _evictExpiredSessions(DateTime now) async {
@@ -854,7 +852,7 @@ class InboundFileCoordinator {
   Future<void> _sweepOrphanPartFiles(Directory stagingDir) async {
     try {
       await for (final entity in stagingDir.list(followLinks: false)) {
-        if (entity is File && entity.path.endsWith('.part')) {
+        if (entity is File) {
           await _safeDelete(entity);
         }
       }
@@ -867,5 +865,210 @@ class InboundFileCoordinator {
         await file.delete();
       }
     } catch (_) {}
+  }
+}
+
+typedef _PosixMallocNative = ffi.Pointer<ffi.Uint8> Function(ffi.IntPtr);
+typedef _PosixMallocDart = ffi.Pointer<ffi.Uint8> Function(int);
+typedef _PosixFreeNative = ffi.Void Function(ffi.Pointer<ffi.Uint8>);
+typedef _PosixFreeDart = void Function(ffi.Pointer<ffi.Uint8>);
+typedef _PosixLinkNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Pointer<ffi.Uint8>,
+);
+typedef _PosixLinkDart = int Function(
+  ffi.Pointer<ffi.Uint8>,
+  ffi.Pointer<ffi.Uint8>,
+);
+
+typedef _WinLocalAllocNative = ffi.Pointer<ffi.Uint16> Function(
+  ffi.Uint32,
+  ffi.IntPtr,
+);
+typedef _WinLocalAllocDart = ffi.Pointer<ffi.Uint16> Function(int, int);
+typedef _WinLocalFreeNative = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<ffi.Uint16>,
+);
+typedef _WinLocalFreeDart = ffi.Pointer<ffi.Void> Function(
+  ffi.Pointer<ffi.Uint16>,
+);
+typedef _WinMoveFileExWNative = ffi.Int32 Function(
+  ffi.Pointer<ffi.Uint16>,
+  ffi.Pointer<ffi.Uint16>,
+  ffi.Uint32,
+);
+typedef _WinMoveFileExWDart = int Function(
+  ffi.Pointer<ffi.Uint16>,
+  ffi.Pointer<ffi.Uint16>,
+  int,
+);
+
+/// Publishes a completed `.staging` file into the destination directory
+/// atomically without ever creating an empty/partial visible file or
+/// overwriting an existing file (`link()` -> `EEXIST` on POSIX,
+/// `MoveFileExW(..., 0)` -> `ERROR_ALREADY_EXISTS` on Windows).
+class _AtomicFilePublisher {
+  _AtomicFilePublisher._();
+
+  static bool _posixInitialized = false;
+  static _PosixMallocDart? _posixMalloc;
+  static _PosixFreeDart? _posixFree;
+  static _PosixLinkDart? _posixLink;
+
+  static bool _winInitialized = false;
+  static _WinLocalAllocDart? _winLocalAlloc;
+  static _WinLocalFreeDart? _winLocalFree;
+  static _WinMoveFileExWDart? _winMoveFileExW;
+
+  static void _ensurePosixLoaded() {
+    if (_posixInitialized) return;
+    _posixInitialized = true;
+    try {
+      final lib = Platform.isAndroid
+          ? ffi.DynamicLibrary.open('libc.so')
+          : ffi.DynamicLibrary.process();
+      _posixMalloc = lib.lookupFunction<_PosixMallocNative, _PosixMallocDart>(
+        'malloc',
+      );
+      _posixFree = lib.lookupFunction<_PosixFreeNative, _PosixFreeDart>('free');
+      _posixLink = lib.lookupFunction<_PosixLinkNative, _PosixLinkDart>('link');
+    } catch (_) {
+      _posixMalloc = null;
+      _posixFree = null;
+      _posixLink = null;
+    }
+  }
+
+  static void _ensureWindowsLoaded() {
+    if (_winInitialized) return;
+    _winInitialized = true;
+    try {
+      final k32 = ffi.DynamicLibrary.open('kernel32.dll');
+      _winLocalAlloc =
+          k32.lookupFunction<_WinLocalAllocNative, _WinLocalAllocDart>(
+        'LocalAlloc',
+      );
+      _winLocalFree =
+          k32.lookupFunction<_WinLocalFreeNative, _WinLocalFreeDart>(
+        'LocalFree',
+      );
+      _winMoveFileExW =
+          k32.lookupFunction<_WinMoveFileExWNative, _WinMoveFileExWDart>(
+        'MoveFileExW',
+      );
+    } catch (_) {
+      _winLocalAlloc = null;
+      _winLocalFree = null;
+      _winMoveFileExW = null;
+    }
+  }
+
+  /// Returns `true` when [stagedFile] was atomically published to [targetPath]
+  /// (and [stagedFile] removed), or `false` if [targetPath] already exists.
+  static Future<bool> tryPublishNoOverwrite({
+    required File stagedFile,
+    required String targetPath,
+  }) async {
+    if (Platform.isWindows) {
+      _ensureWindowsLoaded();
+      final alloc = _winLocalAlloc;
+      final free = _winLocalFree;
+      final moveEx = _winMoveFileExW;
+      if (alloc != null && free != null && moveEx != null) {
+        final pSrc = _allocUtf16(stagedFile.path, alloc);
+        ffi.Pointer<ffi.Uint16> pDst = ffi.nullptr;
+        try {
+          pDst = _allocUtf16(targetPath, alloc);
+          // dwFlags = 0 (no MOVEFILE_REPLACE_EXISTING): atomic NTFS rename that
+          // fails without overwriting when targetPath already exists.
+          if (moveEx(pSrc, pDst, 0) != 0) {
+            return true;
+          }
+          if (await FileSystemEntity.type(targetPath, followLinks: false) !=
+              FileSystemEntityType.notFound) {
+            return false;
+          }
+          // Retry once in case targetPath was transiently created and removed:
+          if (moveEx(pSrc, pDst, 0) != 0) {
+            return true;
+          }
+          if (await FileSystemEntity.type(targetPath, followLinks: false) !=
+              FileSystemEntityType.notFound) {
+            return false;
+          }
+          throw FileSystemException('MoveFileExW failed', targetPath);
+        } finally {
+          if (pDst != ffi.nullptr) free(pDst);
+          free(pSrc);
+        }
+      }
+    } else if (Platform.isLinux || Platform.isAndroid || Platform.isMacOS) {
+      _ensurePosixLoaded();
+      final mallocFn = _posixMalloc;
+      final freeFn = _posixFree;
+      final linkFn = _posixLink;
+      if (mallocFn != null && freeFn != null && linkFn != null) {
+        final pSrc = _allocUtf8(stagedFile.path, mallocFn);
+        ffi.Pointer<ffi.Uint8> pDst = ffi.nullptr;
+        var linked = false;
+        try {
+          pDst = _allocUtf8(targetPath, mallocFn);
+          linked = linkFn(pSrc, pDst) == 0;
+        } finally {
+          if (pDst != ffi.nullptr) freeFn(pDst);
+          freeFn(pSrc);
+        }
+        if (linked) {
+          try {
+            if (await stagedFile.exists()) {
+              await stagedFile.delete();
+            }
+          } catch (_) {}
+          return true;
+        }
+        if (await FileSystemEntity.type(targetPath, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          return false;
+        }
+      }
+    }
+
+    // Fallback for filesystems that do not support hardlinks (e.g. FAT/exFAT):
+    if (await FileSystemEntity.type(targetPath, followLinks: false) !=
+        FileSystemEntityType.notFound) {
+      return false;
+    }
+    await stagedFile.rename(targetPath);
+    return true;
+  }
+
+  static ffi.Pointer<ffi.Uint8> _allocUtf8(
+    String s,
+    _PosixMallocDart mallocFn,
+  ) {
+    final bytes = utf8.encode(s);
+    final ptr = mallocFn(bytes.length + 1);
+    if (ptr == ffi.nullptr) {
+      throw const FileSystemException('Native malloc failed');
+    }
+    final buf = ptr.asTypedList(bytes.length + 1);
+    buf.setRange(0, bytes.length, bytes);
+    buf[bytes.length] = 0;
+    return ptr;
+  }
+
+  static ffi.Pointer<ffi.Uint16> _allocUtf16(
+    String s,
+    _WinLocalAllocDart allocFn,
+  ) {
+    final units = s.codeUnits;
+    final ptr = allocFn(0, (units.length + 1) * 2);
+    if (ptr == ffi.nullptr) {
+      throw const FileSystemException('Native LocalAlloc failed');
+    }
+    final buf = ptr.asTypedList(units.length + 1);
+    buf.setRange(0, units.length, units);
+    buf[units.length] = 0;
+    return ptr;
   }
 }
