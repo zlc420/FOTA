@@ -16,8 +16,10 @@ import 'package:fota_app/services/cloud_relay/cloud_relay_service.dart';
 import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
 import 'package:fota_app/services/router/inbound_guard.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
+import 'package:fota_app/ui/pages/history_page.dart';
 import 'package:fota_app/ui/pages/settings_page.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 Future<(AppSettings, AppSettings)> _createPairedDevices({
   required PayloadCipher cipher,
@@ -685,6 +687,532 @@ void main() {
       expect(find.text('启用全局剪贴板快传快捷键 (Ctrl+Alt+S)'), findsOneWidget);
     });
   });
+
+  group('PR #3 Codex Review Regressions', () {
+    test('saving non-network settings keeps CloudRelayService & LanTransferService synchronized for subsequent text and file transfers', () async {
+      final cipher = AesGcmPayloadCipher();
+      final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_sync_');
+      addTearDown(() => tempRoot.delete(recursive: true));
+
+      final relaySrv = await HttpServer.bind('127.0.0.1', 0);
+      addTearDown(() => relaySrv.close(force: true));
+      final clients = <String, WebSocket>{};
+      final profiles = <String, Map<String, dynamic>>{};
+
+      relaySrv.listen((req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        String? authedId;
+        ws.listen((raw) {
+          final map = jsonDecode(raw as String) as Map<String, dynamic>;
+          if (map['type'] == 'auth') {
+            authedId = map['deviceId'] as String;
+            clients[authedId!] = ws;
+            profiles[authedId!] = {
+              'deviceId': authedId,
+              'deviceName': map['deviceName'],
+              'platform': map['platform'],
+            };
+            for (final c in clients.values) {
+              c.add(jsonEncode({
+                'type': 'peers',
+                'protocolVersion': 2,
+                'peers': profiles.values.toList(),
+              }));
+            }
+          } else if (map['type'] == 'relay' && authedId != null) {
+            final targetId = map['targetDeviceId'] as String;
+            clients[targetId]?.add(jsonEncode({
+              'type': 'relay',
+              'protocolVersion': 2,
+              'roomId': map['roomId'],
+              'fromDeviceId': authedId,
+              'targetDeviceId': targetId,
+              'payload': map['payload'],
+            }));
+          }
+        });
+      });
+
+      final (winSettings, andSettings) = await _createPairedDevices(
+        cipher: cipher,
+        relayUrl: 'ws://127.0.0.1:${relaySrv.port}/ws',
+      );
+
+      final winRouter = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          winSettings.copyWith(routePreference: TransferRoutePreference.cloudOnly),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempRoot.path}/win_recv',
+        ),
+        autoStart: false,
+      );
+      final andRouter = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          andSettings.copyWith(routePreference: TransferRoutePreference.cloudOnly),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempRoot.path}/and_recv',
+        ),
+        autoStart: false,
+      );
+      addTearDown(winRouter.dispose);
+      addTearDown(andRouter.dispose);
+
+      await winRouter.initialize(startNetwork: true);
+      await andRouter.initialize(startNetwork: true);
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(andRouter.peers.length, equals(1));
+
+      // Save non-network settings (skips network restart!) on BOTH routers:
+      await winRouter.updateSettings(
+        winRouter.settings.copyWith(
+          autoCopyIncomingText: false,
+          minimizeToTray: false,
+        ),
+      );
+      await andRouter.updateSettings(
+        andRouter.settings.copyWith(
+          autoCopyIncomingText: false,
+          enableGlobalHotkey: false,
+        ),
+      );
+
+      // Cloud text + file sends MUST still succeed without dropping ACKs or frames!
+      final textRes = await andRouter.sendText('Post-save cloud text');
+      expect(textRes.deliveredCount, equals(1));
+      expect(winRouter.history.first.content, equals('Post-save cloud text'));
+
+      final sampleFile = File('${tempRoot.path}/post_save.bin')
+        ..writeAsBytesSync(_deterministicBytes(48 * 1024, seed: 55), flush: true);
+      final fileRes = await andRouter.sendFile(sampleFile);
+      expect(fileRes.deliveredCount, equals(1));
+      expect(winRouter.history.first.kind, equals(TransferKind.file));
+    });
+
+    test('PrefsReplayStore serializes concurrent text and file replay commits without losing either entry', () async {
+      SharedPreferences.setMockInitialValues({});
+      final realPrefs = await SharedPreferences.getInstance();
+      final sharedReplay = PrefsReplayStore(
+        prefsProvider: () async {
+          await Future<void>.delayed(const Duration(milliseconds: 5));
+          return realPrefs;
+        },
+      );
+
+      final cipher = AesGcmPayloadCipher();
+      final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_race_');
+      addTearDown(() => tempRoot.delete(recursive: true));
+      final (winSettings, andSettings) = await _createPairedDevices(cipher: cipher);
+
+      final textGuard = InboundTransferGuard(
+        cipher: cipher,
+        replayStore: sharedReplay,
+      );
+      final fileCoord = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: sharedReplay,
+        receiveDirectoryProvider: () async => '${tempRoot.path}/recv',
+      );
+
+      final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+      final textMeta = TransferAuthMetadata(
+        protocolVersion: 2,
+        roomId: winSettings.roomId,
+        senderId: andSettings.deviceId,
+        recipientId: winSettings.deviceId,
+        transferId: 'tx-concurrent-text-01',
+        kind: 'text',
+        sentAtMs: nowMs,
+      );
+      final textEnv = await cipher.encryptText(
+        plaintext: 'concurrent text',
+        pairKey: andSettings.pairKey,
+        metadata: textMeta,
+      );
+      final textSig = await cipher.signTransfer(
+        signingSeed: andSettings.deviceSigningSeed,
+        metadata: textMeta,
+        envelope: textEnv,
+      );
+      final textMsg = {
+        'protocolVersion': 2,
+        'id': 'tx-concurrent-text-01',
+        'roomId': winSettings.roomId,
+        'senderId': andSettings.deviceId,
+        'recipientId': winSettings.deviceId,
+        'kind': 'text',
+        'sentAtMs': nowMs,
+        'senderSignature': textSig,
+        'envelope': textEnv.toJson(),
+      };
+
+      final fileClear = Uint8List.fromList([9, 8, 7, 6]);
+      final fileSha =
+          await cipher.computeStreamSha256(Stream.value(fileClear));
+      final fileMeta = FileChunkAuthMetadata(
+        protocolVersion: 2,
+        roomId: winSettings.roomId,
+        senderId: andSettings.deviceId,
+        recipientId: winSettings.deviceId,
+        transferId: 'tx-concurrent-file-02',
+        fileName: 'tiny.bin',
+        mimeType: 'application/octet-stream',
+        totalBytes: fileClear.length,
+        totalChunks: 1,
+        fileSha256: fileSha,
+        chunkIndex: 0,
+        chunkPlainBytes: fileClear.length,
+        sentAtMs: nowMs,
+      );
+      final fileEnv = await cipher.encryptFileChunk(
+        clearBytes: fileClear,
+        pairKey: andSettings.pairKey,
+        metadata: fileMeta,
+      );
+      final fileSig = await cipher.signFileChunk(
+        signingSeed: andSettings.deviceSigningSeed,
+        metadata: fileMeta,
+        envelope: fileEnv,
+      );
+      final fileMsg = {
+        'protocolVersion': 2,
+        'id': 'tx-concurrent-file-02',
+        'roomId': winSettings.roomId,
+        'senderId': andSettings.deviceId,
+        'recipientId': winSettings.deviceId,
+        'kind': 'file',
+        'fileName': 'tiny.bin',
+        'mimeType': 'application/octet-stream',
+        'totalBytes': fileClear.length,
+        'totalChunks': 1,
+        'fileSha256': fileSha,
+        'chunkIndex': 0,
+        'chunkPlainBytes': fileClear.length,
+        'sentAtMs': nowMs,
+        'senderSignature': fileSig,
+        'envelope': fileEnv.toJson(),
+      };
+
+      final results = await Future.wait([
+        textGuard.verifyAndAccept(
+          message: textMsg,
+          settings: winSettings,
+          channel: TransportChannel.lan,
+        ),
+        fileCoord.verifyAndAcceptChunk(
+          message: fileMsg,
+          settings: winSettings,
+          channel: TransportChannel.lan,
+        ),
+      ]);
+      expect((results[0] as InboundDecision).status, equals(InboundStatus.accepted));
+      expect(
+        (results[1] as InboundFileChunkDecision).status,
+        equals(InboundFileChunkStatus.completed),
+      );
+
+      // Replaying BOTH on a brand-new PrefsReplayStore reading from disk MUST return duplicate!
+      final reloadedReplay = PrefsReplayStore(prefsProvider: () async => realPrefs);
+      final textGuard2 = InboundTransferGuard(
+        cipher: cipher,
+        replayStore: reloadedReplay,
+      );
+      final fileCoord2 = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: reloadedReplay,
+        receiveDirectoryProvider: () async => '${tempRoot.path}/recv',
+      );
+      expect(
+        (await textGuard2.verifyAndAccept(
+          message: textMsg,
+          settings: winSettings,
+          channel: TransportChannel.lan,
+        ))
+            .status,
+        equals(InboundStatus.duplicate),
+      );
+      expect(
+        (await fileCoord2.verifyAndAcceptChunk(
+          message: fileMsg,
+          settings: winSettings,
+          channel: TransportChannel.lan,
+        ))
+            .status,
+        equals(InboundFileChunkStatus.duplicate),
+      );
+    });
+
+    test('max-length 255-byte UTF-8 filename collision suffix stays within filesystem bounds, and post-commit generation flip rolls back file & replay', () async {
+      final cipher = AesGcmPayloadCipher();
+      final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_bounds_');
+      addTearDown(() => tempRoot.delete(recursive: true));
+      final recvDir = Directory('${tempRoot.path}/recv')..createSync();
+
+      final (winSettings, andSettings) = await _createPairedDevices(cipher: cipher);
+
+      // 1. 85 Chinese chars + '.pdf' -> sanitized to 253 UTF-8 bytes; receiving a 2nd file
+      //    with the exact same name MUST truncate stem so ' (1).pdf' stays <= 255 UTF-8 bytes!
+      final longRawName = '${'中' * 90}.pdf';
+      final sanitized = FilePathSafety.sanitizeFileName(longRawName);
+      expect(utf8.encode(sanitized).length, lessThanOrEqualTo(255));
+      expect(utf8.encode(sanitized).length, greaterThan(251));
+
+      final coord = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: InMemoryReplayStore(),
+        receiveDirectoryProvider: () async => recvDir.path,
+      );
+
+      Future<InboundFileChunkDecision> sendOneChunkFile(String txId) async {
+        final bytes = Uint8List.fromList(utf8.encode('payload-$txId'));
+        final sha = await cipher.computeStreamSha256(Stream.value(bytes));
+        final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+        final meta = FileChunkAuthMetadata(
+          protocolVersion: 2,
+          roomId: winSettings.roomId,
+          senderId: andSettings.deviceId,
+          recipientId: winSettings.deviceId,
+          transferId: txId,
+          fileName: sanitized,
+          mimeType: 'application/pdf',
+          totalBytes: bytes.length,
+          totalChunks: 1,
+          fileSha256: sha,
+          chunkIndex: 0,
+          chunkPlainBytes: bytes.length,
+          sentAtMs: nowMs,
+        );
+        final env = await cipher.encryptFileChunk(
+          clearBytes: bytes,
+          pairKey: andSettings.pairKey,
+          metadata: meta,
+        );
+        final sig = await cipher.signFileChunk(
+          signingSeed: andSettings.deviceSigningSeed,
+          metadata: meta,
+          envelope: env,
+        );
+        return coord.verifyAndAcceptChunk(
+          message: {
+            'protocolVersion': 2,
+            'id': txId,
+            'roomId': winSettings.roomId,
+            'senderId': andSettings.deviceId,
+            'recipientId': winSettings.deviceId,
+            'kind': 'file',
+            'fileName': sanitized,
+            'mimeType': 'application/pdf',
+            'totalBytes': bytes.length,
+            'totalChunks': 1,
+            'fileSha256': sha,
+            'chunkIndex': 0,
+            'chunkPlainBytes': bytes.length,
+            'sentAtMs': nowMs,
+            'senderSignature': sig,
+            'envelope': env.toJson(),
+          },
+          settings: winSettings,
+          channel: TransportChannel.lan,
+        );
+      }
+
+      final d1 = await sendOneChunkFile('tx-utf8-max-001');
+      final d2 = await sendOneChunkFile('tx-utf8-max-002');
+      expect(d1.status, equals(InboundFileChunkStatus.completed));
+      expect(d2.status, equals(InboundFileChunkStatus.completed));
+      expect(d2.record!.fileName!.endsWith(' (1).pdf'), isTrue);
+      expect(utf8.encode(d2.record!.fileName!).length, lessThanOrEqualTo(255));
+
+      // 2. Post-commit generation flip rolls back BOTH destFile AND replayStore entry!
+      var genCurrent = true;
+      final innerReplay = InMemoryReplayStore();
+      final flippingReplay = _GenerationFlippingReplayStore(
+        innerReplay,
+        onCommitted: () => genCurrent = false,
+      );
+      final rollbackDir = Directory('${tempRoot.path}/rollback_recv')..createSync();
+      final rollbackCoord = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: flippingReplay,
+        receiveDirectoryProvider: () async => rollbackDir.path,
+      );
+
+      final rbBytes = Uint8List.fromList([1, 2, 3, 4]);
+      final rbSha = await cipher.computeStreamSha256(Stream.value(rbBytes));
+      final rbNow = DateTime.now().toUtc().millisecondsSinceEpoch;
+      final rbMeta = FileChunkAuthMetadata(
+        protocolVersion: 2,
+        roomId: winSettings.roomId,
+        senderId: andSettings.deviceId,
+        recipientId: winSettings.deviceId,
+        transferId: 'tx-gen-flip-003',
+        fileName: 'stale.txt',
+        mimeType: 'text/plain',
+        totalBytes: rbBytes.length,
+        totalChunks: 1,
+        fileSha256: rbSha,
+        chunkIndex: 0,
+        chunkPlainBytes: rbBytes.length,
+        sentAtMs: rbNow,
+      );
+      final rbEnv = await cipher.encryptFileChunk(
+        clearBytes: rbBytes,
+        pairKey: andSettings.pairKey,
+        metadata: rbMeta,
+      );
+      final rbSig = await cipher.signFileChunk(
+        signingSeed: andSettings.deviceSigningSeed,
+        metadata: rbMeta,
+        envelope: rbEnv,
+      );
+      final rbDecision = await rollbackCoord.verifyAndAcceptChunk(
+        message: {
+          'protocolVersion': 2,
+          'id': 'tx-gen-flip-003',
+          'roomId': winSettings.roomId,
+          'senderId': andSettings.deviceId,
+          'recipientId': winSettings.deviceId,
+          'kind': 'file',
+          'fileName': 'stale.txt',
+          'mimeType': 'text/plain',
+          'totalBytes': rbBytes.length,
+          'totalChunks': 1,
+          'fileSha256': rbSha,
+          'chunkIndex': 0,
+          'chunkPlainBytes': rbBytes.length,
+          'sentAtMs': rbNow,
+          'senderSignature': rbSig,
+          'envelope': rbEnv.toJson(),
+        },
+        settings: winSettings,
+        channel: TransportChannel.lan,
+        isGenerationCurrent: () => genCurrent,
+      );
+
+      expect(rbDecision.status, equals(InboundFileChunkStatus.rejected));
+      expect(File('${rollbackDir.path}/stale.txt').existsSync(), isFalse);
+      expect(innerReplay.debugEntries, isEmpty);
+    });
+
+    testWidgets('HistoryPage exposes export/reveal button for received files and invokes PlatformBridge', (tester) async {
+      String? exportedPath;
+      String? exportedName;
+      const channel = MethodChannel(MethodChannelPlatformBridge.channelName);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'exportReceivedFile') {
+          final args = call.arguments as Map;
+          exportedPath = args['sourcePath'] as String?;
+          exportedName = args['suggestedName'] as String?;
+          return true;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      final bridge = MethodChannelPlatformBridge(
+        channel: channel,
+        isAndroidOverride: true,
+        isWindowsOverride: false,
+      );
+      addTearDown(bridge.dispose);
+
+      final router = _SeededHistoryRouter(
+        platformBridge: bridge,
+        seededHistory: [
+          TransferRecord(
+            id: 'tx-recv-file-ui-01',
+            direction: TransferDirection.received,
+            kind: TransferKind.file,
+            channel: TransportChannel.lan,
+            peerName: 'Windows P2',
+            content: 'scan_doc.pdf (12.0 KB)',
+            createdAt: DateTime.utc(2026, 12, 5),
+            fileName: 'scan_doc.pdf',
+            fileSize: 12288,
+            mimeType: 'application/pdf',
+            savedPath: '/data/user/0/com.fota.fota_app/no_backup/received_files/scan_doc.pdf',
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: HistoryPage(router: router)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final exportBtn = find.byIcon(Icons.save_alt);
+      expect(exportBtn, findsOneWidget);
+      await tester.tap(exportBtn);
+      await tester.pumpAndSettle();
+
+      expect(
+        exportedPath,
+        equals('/data/user/0/com.fota.fota_app/no_backup/received_files/scan_doc.pdf'),
+      );
+      expect(exportedName, equals('scan_doc.pdf'));
+      expect(find.text('已导出或打开已接收文件'), findsOneWidget);
+    });
+  });
+}
+
+class _SeededHistoryRouter extends TransferRouter {
+  _SeededHistoryRouter({
+    required PlatformBridge platformBridge,
+    required this.seededHistory,
+  }) : super(
+          settingsStore: InMemorySettingsStore(),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: platformBridge,
+          autoStart: false,
+        );
+
+  final List<TransferRecord> seededHistory;
+
+  @override
+  List<TransferRecord> get history => List.unmodifiable(seededHistory);
+}
+
+class _GenerationFlippingReplayStore implements ReplayStore {
+  _GenerationFlippingReplayStore(this._inner, {required this.onCommitted});
+
+  final InMemoryReplayStore _inner;
+  final void Function() onCommitted;
+
+  @override
+  Future<bool> contains({
+    required String partitionKey,
+    required DateTime now,
+  }) =>
+      _inner.contains(partitionKey: partitionKey, now: now);
+
+  @override
+  Future<bool> checkAndRecord({
+    required String partitionKey,
+    required DateTime now,
+    required Duration retention,
+  }) async {
+    final ok = await _inner.checkAndRecord(
+      partitionKey: partitionKey,
+      now: now,
+      retention: retention,
+    );
+    onCommitted();
+    return ok;
+  }
+
+  @override
+  Future<void> remove({required String partitionKey}) =>
+      _inner.remove(partitionKey: partitionKey);
 }
 
 class _ControllableFileSendRouter extends TransferRouter {

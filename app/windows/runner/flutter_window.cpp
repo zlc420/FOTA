@@ -29,6 +29,26 @@ constexpr UINT_PTR kMenuQuickSendId = 2002;
 constexpr UINT_PTR kMenuQuitId = 2003;
 constexpr int64_t kMaxFileBytes = 20LL * 1024LL * 1024LL;  // 20 MiB
 
+std::wstring Utf16FromUtf8(const std::string& utf8) {
+  if (utf8.empty()) {
+    return std::wstring();
+  }
+  int target_len = ::MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+      static_cast<int>(utf8.size()), nullptr, 0);
+  if (target_len <= 0) {
+    return std::wstring();
+  }
+  std::wstring out(static_cast<size_t>(target_len), L'\0');
+  int converted = ::MultiByteToWideChar(
+      CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+      static_cast<int>(utf8.size()), out.data(), target_len);
+  if (converted <= 0) {
+    return std::wstring();
+  }
+  return out;
+}
+
 std::string ResolveDefaultReceiveDirUtf8() {
   PWSTR downloads_raw = nullptr;
   HRESULT hr = ::SHGetKnownFolderPath(FOLDERID_Downloads, KF_FLAG_DEFAULT,
@@ -76,6 +96,11 @@ bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
   }
+
+  // Note: Win32Window::Create() invokes Destroy() -> OnDestroy() before OnCreate(),
+  // so we must allocate a fresh live BridgeSharedState here for the new window.
+  bridge_state_ = std::make_shared<BridgeSharedState>();
+  is_quitting_ = false;
 
   RECT frame = GetClientArea();
 
@@ -141,6 +166,46 @@ void FlutterWindow::SetupPlatformChannel() {
           } else {
             result->Success(flutter::EncodableValue(dir));
           }
+          return;
+        }
+
+        if (method == "exportReceivedFile") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args == nullptr) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          auto path_it = args->find(flutter::EncodableValue("sourcePath"));
+          if (path_it == args->end()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          const auto* utf8_path = std::get_if<std::string>(&path_it->second);
+          if (utf8_path == nullptr || utf8_path->empty()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          std::wstring wide_path = Utf16FromUtf8(*utf8_path);
+          if (wide_path.empty()) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          WIN32_FILE_ATTRIBUTE_DATA attr = {};
+          if (!::GetFileAttributesExW(wide_path.c_str(), GetFileExInfoStandard,
+                                      &attr) ||
+              (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(wide_path.c_str());
+          if (pidl == nullptr) {
+            result->Success(flutter::EncodableValue(false));
+            return;
+          }
+          HRESULT hr = ::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0);
+          ::ILFree(pidl);
+          result->Success(flutter::EncodableValue(SUCCEEDED(hr)));
           return;
         }
 

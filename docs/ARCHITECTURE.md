@@ -43,6 +43,7 @@ FOTA 是一款跨平台**隔空传送（剪贴板同步 + 文字快传，Phase 2
   - 使用独立 HKDF 子密钥 `fota-v2-file-chunk-key` 对每片 `256 KiB` 数据做 AES-256-GCM 封装与 Ed25519 签名，绑定整文件 `fileSha256`、`totalBytes`、`totalChunks` 与 `chunkIndex`。
   - 接收端在 `.staging/*.part` 限额暂存（最多 `4` 并发会话，`3 min` 超时自动清扫），全部收齐并通过流式 SHA-256 校验后，以 `O_EXCL` / `CREATE_NEW` 排他创建目标文件（重名自动追加 `(1)` 后缀，绝不覆盖现有文件），落盘成功后再提交防重放记录。
   - 若 LAN 直传在途中某分片中断，`TransferRouter` 复用同一 `transferId` 自动切至云端中转，接收端识别已落盘前缀分片并无缝续传剩余分片。
+  - **已收文件安全导出与定位**：Android 端默认落盘于免备份沙盒 `noBackupFilesDir/received_files`，并在历史记录页提供一键 SAF 另存为导出（`ACTION_CREATE_DOCUMENT`，严格校验源文件规范路径与目标 `ContentProvider` UID）；Windows 端默认落盘于 `Downloads\FOTA` 并支持一键调用 `SHOpenFolderAndSelectItems` 在资源管理器中高亮定位。
 - **Windows 原生系统托盘与全局热键（`flutter_window.cpp`）**：
   - 基于原生 Win32 `Shell_NotifyIconW`（监听 `TaskbarCreated` 自动重建图标）提供托盘菜单（「打开主界面」、「一键发送剪贴板」、「退出 FOTA」），支持拦截 `WM_CLOSE` 最小化到托盘且不影响系统关机注销（`WM_QUERYENDSESSION`）。
   - 基于 `RegisterHotKey` 按用户配置注册 `Ctrl+Alt+S` 全局快捷键，后台一键加密发送当前剪贴板文本。

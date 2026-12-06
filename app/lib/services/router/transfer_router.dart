@@ -186,6 +186,18 @@ class TransferRouter extends ChangeNotifier {
   /// Opens the native OS file picker (Android `ACTION_OPEN_DOCUMENT` / Windows `GetOpenFileNameW`).
   Future<SharedFileAttachment?> pickFile() => _platformBridge.pickFile();
 
+  /// Exports an app-private received file via Android SAF (`ACTION_CREATE_DOCUMENT`)
+  /// or reveals it in Windows Explorer so users can directly open/save received files.
+  Future<bool> exportOrRevealReceivedFile(TransferRecord record) async {
+    final savedPath = record.savedPath;
+    if (savedPath == null || savedPath.trim().isEmpty) return false;
+    return _platformBridge.exportOrRevealReceivedFile(
+      sourcePath: savedPath,
+      suggestedName: record.fileName ?? 'received_file',
+      mimeType: record.mimeType ?? 'application/octet-stream',
+    );
+  }
+
   Future<void> _handleQuickSendHotkey() async {
     if (_disposed || _hotkeySendInFlight || !_settings.enableGlobalHotkey) {
       return;
@@ -388,9 +400,19 @@ class TransferRouter extends ChangeNotifier {
         enableGlobalHotkey: updated.enableGlobalHotkey,
       );
     }
-    notifyListeners();
     if (restartNetwork && networkConfigChanged) {
+      notifyListeners();
       await startServices();
+    } else {
+      _lanTransfer.syncSettingsSnapshot(
+        updated,
+        expectedGeneration: _pairingGeneration,
+      );
+      _cloudRelay.syncSettingsSnapshot(
+        updated,
+        expectedGeneration: _pairingGeneration,
+      );
+      notifyListeners();
     }
   }
 

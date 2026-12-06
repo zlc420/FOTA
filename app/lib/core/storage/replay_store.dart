@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
@@ -30,6 +31,8 @@ abstract class ReplayStore {
     required DateTime now,
     required Duration retention,
   });
+
+  Future<void> remove({required String partitionKey});
 }
 
 class PrefsReplayStore implements ReplayStore {
@@ -44,6 +47,19 @@ class PrefsReplayStore implements ReplayStore {
   static const _kReplayKey = 'fota.v2.replayMetadata';
 
   Map<String, int>? _cache;
+  Future<void> _opLock = Future<void>.value();
+
+  Future<T> _runExclusive<T>(Future<T> Function() action) {
+    final completer = Completer<T>();
+    _opLock = _opLock.then((_) async {
+      try {
+        completer.complete(await action());
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
 
   Future<Map<String, int>> _ensureLoaded(SharedPreferences prefs) async {
     if (_cache != null) return _cache!;
@@ -73,53 +89,69 @@ class PrefsReplayStore implements ReplayStore {
   Future<bool> contains({
     required String partitionKey,
     required DateTime now,
-  }) async {
-    final prefs = await _prefsProvider();
-    final current = await _ensureLoaded(prefs);
-    final nowMs = now.toUtc().millisecondsSinceEpoch;
-    final expMs = current[partitionKey];
-    return expMs != null && expMs > nowMs;
-  }
+  }) =>
+      _runExclusive(() async {
+        final prefs = await _prefsProvider();
+        final current = await _ensureLoaded(prefs);
+        final nowMs = now.toUtc().millisecondsSinceEpoch;
+        final expMs = current[partitionKey];
+        return expMs != null && expMs > nowMs;
+      });
 
   @override
   Future<bool> checkAndRecord({
     required String partitionKey,
     required DateTime now,
     required Duration retention,
-  }) async {
-    final prefs = await _prefsProvider();
-    final current = await _ensureLoaded(prefs);
-    final nowMs = now.toUtc().millisecondsSinceEpoch;
+  }) =>
+      _runExclusive(() async {
+        final prefs = await _prefsProvider();
+        final current = await _ensureLoaded(prefs);
+        final nowMs = now.toUtc().millisecondsSinceEpoch;
 
-    // Build candidate map on a copy so exceptions/failures never leave tentative entries in `_cache`.
-    final nextMap = <String, int>{};
-    current.forEach((key, expMs) {
-      if (expMs > nowMs) {
-        nextMap[key] = expMs;
-      }
-    });
+        // Build candidate map on a copy so exceptions/failures never leave tentative entries in `_cache`.
+        final nextMap = <String, int>{};
+        current.forEach((key, expMs) {
+          if (expMs > nowMs) {
+            nextMap[key] = expMs;
+          }
+        });
 
-    final existingExp = nextMap[partitionKey];
-    if (existingExp != null && existingExp > nowMs) {
-      _cache = nextMap;
-      return false; // Duplicate within retention window
-    }
+        final existingExp = nextMap[partitionKey];
+        if (existingExp != null && existingExp > nowMs) {
+          _cache = nextMap;
+          return false; // Duplicate within retention window
+        }
 
-    if (nextMap.length >= maxEntries) {
-      throw const ReplayCapacityExceededException();
-    }
+        if (nextMap.length >= maxEntries) {
+          throw const ReplayCapacityExceededException();
+        }
 
-    nextMap[partitionKey] = now.toUtc().add(retention).millisecondsSinceEpoch;
+        nextMap[partitionKey] =
+            now.toUtc().add(retention).millisecondsSinceEpoch;
 
-    final ok = await prefs.setString(_kReplayKey, jsonEncode(nextMap));
-    if (!ok) {
-      throw StateError('Failed to persist anti-replay state');
-    }
+        final ok = await prefs.setString(_kReplayKey, jsonEncode(nextMap));
+        if (!ok) {
+          throw StateError('Failed to persist anti-replay state');
+        }
 
-    // Publish in-memory cache update ONLY after persistence succeeds.
-    _cache = nextMap;
-    return true;
-  }
+        // Publish in-memory cache update ONLY after persistence succeeds.
+        _cache = nextMap;
+        return true;
+      });
+
+  @override
+  Future<void> remove({required String partitionKey}) =>
+      _runExclusive(() async {
+        final prefs = await _prefsProvider();
+        final current = await _ensureLoaded(prefs);
+        if (!current.containsKey(partitionKey)) return;
+        final nextMap = Map<String, int>.from(current)..remove(partitionKey);
+        final ok = await prefs.setString(_kReplayKey, jsonEncode(nextMap));
+        if (ok) {
+          _cache = nextMap;
+        }
+      });
 }
 
 class InMemoryReplayStore implements ReplayStore {
@@ -160,5 +192,10 @@ class InMemoryReplayStore implements ReplayStore {
 
     _entries[partitionKey] = now.toUtc().add(retention).millisecondsSinceEpoch;
     return true;
+  }
+
+  @override
+  Future<void> remove({required String partitionKey}) async {
+    _entries.remove(partitionKey);
   }
 }

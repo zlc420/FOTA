@@ -718,6 +718,15 @@ class InboundFileCoordinator {
               fileSha256: fileSha256,
             );
           }
+
+          if (isGenerationCurrent != null && !isGenerationCurrent()) {
+            await _safeDelete(destFile);
+            await _safeDelete(partFile);
+            await replayStore.remove(partitionKey: partitionKey);
+            return const InboundFileChunkDecision.rejected(
+              'stale generation post-commit',
+            );
+          }
         } catch (_) {
           await _safeDelete(destFile);
           await _safeDelete(partFile);
@@ -728,6 +737,10 @@ class InboundFileCoordinator {
 
         await _safeDelete(partFile);
 
+        final savedFileName =
+            destFile.uri.pathSegments.isNotEmpty
+                ? destFile.uri.pathSegments.last
+                : session.sanitizedFileName;
         final record = TransferRecord(
           id: transferId,
           direction: TransferDirection.received,
@@ -735,9 +748,9 @@ class InboundFileCoordinator {
           channel: channel,
           peerName: trustedPeer.displayName,
           content:
-              '${session.sanitizedFileName} (${SharedFileAttachment.formatBytes(session.totalBytes)})',
+              '$savedFileName (${SharedFileAttachment.formatBytes(session.totalBytes)})',
           createdAt: now,
-          fileName: session.sanitizedFileName,
+          fileName: savedFileName,
           fileSize: session.totalBytes,
           mimeType: session.mimeType,
           savedPath: destFile.path,
@@ -758,6 +771,31 @@ class InboundFileCoordinator {
     });
   }
 
+  String _buildBoundedCandidateName({
+    required String stem,
+    required String suffix,
+    required String ext,
+  }) {
+    final maxStemRunes =
+        (ProtocolConstants.maxFileNameRunes - suffix.runes.length - ext.runes.length)
+            .clamp(1, ProtocolConstants.maxFileNameRunes);
+    var boundedStem = stem.runes.length > maxStemRunes
+        ? String.fromCharCodes(stem.runes.take(maxStemRunes))
+        : stem;
+
+    while (boundedStem.isNotEmpty &&
+        utf8.encode('$boundedStem$suffix$ext').length >
+            ProtocolConstants.maxFileNameUtf8Bytes) {
+      final runes = boundedStem.runes.toList(growable: false);
+      boundedStem = String.fromCharCodes(runes.sublist(0, runes.length - 1));
+    }
+    boundedStem = boundedStem.replaceAll(RegExp(r'[. ]+$'), '');
+    if (boundedStem.isEmpty) {
+      boundedStem = 'file';
+    }
+    return '$boundedStem$suffix$ext';
+  }
+
   Future<File> _reserveExclusiveDestination(
     Directory dir,
     String sanitizedName,
@@ -768,20 +806,32 @@ class InboundFileCoordinator {
     final ext = hasExt ? sanitizedName.substring(lastDot) : '';
 
     for (var attempt = 0; attempt < 1000; attempt++) {
-      final candidateName =
-          attempt == 0 ? sanitizedName : '$stem ($attempt)$ext';
+      final suffix = attempt == 0 ? '' : ' ($attempt)';
+      final candidateName = _buildBoundedCandidateName(
+        stem: stem,
+        suffix: suffix,
+        ext: ext,
+      );
       final candidate =
           File('${dir.path}${Platform.pathSeparator}$candidateName');
       try {
         await candidate.create(exclusive: true);
         return candidate;
-      } on FileSystemException {
+      } on PathExistsException {
         // File already exists; try next suffix without overwriting.
+      } on FileSystemException {
+        if (await candidate.exists()) {
+          continue;
+        }
+        rethrow;
       }
     }
-    final fallback = File(
-      '${dir.path}${Platform.pathSeparator}${stem}_${AppSettings.generateTransferId().substring(0, 8)}$ext',
+    final fallbackName = _buildBoundedCandidateName(
+      stem: stem,
+      suffix: '_${AppSettings.generateTransferId().substring(0, 8)}',
+      ext: ext,
     );
+    final fallback = File('${dir.path}${Platform.pathSeparator}$fallbackName');
     await fallback.create(exclusive: true);
     return fallback;
   }

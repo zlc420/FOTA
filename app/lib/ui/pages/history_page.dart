@@ -56,6 +56,8 @@ class HistoryPage extends StatelessWidget {
               final item = items[index];
               final isSent = item.direction == TransferDirection.sent;
               final isFile = item.kind == TransferKind.file;
+              final hasSavedFile =
+                  !isSent && isFile && item.savedPath != null && item.savedPath!.isNotEmpty;
               final statusSuffix =
                   isSent ? ' · ${item.deliveryStatus.label}' : '';
               final chunkProgress = (isSent &&
@@ -65,10 +67,7 @@ class HistoryPage extends StatelessWidget {
                       item.deliveryStatus != DeliveryStatus.delivered)
                   ? ' (${item.completedChunks}/${item.totalChunks})'
                   : '';
-              final pathNote =
-                  (!isSent && item.savedPath != null && item.savedPath!.isNotEmpty)
-                      ? '\n已保存至：${item.savedPath}'
-                      : '';
+              final pathNote = hasSavedFile ? '\n已接收文件，点击右侧按钮可导出另存或定位查看' : '';
               final copyValue = (isFile && item.savedPath != null)
                   ? item.savedPath!
                   : item.content;
@@ -86,24 +85,48 @@ class HistoryPage extends StatelessWidget {
                   subtitle: Text(
                     '${isSent ? '发给' : '来自'} ${item.peerName} · ${item.channel.label}$statusSuffix$chunkProgress$pathNote',
                   ),
-                  trailing: IconButton(
-                    tooltip: (isFile && item.savedPath != null)
-                        ? '复制文件保存路径'
-                        : '复制到剪贴板',
-                    icon: const Icon(Icons.copy),
-                    onPressed: () async {
-                      await Clipboard.setData(ClipboardData(text: copyValue));
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            (isFile && item.savedPath != null)
-                                ? '已复制文件保存路径'
-                                : '已复制到剪贴板',
-                          ),
+                  trailing: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (hasSavedFile)
+                        IconButton(
+                          tooltip: '导出另存或打开所在文件夹',
+                          icon: const Icon(Icons.save_alt),
+                          onPressed: () async {
+                            final ok =
+                                await router.exportOrRevealReceivedFile(item);
+                            if (!context.mounted) return;
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  ok ? '已导出或打开已接收文件' : '未完成导出（已取消或文件不存在）',
+                                ),
+                              ),
+                            );
+                          },
                         ),
-                      );
-                    },
+                      IconButton(
+                        tooltip: (isFile && item.savedPath != null)
+                            ? '复制文件保存路径'
+                            : '复制到剪贴板',
+                        icon: const Icon(Icons.copy),
+                        onPressed: () async {
+                          await Clipboard.setData(
+                            ClipboardData(text: copyValue),
+                          );
+                          if (!context.mounted) return;
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                (isFile && item.savedPath != null)
+                                    ? '已复制文件保存路径'
+                                    : '已复制到剪贴板',
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
                   ),
                 ),
               );

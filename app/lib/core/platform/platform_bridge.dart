@@ -23,6 +23,11 @@ abstract class PlatformBridge {
 
   Future<SharedFileAttachment?> pickFile();
   Future<String> getDefaultReceiveDirectory();
+  Future<bool> exportOrRevealReceivedFile({
+    required String sourcePath,
+    required String suggestedName,
+    required String mimeType,
+  });
 
   Future<void> configureDesktopIntegration({
     required bool minimizeToTray,
@@ -257,6 +262,28 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<bool> exportOrRevealReceivedFile({
+    required String sourcePath,
+    required String suggestedName,
+    required String mimeType,
+  }) async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('exportReceivedFile', {
+        'sourcePath': sourcePath,
+        'suggestedName': FilePathSafety.sanitizeFileName(suggestedName),
+        'mimeType': FilePathSafety.normalizeMimeType(
+          suggestedName,
+          hint: mimeType,
+        ),
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
   Future<void> configureDesktopIntegration({
     required bool minimizeToTray,
     required bool enableGlobalHotkey,
@@ -299,6 +326,7 @@ class NoopPlatformBridge implements PlatformBridge {
   bool? lastMinimizeToTray;
   bool? lastEnableGlobalHotkey;
   int desktopConfigCallCount = 0;
+  String? lastExportedSourcePath;
   String? pendingSharedText;
   SharedFileAttachment? pendingSharedFile;
   SharedFileAttachment? nextPickedFile;
@@ -370,6 +398,17 @@ class NoopPlatformBridge implements PlatformBridge {
   Future<String> getDefaultReceiveDirectory() async {
     return _defaultReceiveDir ??
         '${Directory.systemTemp.path}${Platform.pathSeparator}fota_test_received';
+  }
+
+  @override
+  Future<bool> exportOrRevealReceivedFile({
+    required String sourcePath,
+    required String suggestedName,
+    required String mimeType,
+  }) async {
+    if (!await File(sourcePath).exists()) return false;
+    lastExportedSourcePath = sourcePath;
+    return true;
   }
 
   @override

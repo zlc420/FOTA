@@ -26,6 +26,7 @@ class MainActivity : FlutterActivity() {
         private const val MAX_SHARED_TEXT_CHARS = 65536
         private const val MAX_FILE_BYTES = 20L * 1024L * 1024L // 20 MiB
         private const val REQ_PICK_FILE = 49201
+        private const val REQ_EXPORT_FILE = 49202
     }
 
     private val intakeExecutor = Executors.newSingleThreadExecutor()
@@ -34,6 +35,8 @@ class MainActivity : FlutterActivity() {
     private var pendingSharedText: String? = null
     private var pendingSharedFile: Map<String, Any>? = null
     private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingExportResult: MethodChannel.Result? = null
+    private var pendingExportSourceFile: File? = null
     private var shareGeneration: Long = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -89,6 +92,41 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "exportReceivedFile" -> {
+                    if (pendingExportResult != null) {
+                        result.error("BUSY", "Export dialog is already active", null)
+                        return@setMethodCallHandler
+                    }
+                    val rawPath = call.argument<String>("sourcePath")
+                    val suggestedName = call.argument<String>("suggestedName") ?: "received_file"
+                    val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                    if (rawPath.isNullOrBlank()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+
+                    val validatedSource = validateReceivedFileForExport(rawPath)
+                    if (validatedSource == null) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+
+                    pendingExportResult = result
+                    pendingExportSourceFile = validatedSource
+                    val createIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                        addCategory(Intent.CATEGORY_OPENABLE)
+                        type = mimeType
+                        putExtra(Intent.EXTRA_TITLE, suggestedName)
+                    }
+                    try {
+                        @Suppress("DEPRECATION")
+                        startActivityForResult(createIntent, REQ_EXPORT_FILE)
+                    } catch (_: Throwable) {
+                        pendingExportResult = null
+                        pendingExportSourceFile = null
+                        result.success(false)
+                    }
+                }
                 "getDefaultReceiveDirectory" -> {
                     val dir = File(applicationContext.noBackupFilesDir, "received_files")
                     result.success(dir.absolutePath)
@@ -97,33 +135,116 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // If an async share-stream copy finished before Flutter attached its channel,
-        // notify Dart once the channel is ready.
         if (pendingSharedFile != null) {
             channel.invokeMethod("onSharedFileAvailable", null)
+        }
+    }
+
+    private fun validateReceivedFileForExport(rawPath: String): File? {
+        return try {
+            val baseDir = File(applicationContext.noBackupFilesDir, "received_files").canonicalFile
+            val candidate = File(rawPath).canonicalFile
+            val basePrefix = baseDir.path + File.separator
+            if (!candidate.path.startsWith(basePrefix) || candidate.parentFile?.path != baseDir.path) {
+                null
+            } else if (!candidate.exists() || !candidate.isFile) {
+                null
+            } else {
+                candidate
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
     @Deprecated("Deprecated in Android Activity, used by FlutterActivity plugin bridge")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != REQ_PICK_FILE) return
+        if (requestCode == REQ_PICK_FILE) {
+            val callback = pendingPickResult
+            pendingPickResult = null
+            if (callback == null) return
 
-        val callback = pendingPickResult
-        pendingPickResult = null
-        if (callback == null) return
+            val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (uri == null) {
+                callback.success(null)
+                return
+            }
 
-        val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
-        if (uri == null) {
-            callback.success(null)
+            intakeExecutor.execute {
+                val copied = copyExternalContentUriSafely(uri, "picked_intake")
+                runOnUiThread {
+                    callback.success(copied)
+                }
+            }
             return
         }
 
-        intakeExecutor.execute {
-            val copied = copyExternalContentUriSafely(uri, "picked_intake")
-            runOnUiThread {
-                callback.success(copied)
+        if (requestCode == REQ_EXPORT_FILE) {
+            val callback = pendingExportResult
+            val sourceFile = pendingExportSourceFile
+            pendingExportResult = null
+            pendingExportSourceFile = null
+            if (callback == null) return
+
+            val destUri = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (destUri == null || sourceFile == null) {
+                callback.success(false)
+                return
             }
+
+            intakeExecutor.execute {
+                val exported = exportToContentUriSafely(sourceFile, destUri)
+                runOnUiThread {
+                    callback.success(exported)
+                }
+            }
+        }
+    }
+
+    private fun isTrustedExternalContentUri(uri: Uri): Boolean {
+        if (!"content".equals(uri.scheme, ignoreCase = true)) {
+            return false
+        }
+        val rawAuthority = uri.authority ?: return false
+        val providerAuthority = rawAuthority.substringAfterLast('@')
+        if (providerAuthority.isEmpty() ||
+            providerAuthority.startsWith(packageName, ignoreCase = true)
+        ) {
+            return false
+        }
+        val providerInfo = runCatching {
+            @Suppress("DEPRECATION")
+            applicationContext.packageManager.resolveContentProvider(providerAuthority, 0)
+        }.getOrNull()
+        if (providerInfo?.applicationInfo?.uid == Process.myUid()) {
+            return false
+        }
+        return true
+    }
+
+    private fun exportToContentUriSafely(sourceFile: File, destUri: Uri): Boolean {
+        if (!isTrustedExternalContentUri(destUri)) {
+            return false
+        }
+        return try {
+            val resolver = applicationContext.contentResolver
+            val stream = runCatching { resolver.openOutputStream(destUri, "wt") }.getOrNull()
+                ?: resolver.openOutputStream(destUri, "w")
+            stream?.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+                true
+            } ?: false
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -183,11 +304,7 @@ class MainActivity : FlutterActivity() {
         subdirName: String,
         fallbackMime: String? = null
     ): Map<String, Any>? {
-        if (!"content".equals(uri.scheme, ignoreCase = true)) {
-            return null
-        }
-        val authority = uri.authority ?: ""
-        if (authority.startsWith(packageName, ignoreCase = true)) {
+        if (!isTrustedExternalContentUri(uri)) {
             return null
         }
 
@@ -218,7 +335,6 @@ class MainActivity : FlutterActivity() {
                 if (!intakeDir.exists()) {
                     intakeDir.mkdirs()
                 }
-                // Prune older intake files while preserving recent in-flight transfers:
                 intakeDir.listFiles()
                     ?.sortedByDescending { it.lastModified() }
                     ?.drop(3)
@@ -320,6 +436,8 @@ class MainActivity : FlutterActivity() {
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         pendingPickResult = null
+        pendingExportResult = null
+        pendingExportSourceFile = null
         releaseMulticast()
         intakeExecutor.shutdownNow()
         super.onDestroy()

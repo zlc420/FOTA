@@ -53,6 +53,15 @@ class LanTransferService {
   bool get isRunning => _server != null;
   int? get boundPort => _server?.port;
 
+  void syncSettingsSnapshot(
+    AppSettings updated, {
+    required int expectedGeneration,
+  }) {
+    if (_settings != null && _settingsGeneration == expectedGeneration) {
+      _settings = updated;
+    }
+  }
+
   Future<void> start(
     AppSettings settings, {
     int settingsGeneration = 0,
@@ -154,7 +163,7 @@ class LanTransferService {
           settings: settings,
           channel: TransportChannel.lan,
           isGenerationCurrent: () =>
-              _settings == settings &&
+              _settings != null &&
               _settingsGeneration == connGen &&
               (genValid == null || genValid(connGen)),
         );
@@ -230,7 +239,7 @@ class LanTransferService {
           settings: settings,
           channel: TransportChannel.lan,
           isGenerationCurrent: () =>
-              _settings == settings &&
+              _settings != null &&
               _settingsGeneration == connGen &&
               (genValid == null || genValid(connGen)),
         );

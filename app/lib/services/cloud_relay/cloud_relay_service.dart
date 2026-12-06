@@ -125,6 +125,35 @@ class CloudRelayService {
   bool get isConnected => _connected;
   int get reconnectAttempts => _reconnectAttempts;
 
+  /// Updates the live settings snapshot in-place when non-network preferences
+  /// (e.g. `autoCopyIncomingText`, `minimizeToTray`, `enableGlobalHotkey`) change
+  /// without tearing down the active WebSocket session.
+  void syncSettingsSnapshot(
+    AppSettings updated, {
+    required int expectedGeneration,
+  }) {
+    if (!_disposed &&
+        _settings != null &&
+        _settingsGeneration == expectedGeneration) {
+      _settings = updated;
+    }
+  }
+
+  bool _isCompatibleActiveSession(
+    AppSettings callerSettings,
+    int expectedGeneration,
+  ) {
+    final active = _settings;
+    return !_disposed &&
+        _connected &&
+        _socket != null &&
+        active != null &&
+        _settingsGeneration == expectedGeneration &&
+        active.roomId == callerSettings.roomId &&
+        active.pairKey == callerSettings.pairKey &&
+        active.deviceId == callerSettings.deviceId;
+  }
+
   /// Computes exponential backoff (`1s * 2^attempt`, capped at `60s`) with `±20%` jitter.
   static Duration computeReconnectDelay(int attempt, {Random? random}) {
     final rng = random ?? Random.secure();
@@ -147,7 +176,7 @@ class CloudRelayService {
     _reconnectAttempts = 0;
     final gen = ++_connectGen;
     await _disconnectOnly();
-    await _connect(gen, settings, settingsGeneration);
+    await _connect(gen, settingsGeneration);
   }
 
   /// Triggered on app foreground resume to bypass long backoff timers when disconnected,
@@ -161,17 +190,17 @@ class CloudRelayService {
     final connGen = _settingsGeneration;
     final gen = ++_connectGen;
     await _disconnectOnly();
-    await _connect(gen, settings, connGen);
+    await _connect(gen, connGen);
   }
 
   Future<void> _connect(
     int gen,
-    AppSettings connSettings,
     int connGeneration,
   ) async {
+    final connSettings = _settings;
     if (_disposed ||
         gen != _connectGen ||
-        _settings != connSettings ||
+        connSettings == null ||
         _settingsGeneration != connGeneration) {
       return;
     }
@@ -214,9 +243,10 @@ class CloudRelayService {
         maxPayloadLength: ProtocolConstants.maxWsPayloadBytes,
       ).timeout(const Duration(seconds: 5));
 
+      final currentSettings = _settings;
       if (_disposed ||
           gen != _connectGen ||
-          _settings != connSettings ||
+          currentSettings == null ||
           _settingsGeneration != connGeneration) {
         if (gen == _connectGen) {
           _connecting = false;
@@ -230,12 +260,12 @@ class CloudRelayService {
       ws.add(jsonEncode({
         'type': 'auth',
         'protocolVersion': ProtocolConstants.protocolVersion,
-        'roomId': connSettings.roomId,
+        'roomId': currentSettings.roomId,
         'roomToken': roomToken,
-        'deviceId': connSettings.deviceId,
+        'deviceId': currentSettings.deviceId,
         'deviceAuth': deviceAuth,
         'publicKey': publicKey,
-        'deviceName': connSettings.deviceName,
+        'deviceName': currentSettings.deviceName,
         'platform': PlatformAdapter.currentPlatform.wireName,
       }));
 
@@ -246,14 +276,13 @@ class CloudRelayService {
       onStatusChanged(true, null);
 
       _sub = ws.listen(
-        (raw) => _handleMessage(raw, gen, connSettings, connGeneration, ws!),
+        (raw) => _handleMessage(raw, gen, connGeneration, ws!),
         onError: (Object _) => _handleDisconnect(
           gen,
-          connSettings,
           connGeneration,
           '云端中转连接异常',
         ),
-        onDone: () => _handleDisconnect(gen, connSettings, connGeneration, null),
+        onDone: () => _handleDisconnect(gen, connGeneration, null),
       );
     } catch (_) {
       await ws?.close();
@@ -262,7 +291,6 @@ class CloudRelayService {
         _connecting = false;
         _handleDisconnect(
           gen,
-          connSettings,
           connGeneration,
           '未连接到云端中转服务（局域网直连仍可用）',
         );
@@ -273,12 +301,12 @@ class CloudRelayService {
   Future<void> _handleMessage(
     dynamic raw,
     int gen,
-    AppSettings connSettings,
     int connGeneration,
     WebSocket activeWs,
   ) async {
+    final activeSettings = _settings;
     if (gen != _connectGen ||
-        _settings != connSettings ||
+        activeSettings == null ||
         _settingsGeneration != connGeneration ||
         raw is! String) {
       return;
@@ -293,15 +321,16 @@ class CloudRelayService {
       final type = map['type'] as String?;
 
       if (type == 'peers') {
-        // Server accepted our auth frame and delivered room roster: reset backoff.
         _reconnectAttempts = 0;
         final rawPeers = (map['peers'] as List<dynamic>?) ?? const [];
         final peers = <PeerDevice>[];
         for (final item in rawPeers) {
           if (item is! Map<String, dynamic>) continue;
           final id = item['deviceId'] as String?;
-          if (id == null || id.isEmpty || id == connSettings.deviceId) continue;
-          final trusted = connSettings.trustedPeers[id];
+          if (id == null || id.isEmpty || id == activeSettings.deviceId) {
+            continue;
+          }
+          final trusted = activeSettings.trustedPeers[id];
           peers.add(
             PeerDevice(
               deviceId: id,
@@ -329,7 +358,6 @@ class CloudRelayService {
           await _handleAckPayload(
             payload: payload,
             outerFromDeviceId: outerFromDeviceId,
-            connSettings: connSettings,
             connGeneration: connGeneration,
             gen: gen,
           );
@@ -340,7 +368,6 @@ class CloudRelayService {
           await _handleFileAckPayload(
             payload: payload,
             outerFromDeviceId: outerFromDeviceId,
-            connSettings: connSettings,
             connGeneration: connGeneration,
             gen: gen,
           );
@@ -352,12 +379,12 @@ class CloudRelayService {
           if (coordinator == null) return;
           final fileDecision = await coordinator.verifyAndAcceptChunk(
             message: payload,
-            settings: connSettings,
+            settings: activeSettings,
             channel: TransportChannel.cloud,
             authenticatedOuterSenderId: outerFromDeviceId,
             isGenerationCurrent: () =>
                 gen == _connectGen &&
-                _settings == connSettings &&
+                _settings != null &&
                 _settingsGeneration == connGeneration &&
                 (genValid == null || genValid(connGeneration)),
           );
@@ -366,7 +393,6 @@ class CloudRelayService {
               await _sendSignedCloudFileChunkAck(
                 ws: activeWs,
                 gen: gen,
-                connSettings: connSettings,
                 connGeneration: connGeneration,
                 originalSenderId: fileDecision.senderId!,
                 transferId: fileDecision.transferId!,
@@ -381,7 +407,6 @@ class CloudRelayService {
               await _sendSignedCloudFileChunkAck(
                 ws: activeWs,
                 gen: gen,
-                connSettings: connSettings,
                 connGeneration: connGeneration,
                 originalSenderId: fileDecision.senderId!,
                 transferId: fileDecision.transferId!,
@@ -395,7 +420,6 @@ class CloudRelayService {
               await _sendSignedCloudFileChunkAck(
                 ws: activeWs,
                 gen: gen,
-                connSettings: connSettings,
                 connGeneration: connGeneration,
                 originalSenderId: fileDecision.senderId!,
                 transferId: fileDecision.transferId!,
@@ -414,12 +438,12 @@ class CloudRelayService {
 
         final decision = await inboundGuard.verifyAndAccept(
           message: payload,
-          settings: connSettings,
+          settings: activeSettings,
           channel: TransportChannel.cloud,
           authenticatedOuterSenderId: outerFromDeviceId,
           isGenerationCurrent: () =>
               gen == _connectGen &&
-              _settings == connSettings &&
+              _settings != null &&
               _settingsGeneration == connGeneration &&
               (genValid == null || genValid(connGeneration)),
         );
@@ -430,7 +454,6 @@ class CloudRelayService {
           await _sendSignedCloudAck(
             ws: activeWs,
             gen: gen,
-            connSettings: connSettings,
             connGeneration: connGeneration,
             originalSenderId: decision.senderId!,
             transferId: decision.transferId!,
@@ -442,7 +465,6 @@ class CloudRelayService {
           await _sendSignedCloudAck(
             ws: activeWs,
             gen: gen,
-            connSettings: connSettings,
             connGeneration: connGeneration,
             originalSenderId: decision.senderId!,
             transferId: decision.transferId!,
@@ -458,16 +480,16 @@ class CloudRelayService {
   Future<void> _sendSignedCloudAck({
     required WebSocket ws,
     required int gen,
-    required AppSettings connSettings,
     required int connGeneration,
     required String originalSenderId,
     required String transferId,
     required String status,
   }) async {
+    final activeSettings = _settings;
     if (gen != _connectGen ||
         !_connected ||
         _socket != ws ||
-        _settings != connSettings ||
+        activeSettings == null ||
         _settingsGeneration != connGeneration) {
       return;
     }
@@ -476,15 +498,15 @@ class CloudRelayService {
       final ackAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
       final ackMeta = CloudAckMetadata(
         protocolVersion: ProtocolConstants.protocolVersion,
-        roomId: connSettings.roomId,
+        roomId: activeSettings.roomId,
         senderId: originalSenderId,
-        receiverId: connSettings.deviceId,
+        receiverId: activeSettings.deviceId,
         transferId: transferId,
         status: status,
         ackAtMs: ackAtMs,
       );
       final signature = await cipher.signCloudAck(
-        signingSeed: connSettings.deviceSigningSeed,
+        signingSeed: activeSettings.deviceSigningSeed,
         ack: ackMeta,
       );
       if (gen != _connectGen || !_connected || _socket != ws) return;
@@ -492,15 +514,15 @@ class CloudRelayService {
       ws.add(jsonEncode({
         'type': 'relay',
         'protocolVersion': ProtocolConstants.protocolVersion,
-        'roomId': connSettings.roomId,
+        'roomId': activeSettings.roomId,
         'targetDeviceId': originalSenderId,
         'payload': {
           'frameKind': 'ack',
           'protocolVersion': ProtocolConstants.protocolVersion,
-          'roomId': connSettings.roomId,
+          'roomId': activeSettings.roomId,
           'id': transferId,
           'senderId': originalSenderId,
-          'receiverId': connSettings.deviceId,
+          'receiverId': activeSettings.deviceId,
           'status': status,
           'ackAtMs': ackAtMs,
           'signature': signature,
@@ -514,13 +536,13 @@ class CloudRelayService {
   Future<void> _handleAckPayload({
     required Map<String, dynamic> payload,
     required String? outerFromDeviceId,
-    required AppSettings connSettings,
     required int connGeneration,
     required int gen,
   }) async {
     final genValid = isGenerationValid;
+    final activeSettings = _settings;
     if (gen != _connectGen ||
-        _settings != connSettings ||
+        activeSettings == null ||
         _settingsGeneration != connGeneration ||
         (genValid != null && !genValid(connGeneration))) {
       return;
@@ -536,8 +558,8 @@ class CloudRelayService {
     final signature = payload['signature'];
 
     if (version != ProtocolConstants.protocolVersion ||
-        roomId != connSettings.roomId ||
-        senderId != connSettings.deviceId ||
+        roomId != activeSettings.roomId ||
+        senderId != activeSettings.deviceId ||
         ackId is! String ||
         !AppSettings.isValidIdentifier(ackId) ||
         receiverId is! String ||
@@ -554,10 +576,10 @@ class CloudRelayService {
     final pendingKey = '$connGeneration|$receiverId|$ackId';
     final pending = _pendingAcks[pendingKey];
     if (pending == null) {
-      return; // Ignore unsolicited ACKs
+      return;
     }
 
-    final trustedPeer = connSettings.trustedPeers[receiverId];
+    final trustedPeer = activeSettings.trustedPeers[receiverId];
     if (trustedPeer == null) return;
 
     final nowUtc = DateTime.now().toUtc();
@@ -573,8 +595,8 @@ class CloudRelayService {
         signature: signature,
         ack: CloudAckMetadata(
           protocolVersion: ProtocolConstants.protocolVersion,
-          roomId: connSettings.roomId,
-          senderId: connSettings.deviceId,
+          roomId: activeSettings.roomId,
+          senderId: activeSettings.deviceId,
           receiverId: receiverId,
           transferId: ackId,
           status: status as String,
@@ -582,7 +604,7 @@ class CloudRelayService {
         ),
       );
       if (gen == _connectGen &&
-          _settings == connSettings &&
+          _settings != null &&
           _settingsGeneration == connGeneration) {
         pending.completeIfPending(true);
       }
@@ -602,10 +624,7 @@ class CloudRelayService {
     int expectedGeneration = 0,
     void Function()? onSubmitted,
   }) async {
-    if (!_connected ||
-        _socket == null ||
-        _settings != settings ||
-        _settingsGeneration != expectedGeneration) {
+    if (!_isCompatibleActiveSession(settings, expectedGeneration)) {
       return CloudSendOutcome.failed;
     }
     if (!settings.trustedPeers.containsKey(targetDeviceId)) {
@@ -666,10 +685,8 @@ class CloudRelayService {
     try {
       for (var attempt = 0; attempt < maxSendAttempts; attempt++) {
         final ws = _socket;
-        if (!_connected ||
-            ws == null ||
-            _settings != settings ||
-            _settingsGeneration != expectedGeneration) {
+        if (ws == null ||
+            !_isCompatibleActiveSession(settings, expectedGeneration)) {
           return CloudSendOutcome.failed;
         }
 
@@ -699,7 +716,6 @@ class CloudRelayService {
   Future<void> _sendSignedCloudFileChunkAck({
     required WebSocket ws,
     required int gen,
-    required AppSettings connSettings,
     required int connGeneration,
     required String originalSenderId,
     required String transferId,
@@ -708,10 +724,11 @@ class CloudRelayService {
     required String fileSha256,
     required String status,
   }) async {
+    final activeSettings = _settings;
     if (gen != _connectGen ||
         !_connected ||
         _socket != ws ||
-        _settings != connSettings ||
+        activeSettings == null ||
         _settingsGeneration != connGeneration) {
       return;
     }
@@ -720,9 +737,9 @@ class CloudRelayService {
       final ackAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
       final ackMeta = CloudFileChunkAckMetadata(
         protocolVersion: ProtocolConstants.protocolVersion,
-        roomId: connSettings.roomId,
+        roomId: activeSettings.roomId,
         senderId: originalSenderId,
-        receiverId: connSettings.deviceId,
+        receiverId: activeSettings.deviceId,
         transferId: transferId,
         chunkIndex: chunkIndex,
         totalChunks: totalChunks,
@@ -731,7 +748,7 @@ class CloudRelayService {
         ackAtMs: ackAtMs,
       );
       final signature = await cipher.signCloudFileChunkAck(
-        signingSeed: connSettings.deviceSigningSeed,
+        signingSeed: activeSettings.deviceSigningSeed,
         ack: ackMeta,
       );
       if (gen != _connectGen || !_connected || _socket != ws) return;
@@ -739,15 +756,15 @@ class CloudRelayService {
       ws.add(jsonEncode({
         'type': 'relay',
         'protocolVersion': ProtocolConstants.protocolVersion,
-        'roomId': connSettings.roomId,
+        'roomId': activeSettings.roomId,
         'targetDeviceId': originalSenderId,
         'payload': {
           'frameKind': 'file_ack',
           'protocolVersion': ProtocolConstants.protocolVersion,
-          'roomId': connSettings.roomId,
+          'roomId': activeSettings.roomId,
           'id': transferId,
           'senderId': originalSenderId,
-          'receiverId': connSettings.deviceId,
+          'receiverId': activeSettings.deviceId,
           'chunkIndex': chunkIndex,
           'totalChunks': totalChunks,
           'fileSha256': fileSha256,
@@ -762,13 +779,13 @@ class CloudRelayService {
   Future<void> _handleFileAckPayload({
     required Map<String, dynamic> payload,
     required String? outerFromDeviceId,
-    required AppSettings connSettings,
     required int connGeneration,
     required int gen,
   }) async {
     final genValid = isGenerationValid;
+    final activeSettings = _settings;
     if (gen != _connectGen ||
-        _settings != connSettings ||
+        activeSettings == null ||
         _settingsGeneration != connGeneration ||
         (genValid != null && !genValid(connGeneration))) {
       return;
@@ -787,8 +804,8 @@ class CloudRelayService {
     final signature = payload['signature'];
 
     if (version != ProtocolConstants.protocolVersion ||
-        roomId != connSettings.roomId ||
-        senderId != connSettings.deviceId ||
+        roomId != activeSettings.roomId ||
+        senderId != activeSettings.deviceId ||
         ackId is! String ||
         !AppSettings.isValidIdentifier(ackId) ||
         receiverId is! String ||
@@ -820,7 +837,7 @@ class CloudRelayService {
         : (status == 'chunk_received' || status == 'duplicate');
     if (!statusOk) return;
 
-    final trustedPeer = connSettings.trustedPeers[receiverId];
+    final trustedPeer = activeSettings.trustedPeers[receiverId];
     if (trustedPeer == null) return;
 
     final nowUtc = DateTime.now().toUtc();
@@ -836,8 +853,8 @@ class CloudRelayService {
         signature: signature,
         ack: CloudFileChunkAckMetadata(
           protocolVersion: ProtocolConstants.protocolVersion,
-          roomId: connSettings.roomId,
-          senderId: connSettings.deviceId,
+          roomId: activeSettings.roomId,
+          senderId: activeSettings.deviceId,
           receiverId: receiverId,
           transferId: ackId,
           chunkIndex: chunkIndex,
@@ -848,7 +865,7 @@ class CloudRelayService {
         ),
       );
       if (gen == _connectGen &&
-          _settings == connSettings &&
+          _settings != null &&
           _settingsGeneration == connGeneration) {
         pending.completeIfPending(true);
       }
@@ -869,10 +886,7 @@ class CloudRelayService {
     void Function()? onSubmitted,
     void Function(int completedChunks, int totalChunks)? onProgress,
   }) async {
-    if (!_connected ||
-        _socket == null ||
-        _settings != settings ||
-        _settingsGeneration != expectedGeneration) {
+    if (!_isCompatibleActiveSession(settings, expectedGeneration)) {
       return CloudSendOutcome.failed;
     }
     if (!settings.trustedPeers.containsKey(targetDeviceId)) {
@@ -883,10 +897,7 @@ class CloudRelayService {
     try {
       await for (final (chunkIndex, clearBytes)
           in preparedFile.openVerifiedChunks()) {
-        if (!_connected ||
-            _socket == null ||
-            _settings != settings ||
-            _settingsGeneration != expectedGeneration) {
+        if (!_isCompatibleActiveSession(settings, expectedGeneration)) {
           return CloudSendOutcome.failed;
         }
 
@@ -956,10 +967,8 @@ class CloudRelayService {
         try {
           for (var attempt = 0; attempt < maxSendAttempts; attempt++) {
             final ws = _socket;
-            if (!_connected ||
-                ws == null ||
-                _settings != settings ||
-                _settingsGeneration != expectedGeneration) {
+            if (ws == null ||
+                !_isCompatibleActiveSession(settings, expectedGeneration)) {
               return CloudSendOutcome.failed;
             }
             try {
@@ -1008,7 +1017,6 @@ class CloudRelayService {
 
   void _handleDisconnect(
     int gen,
-    AppSettings connSettings,
     int connGeneration,
     String? error,
   ) {
@@ -1037,9 +1045,9 @@ class CloudRelayService {
       _reconnectTimer = Timer(delay, () {
         if (!_disposed &&
             gen == _connectGen &&
-            _settings == connSettings &&
+            _settings != null &&
             _settingsGeneration == connGeneration) {
-          unawaited(_connect(gen, connSettings, connGeneration));
+          unawaited(_connect(gen, connGeneration));
         }
       });
     }
