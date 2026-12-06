@@ -17,9 +17,10 @@ FOTA/
 ## 核心安全与功能特性（Phase 1 · Protocol v2）
 
 1. **256 位随机配对密钥 + Ed25519 设备双向认证**：拒绝人为低熵口令，通过结构化 `fota2:` 配对邀请码分发 256 位随机组密钥并互相登记设备 Ed25519 公钥。
-2. **AES-256-GCM + 长度前缀 AAD + 已认证 LAN ACK**：每条消息随机 12 字节 Nonce，无歧义长度前缀编码 AAD；LAN 直传请求与响应 ACK 均由设备 Ed25519 私钥签名。
-3. **持久元数据防重放**：按 `(roomId, keyEpoch, senderId, transferId)` 分区落盘去重（仅存过期时间戳，零明文落盘），覆盖进程重启与通道并发投递。
-4. **默认安全的云端中转**：公网强制 `wss://` 且禁止握手重定向；服务端将房间/成员准入与在线会话分离持久化，隔离慢连接并约束认证前并发。
+2. **AES-256-GCM + 双通道端到端签名 ACK**：每条消息随机 12 字节 Nonce 与无歧义长度前缀编码 AAD；LAN 直传（`FOTA-LAN-ACK-v2`）与云端中转（`FOTA-CLOUD-ACK-v2`）均由接收端 Ed25519 私钥签名回执，按设备独立追踪投递状态并支持 LAN → Cloud 幂等回退。
+3. **持久元数据防重放**：按 `(roomId, keyEpoch, senderId, transferId)` 分区落盘去重（仅存过期时间戳，零明文落盘，容量上限 `4096`），覆盖进程重启、云端超时重发与跨通道回退。
+4. **多网卡局域网发现 + Android 原生增强**：多网卡绑定定向子网广播（兼容 Windows WSL2/Hyper-V/VPN 环境），Android 原生集成 `WifiManager.MulticastLock` 与系统分享菜单（`ACTION_SEND` 文本一键快传）。
+5. **高可靠云端中转**：公网强制 `wss://` 且禁止握手重定向，客户端配备带抖动的 `1s..60s` 指数退避重连与前台唤醒恢复；Go 服务端将房间/成员准入与在线会话分离持久化，隔离慢连接并约束认证前并发。
 
 ## 快速开始
 
@@ -68,7 +69,8 @@ flutter run -d android
 
 ## 路线图
 
-- [x] **Phase 1（代码与自动化门禁）**：Protocol v2 AEAD + Ed25519 设备双向认证、持久防重放、WSS 握手防重定向、Go 持久准入与慢连接隔离、Android Release 签名门禁与备份排除规则
+- [x] **Phase 1 P0（安全基线与自动化门禁）**：Protocol v2 AEAD + Ed25519 设备双向认证、持久防重放、WSS 握手防重定向、Go 持久准入与慢连接隔离、Android Release 签名门禁与备份排除规则
+- [x] **Phase 1 P1（传输可靠性与平台适配）**：云端端到端签名 ACK（`FOTA-CLOUD-ACK-v2`）与逐设备投递状态机、LAN→Cloud 幂等回退、抖动指数退避与前台恢复、多网卡定向广播、Android `MulticastLock` 与系统分享菜单
 - [ ] **Phase 1 发布前实机验收**：注入正式发布签名证书 + Android ↔ Windows 双端真机实测
-- [ ] **Phase 2**：云端应用层端到端 ACK 与投递状态机、流式文件/图片分片传输、Windows 系统托盘/快捷键、Android 系统分享菜单
+- [ ] **Phase 2**：流式文件/图片分片加密传输、Windows 系统托盘常驻与全局快捷键
 - [ ] **Phase 3**：启用 `iOS` 与 `macOS` 平台构建与系统能力适配

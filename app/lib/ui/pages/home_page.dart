@@ -15,9 +15,52 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   final TextEditingController _textController = TextEditingController();
   bool _sending = false;
+  int _draftRevision = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.router.addListener(_onRouterChanged);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _consumeSharedDraftIfPresent();
+    });
+  }
+
+  @override
+  void didUpdateWidget(covariant HomePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.router != widget.router) {
+      oldWidget.router.removeListener(_onRouterChanged);
+      widget.router.addListener(_onRouterChanged);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _consumeSharedDraftIfPresent();
+      });
+    }
+  }
+
+  void _onRouterChanged() {
+    if (widget.router.pendingSharedDraft != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _consumeSharedDraftIfPresent();
+      });
+    }
+  }
+
+  void _consumeSharedDraftIfPresent() {
+    if (!mounted) return;
+    final draft = widget.router.consumeSharedDraft();
+    if (draft == null) return;
+    _draftRevision++;
+    _textController.text = draft;
+    _textController.selection = TextSelection.collapsed(offset: draft.length);
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('已填入系统分享文本，点击发送即可隔空传送')),
+    );
+  }
 
   @override
   void dispose() {
+    widget.router.removeListener(_onRouterChanged);
     _textController.dispose();
     super.dispose();
   }
@@ -27,19 +70,25 @@ class _HomePageState extends State<HomePage> {
     final result = await widget.router.sendClipboard(target: target);
     if (!mounted) return;
     setState(() => _sending = false);
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(result)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(result.message)));
   }
 
   Future<void> _sendText({PeerDevice? target}) async {
     final text = _textController.text;
+    final sentRevision = _draftRevision;
     setState(() => _sending = true);
     final result = await widget.router.sendText(text, target: target);
     if (!mounted) return;
     setState(() => _sending = false);
-    if (text.trim().isNotEmpty && result.startsWith('已通过')) {
+    if (result.shouldClearComposer &&
+        _draftRevision == sentRevision &&
+        _textController.text == text) {
+      _draftRevision++;
       _textController.clear();
     }
-    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(result)));
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(result.message)));
   }
 
   IconData _platformIcon(DevicePlatform platform) {
@@ -95,7 +144,7 @@ class _HomePageState extends State<HomePage> {
                       label: router.lanReady
                           ? (peers.any((p) => p.isLanReachable)
                               ? '局域网已发现对端'
-                              : '局域网已监听')
+                              : '局域网已监听（等待对端）')
                           : '局域网未启动',
                       active: router.lanReady,
                     ),
@@ -132,6 +181,7 @@ class _HomePageState extends State<HomePage> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: _textController,
+                  onChanged: (_) => _draftRevision++,
                   minLines: 2,
                   maxLines: 4,
                   decoration: const InputDecoration(
@@ -181,7 +231,7 @@ class _HomePageState extends State<HomePage> {
                   const Text('正在搜索同一局域网或云端配对组中的设备...'),
                   const SizedBox(height: 4),
                   Text(
-                    '请在另一台 Android 或 Windows 设备上打开 FOTA 并使用相同配对组名称',
+                    '请在另一台 Android 或 Windows 设备上打开 FOTA 并导入配对邀请码（Windows 公用网络请允许防火墙局域网通信）',
                     textAlign: TextAlign.center,
                     style: Theme.of(context).textTheme.bodySmall?.copyWith(
                           color: colorScheme.onSurfaceVariant,
@@ -204,19 +254,29 @@ class _HomePageState extends State<HomePage> {
                   children: [
                     Text(peer.platform.label),
                     if (peer.isLanReachable)
-                      const Text('· 局域网直连',
+                      const Text('· 局域网可达',
                           style: TextStyle(color: Colors.green)),
                     if (peer.cloudOnline)
                       const Text('· 云端在线',
                           style: TextStyle(color: Colors.blue)),
                   ],
                 ),
-                trailing: IconButton(
-                  tooltip: '发送剪贴板到此设备',
-                  icon: const Icon(Icons.content_paste_go),
-                  onPressed: _sending
-                      ? null
-                      : () => _sendClipboard(target: peer),
+                trailing: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    IconButton(
+                      tooltip: '发送输入框文字到此设备',
+                      icon: const Icon(Icons.send),
+                      onPressed:
+                          _sending ? null : () => _sendText(target: peer),
+                    ),
+                    IconButton(
+                      tooltip: '发送剪贴板到此设备',
+                      icon: const Icon(Icons.content_paste_go),
+                      onPressed:
+                          _sending ? null : () => _sendClipboard(target: peer),
+                    ),
+                  ],
                 ),
               ),
             ),

@@ -149,6 +149,60 @@ class LanAckMetadata {
   }
 }
 
+class CloudAckMetadata {
+  const CloudAckMetadata({
+    required this.protocolVersion,
+    required this.roomId,
+    required this.senderId,
+    required this.receiverId,
+    required this.transferId,
+    required this.status,
+    required this.ackAtMs,
+  });
+
+  final int protocolVersion;
+  final String roomId;
+  final String senderId;
+  final String receiverId;
+  final String transferId;
+  final String status;
+  final int ackAtMs;
+
+  void validateStrict() {
+    if (protocolVersion != ProtocolConstants.protocolVersion) {
+      throw const CipherAuthenticationException(
+        'Unsupported Cloud ACK protocolVersion',
+      );
+    }
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        !AppSettings.isValidIdentifier(receiverId) ||
+        !AppSettings.isValidIdentifier(transferId)) {
+      throw const CipherAuthenticationException('Invalid Cloud ACK identifier');
+    }
+    if (status != 'received' && status != 'duplicate') {
+      throw const CipherAuthenticationException('Invalid Cloud ACK status');
+    }
+    if (ackAtMs <= 0) {
+      throw const CipherAuthenticationException('Invalid Cloud ackAtMs');
+    }
+  }
+
+  Uint8List toTranscriptBytes() {
+    validateStrict();
+    return encodeLengthPrefixed([
+      'FOTA-CLOUD-ACK-v2',
+      protocolVersion,
+      roomId,
+      senderId,
+      receiverId,
+      transferId,
+      status,
+      ackAtMs,
+    ]);
+  }
+}
+
 class EncryptedEnvelope {
   const EncryptedEnvelope({
     required this.nonce,
@@ -223,6 +277,17 @@ abstract class PayloadCipher {
     required String publicKey,
     required String signature,
     required LanAckMetadata ack,
+  });
+
+  Future<String> signCloudAck({
+    required String signingSeed,
+    required CloudAckMetadata ack,
+  });
+
+  Future<void> verifyCloudAckSignature({
+    required String publicKey,
+    required String signature,
+    required CloudAckMetadata ack,
   });
 
   Future<String> computeKeyEpoch(String pairKey);
@@ -444,6 +509,49 @@ class AesGcmPayloadCipher implements PayloadCipher {
     );
     if (!ok) {
       throw const CipherAuthenticationException('LAN ACK Ed25519 verification failed');
+    }
+  }
+
+  @override
+  Future<String> signCloudAck({
+    required String signingSeed,
+    required CloudAckMetadata ack,
+  }) async {
+    final seedBytes = _decodeKey256(signingSeed, 'signingSeed');
+    final kp = await _ed25519.newKeyPairFromSeed(seedBytes);
+    final sig = await _ed25519.sign(ack.toTranscriptBytes(), keyPair: kp);
+    return base64UrlEncode(sig.bytes).replaceAll('=', '');
+  }
+
+  @override
+  Future<void> verifyCloudAckSignature({
+    required String publicKey,
+    required String signature,
+    required CloudAckMetadata ack,
+  }) async {
+    final pubBytes = _decodeKey256(publicKey, 'publicKey');
+    final Uint8List sigBytes;
+    try {
+      sigBytes = AppSettings.decodeBase64UrlUnpadded(signature);
+    } catch (_) {
+      throw const CipherAuthenticationException('Malformed Cloud ACK signature');
+    }
+    if (sigBytes.length != 64) {
+      throw const CipherAuthenticationException(
+        'Invalid Cloud ACK signature length',
+      );
+    }
+    final ok = await _ed25519.verify(
+      ack.toTranscriptBytes(),
+      signature: Signature(
+        sigBytes,
+        publicKey: SimplePublicKey(pubBytes, type: KeyPairType.ed25519),
+      ),
+    );
+    if (!ok) {
+      throw const CipherAuthenticationException(
+        'Cloud ACK Ed25519 verification failed',
+      );
     }
   }
 

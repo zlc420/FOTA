@@ -528,13 +528,13 @@ void main() {
       await andCloud.start(andValid);
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
-      final sentOk = await andCloud.sendTextRelay(
+      final outcome = await andCloud.sendTextRelayWithAck(
         settings: andValid,
         transferId: 'tx-cloud-e2e-01',
         text: 'Cloud E2EE verified!',
         targetDeviceId: winValid.deviceId,
       );
-      expect(sentOk, isTrue);
+      expect(outcome, equals(CloudSendOutcome.delivered));
 
       final rec = await receivedOnWin.future.timeout(const Duration(seconds: 3));
       expect(rec.content, equals('Cloud E2EE verified!'));

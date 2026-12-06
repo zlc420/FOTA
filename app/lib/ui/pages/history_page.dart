@@ -45,6 +45,8 @@ class HistoryPage extends StatelessWidget {
             itemBuilder: (context, index) {
               final item = items[index];
               final isSent = item.direction == TransferDirection.sent;
+              final statusSuffix =
+                  isSent ? ' · ${item.deliveryStatus.label}' : '';
               return Card(
                 child: ListTile(
                   leading: CircleAvatar(
@@ -56,7 +58,7 @@ class HistoryPage extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                   ),
                   subtitle: Text(
-                    '${isSent ? '发给' : '来自'} ${item.peerName} · ${item.channel.label}',
+                    '${isSent ? '发给' : '来自'} ${item.peerName} · ${item.channel.label}$statusSuffix',
                   ),
                   trailing: IconButton(
                     tooltip: '复制到剪贴板',
