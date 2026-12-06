@@ -131,12 +131,78 @@ class MainActivity : FlutterActivity() {
                     val dir = File(applicationContext.noBackupFilesDir, "received_files")
                     result.success(dir.absolutePath)
                 }
+                "listReceivedFiles" -> {
+                    intakeExecutor.execute {
+                        val entries = listReceivedFilesSafely()
+                        runOnUiThread {
+                            result.success(entries)
+                        }
+                    }
+                }
+                "deleteReceivedFile" -> {
+                    val rawPath = call.argument<String>("sourcePath")
+                    if (rawPath.isNullOrBlank()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    intakeExecutor.execute {
+                        val deleted = runCatching {
+                            val target = validateReceivedFileForExport(rawPath)
+                            target != null && target.delete()
+                        }.getOrDefault(false)
+                        runOnUiThread {
+                            result.success(deleted)
+                        }
+                    }
+                }
                 else -> result.notImplemented()
             }
         }
 
         if (pendingSharedFile != null) {
             channel.invokeMethod("onSharedFileAvailable", null)
+        }
+    }
+
+    private fun listReceivedFilesSafely(): List<Map<String, Any>> {
+        return try {
+            val rawDir = File(applicationContext.noBackupFilesDir, "received_files")
+            if (!rawDir.exists() || !rawDir.isDirectory) {
+                return emptyList()
+            }
+            val baseDir = rawDir.canonicalFile
+            val basePrefix = baseDir.path + File.separator
+            val items = rawDir.listFiles().orEmpty()
+                .mapNotNull { entry ->
+                    val name = entry.name
+                    if (name.isNullOrEmpty() ||
+                        name.startsWith(".") ||
+                        name.endsWith(".part", ignoreCase = true)
+                    ) {
+                        return@mapNotNull null
+                    }
+                    val canonical = runCatching { entry.canonicalFile }.getOrNull()
+                        ?: return@mapNotNull null
+                    if (!canonical.path.startsWith(basePrefix) ||
+                        canonical.parentFile?.path != baseDir.path ||
+                        !canonical.isFile
+                    ) {
+                        return@mapNotNull null
+                    }
+                    mapOf<String, Any>(
+                        "name" to canonical.name,
+                        "path" to canonical.path,
+                        "size" to canonical.length(),
+                        "modifiedMs" to canonical.lastModified()
+                    )
+                }
+                .sortedWith(
+                    compareByDescending<Map<String, Any>> { it["modifiedMs"] as Long }
+                        .thenBy { it["name"] as String }
+                )
+            items
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 

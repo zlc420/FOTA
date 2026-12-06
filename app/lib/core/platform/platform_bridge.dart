@@ -23,6 +23,8 @@ abstract class PlatformBridge {
 
   Future<SharedFileAttachment?> pickFile();
   Future<String> getDefaultReceiveDirectory();
+  Future<List<ReceivedDiskFile>> listReceivedFiles();
+  Future<bool> deleteReceivedFile(String sourcePath);
   Future<bool> exportOrRevealReceivedFile({
     required String sourcePath,
     required String suggestedName,
@@ -34,8 +36,92 @@ abstract class PlatformBridge {
     required bool enableGlobalHotkey,
   });
   Stream<void> get quickSendHotkeyStream;
+  Stream<void> get trayQuickSendStream;
 
   void dispose();
+}
+
+String _extractBaseName(String path) {
+  final normalized = path.replaceAll('\\', '/');
+  final idx = normalized.lastIndexOf('/');
+  return idx < 0 ? normalized : normalized.substring(idx + 1);
+}
+
+Future<List<ReceivedDiskFile>> scanReceivedDirectory(String dirPath) async {
+  try {
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) {
+      return const <ReceivedDiskFile>[];
+    }
+    final canonicalDir = await dir.resolveSymbolicLinks();
+    final items = <ReceivedDiskFile>[];
+    await for (final entity in dir.list(followLinks: false)) {
+      if (entity is! File) continue;
+      final name = _extractBaseName(entity.path);
+      if (name.isEmpty ||
+          name.startsWith('.') ||
+          name.toLowerCase().endsWith('.part')) {
+        continue;
+      }
+      final entityType =
+          await FileSystemEntity.type(entity.path, followLinks: false);
+      if (entityType != FileSystemEntityType.file) {
+        continue;
+      }
+      final canonicalFile = await entity.resolveSymbolicLinks();
+      if (File(canonicalFile).parent.path != canonicalDir) {
+        continue;
+      }
+      final stat = await entity.stat();
+      items.add(
+        ReceivedDiskFile(
+          fileName: name,
+          filePath: entity.path,
+          sizeBytes: stat.size,
+          modifiedAt: stat.modified,
+          mimeType: FilePathSafety.normalizeMimeType(name),
+        ),
+      );
+    }
+    items.sort((a, b) {
+      final cmp = b.modifiedAt.compareTo(a.modifiedAt);
+      return cmp != 0 ? cmp : a.fileName.compareTo(b.fileName);
+    });
+    return List<ReceivedDiskFile>.unmodifiable(items);
+  } catch (_) {
+    return const <ReceivedDiskFile>[];
+  }
+}
+
+Future<bool> deleteFileInReceivedDirectory({
+  required String dirPath,
+  required String targetFilePath,
+}) async {
+  try {
+    final dir = Directory(dirPath);
+    if (!await dir.exists()) return false;
+    final canonicalDir = await dir.resolveSymbolicLinks();
+    final name = _extractBaseName(targetFilePath);
+    if (name.isEmpty ||
+        name.startsWith('.') ||
+        name.toLowerCase().endsWith('.part')) {
+      return false;
+    }
+    final entityType =
+        await FileSystemEntity.type(targetFilePath, followLinks: false);
+    if (entityType != FileSystemEntityType.file) {
+      return false;
+    }
+    final file = File(targetFilePath);
+    final canonicalFile = await file.resolveSymbolicLinks();
+    if (File(canonicalFile).parent.path != canonicalDir) {
+      return false;
+    }
+    await file.delete();
+    return true;
+  } catch (_) {
+    return false;
+  }
 }
 
 class MethodChannelPlatformBridge implements PlatformBridge {
@@ -63,6 +149,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       StreamController<SharedFileAttachment>.broadcast();
   final StreamController<void> _quickSendHotkeyController =
       StreamController<void>.broadcast();
+  final StreamController<void> _trayQuickSendController =
+      StreamController<void>.broadcast();
 
   bool _disposed = false;
   Future<String?>? _inFlightTextPoll;
@@ -77,6 +165,9 @@ class MethodChannelPlatformBridge implements PlatformBridge {
 
   @override
   Stream<void> get quickSendHotkeyStream => _quickSendHotkeyController.stream;
+
+  @override
+  Stream<void> get trayQuickSendStream => _trayQuickSendController.stream;
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (_disposed) return null;
@@ -95,6 +186,11 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       case 'onQuickSendHotkey':
         if (!_quickSendHotkeyController.isClosed) {
           _quickSendHotkeyController.add(null);
+        }
+        break;
+      case 'onTrayQuickSend':
+        if (!_trayQuickSendController.isClosed) {
+          _trayQuickSendController.add(null);
         }
         break;
     }
@@ -154,6 +250,46 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       sizeBytes: sizeBytes,
       mimeType: safeMime,
     );
+  }
+
+  List<ReceivedDiskFile> _parseNativeDiskFileList(List<Object?>? rawList) {
+    if (rawList == null || rawList.isEmpty) {
+      return const <ReceivedDiskFile>[];
+    }
+    final items = <ReceivedDiskFile>[];
+    for (final raw in rawList) {
+      if (raw is! Map) continue;
+      final path = raw['path'];
+      final name = raw['name'];
+      final size = raw['size'];
+      final modifiedMs = raw['modifiedMs'];
+      if (path is! String || path.trim().isEmpty) continue;
+      final fileName =
+          (name is String && name.trim().isNotEmpty) ? name : _extractBaseName(path);
+      if (fileName.isEmpty ||
+          fileName.startsWith('.') ||
+          fileName.toLowerCase().endsWith('.part')) {
+        continue;
+      }
+      final sizeBytes = size is int ? size : (size is num ? size.toInt() : 0);
+      final modMs = modifiedMs is int
+          ? modifiedMs
+          : (modifiedMs is num ? modifiedMs.toInt() : 0);
+      items.add(
+        ReceivedDiskFile(
+          fileName: fileName,
+          filePath: path,
+          sizeBytes: sizeBytes < 0 ? 0 : sizeBytes,
+          modifiedAt: DateTime.fromMillisecondsSinceEpoch(modMs),
+          mimeType: FilePathSafety.normalizeMimeType(fileName),
+        ),
+      );
+    }
+    items.sort((a, b) {
+      final cmp = b.modifiedAt.compareTo(a.modifiedAt);
+      return cmp != 0 ? cmp : a.fileName.compareTo(b.fileName);
+    });
+    return List<ReceivedDiskFile>.unmodifiable(items);
   }
 
   @override
@@ -262,6 +398,42 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<List<ReceivedDiskFile>> listReceivedFiles() async {
+    if (_disposed) return const <ReceivedDiskFile>[];
+    if (_isAndroid || (_isWindows && !Platform.isWindows)) {
+      try {
+        final rawList =
+            await _channel.invokeMethod<List<Object?>>('listReceivedFiles');
+        return _parseNativeDiskFileList(rawList);
+      } catch (_) {
+        return const <ReceivedDiskFile>[];
+      }
+    }
+    final dirPath = await getDefaultReceiveDirectory();
+    return scanReceivedDirectory(dirPath);
+  }
+
+  @override
+  Future<bool> deleteReceivedFile(String sourcePath) async {
+    if (_disposed || sourcePath.trim().isEmpty) return false;
+    if (_isAndroid || (_isWindows && !Platform.isWindows)) {
+      try {
+        final ok = await _channel.invokeMethod<bool>('deleteReceivedFile', {
+          'sourcePath': sourcePath,
+        });
+        return ok ?? false;
+      } catch (_) {
+        return false;
+      }
+    }
+    final dirPath = await getDefaultReceiveDirectory();
+    return deleteFileInReceivedDirectory(
+      dirPath: dirPath,
+      targetFilePath: sourcePath,
+    );
+  }
+
+  @override
   Future<bool> exportOrRevealReceivedFile({
     required String sourcePath,
     required String suggestedName,
@@ -306,19 +478,28 @@ class MethodChannelPlatformBridge implements PlatformBridge {
     unawaited(_sharedTextController.close());
     unawaited(_sharedFileController.close());
     unawaited(_quickSendHotkeyController.close());
+    unawaited(_trayQuickSendController.close());
   }
 }
 
 class NoopPlatformBridge implements PlatformBridge {
-  NoopPlatformBridge({String? defaultReceiveDirectory})
-      : _defaultReceiveDir = defaultReceiveDirectory;
+  NoopPlatformBridge({
+    String? defaultReceiveDirectory,
+    List<ReceivedDiskFile>? initialReceivedFiles,
+  })  : _defaultReceiveDir = defaultReceiveDirectory,
+        seededReceivedFiles = List<ReceivedDiskFile>.of(
+          initialReceivedFiles ?? const <ReceivedDiskFile>[],
+        );
 
   final String? _defaultReceiveDir;
+  final List<ReceivedDiskFile> seededReceivedFiles;
   final StreamController<String> _textController =
       StreamController<String>.broadcast();
   final StreamController<SharedFileAttachment> _fileController =
       StreamController<SharedFileAttachment>.broadcast();
   final StreamController<void> _hotkeyController =
+      StreamController<void>.broadcast();
+  final StreamController<void> _trayQuickSendController =
       StreamController<void>.broadcast();
 
   int multicastAcquireCount = 0;
@@ -327,6 +508,7 @@ class NoopPlatformBridge implements PlatformBridge {
   bool? lastEnableGlobalHotkey;
   int desktopConfigCallCount = 0;
   String? lastExportedSourcePath;
+  String? lastDeletedSourcePath;
   String? pendingSharedText;
   SharedFileAttachment? pendingSharedFile;
   SharedFileAttachment? nextPickedFile;
@@ -348,6 +530,12 @@ class NoopPlatformBridge implements PlatformBridge {
   void triggerQuickSendHotkeyForTest() {
     if (!_hotkeyController.isClosed) {
       _hotkeyController.add(null);
+    }
+  }
+
+  void triggerTrayQuickSendForTest() {
+    if (!_trayQuickSendController.isClosed) {
+      _trayQuickSendController.add(null);
     }
   }
 
@@ -401,11 +589,46 @@ class NoopPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<List<ReceivedDiskFile>> listReceivedFiles() async {
+    if (_defaultReceiveDir != null) {
+      return scanReceivedDirectory(_defaultReceiveDir);
+    }
+    return List<ReceivedDiskFile>.unmodifiable(seededReceivedFiles);
+  }
+
+  @override
+  Future<bool> deleteReceivedFile(String sourcePath) async {
+    if (_defaultReceiveDir != null) {
+      final ok = await deleteFileInReceivedDirectory(
+        dirPath: _defaultReceiveDir,
+        targetFilePath: sourcePath,
+      );
+      if (ok) {
+        lastDeletedSourcePath = sourcePath;
+      }
+      return ok;
+    }
+    final before = seededReceivedFiles.length;
+    seededReceivedFiles.removeWhere((f) => f.filePath == sourcePath);
+    final removed = seededReceivedFiles.length < before;
+    if (removed) {
+      lastDeletedSourcePath = sourcePath;
+    }
+    return removed;
+  }
+
+  @override
   Future<bool> exportOrRevealReceivedFile({
     required String sourcePath,
     required String suggestedName,
     required String mimeType,
   }) async {
+    if (_defaultReceiveDir == null) {
+      final inMemory = seededReceivedFiles.any((f) => f.filePath == sourcePath);
+      if (!inMemory) return false;
+      lastExportedSourcePath = sourcePath;
+      return true;
+    }
     if (!await File(sourcePath).exists()) return false;
     lastExportedSourcePath = sourcePath;
     return true;
@@ -425,9 +648,13 @@ class NoopPlatformBridge implements PlatformBridge {
   Stream<void> get quickSendHotkeyStream => _hotkeyController.stream;
 
   @override
+  Stream<void> get trayQuickSendStream => _trayQuickSendController.stream;
+
+  @override
   void dispose() {
     unawaited(_textController.close());
     unawaited(_fileController.close());
     unawaited(_hotkeyController.close());
+    unawaited(_trayQuickSendController.close());
   }
 }

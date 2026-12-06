@@ -1162,6 +1162,358 @@ void main() {
       expect(exportedName, equals('scan_doc.pdf'));
       expect(find.text('已导出或打开已接收文件'), findsOneWidget);
     });
+
+    test('tray menu quick-send remains functional when global hotkey is disabled', () async {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.getData') {
+          return <String, dynamic>{'text': 'tray-quick-send-payload'};
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      const testChannel = MethodChannel('com.fota.test/pr3_tray_quick_send');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(testChannel, (call) async {
+        if (call.method == 'configureDesktopIntegration') return true;
+        if (call.method == 'listReceivedFiles') return <Map<String, Object>>[];
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, null);
+      });
+
+      final bridge = MethodChannelPlatformBridge(
+        channel: testChannel,
+        isAndroidOverride: false,
+        isWindowsOverride: true,
+      );
+      final cipher = AesGcmPayloadCipher();
+      final (winSettings, _) = await _createPairedDevices(cipher: cipher);
+      final router = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          winSettings.copyWith(
+            routePreference: TransferRoutePreference.lanOnly,
+            enableGlobalHotkey: false,
+          ),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+
+      await router.initialize(startNetwork: false);
+      expect(router.settings.enableGlobalHotkey, isFalse);
+
+      // Simulate stray keyboard hotkey event -> must be ignored when disabled:
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+        testChannel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('onQuickSendHotkey'),
+        ),
+        (_) {},
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(router.statusMessage, isNull);
+
+      // Simulate tray context menu selection -> must still execute quick-send:
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+        testChannel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('onTrayQuickSend'),
+        ),
+        (_) {},
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      expect(router.statusMessage, startsWith('托盘快传：'));
+    });
+
+    test('multi-chunk outbound LAN file send cancels immediately on pairing rotation or switch to cloud-only', () async {
+      final cipher = AesGcmPayloadCipher();
+      final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_lancancel_');
+      addTearDown(() => tempRoot.delete(recursive: true));
+
+      final (senderSettings, receiverSettings) =
+          await _createPairedDevices(cipher: cipher);
+
+      final receivedChunkIndices = <int>[];
+      final chunk0AckGate = Completer<void>();
+      final chunk0Arrived = Completer<void>();
+
+      final lanServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => lanServer.close(force: true));
+
+      lanServer.listen((req) async {
+        final rawBody = await utf8.decoder.bind(req).join();
+        final body = jsonDecode(rawBody) as Map<String, dynamic>;
+        final idx = body['chunkIndex'] as int;
+        final totalChunks = body['totalChunks'] as int;
+        final sha = body['fileSha256'] as String;
+        final txId = body['id'] as String;
+        receivedChunkIndices.add(idx);
+
+        if (idx == 0 && !chunk0Arrived.isCompleted) {
+          chunk0Arrived.complete();
+          await chunk0AckGate.future;
+        }
+
+        final ackAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+        final status =
+            idx == totalChunks - 1 ? 'received' : 'chunk_received';
+        final sig = await cipher.signLanFileChunkAck(
+          signingSeed: receiverSettings.deviceSigningSeed,
+          ack: LanFileChunkAckMetadata(
+            protocolVersion: ProtocolConstants.protocolVersion,
+            roomId: senderSettings.roomId,
+            senderId: senderSettings.deviceId,
+            receiverId: receiverSettings.deviceId,
+            transferId: txId,
+            chunkIndex: idx,
+            totalChunks: totalChunks,
+            fileSha256: sha,
+            status: status,
+            ackAtMs: ackAtMs,
+          ),
+        );
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({
+            'protocolVersion': ProtocolConstants.protocolVersion,
+            'status': status,
+            'id': txId,
+            'chunkIndex': idx,
+            'totalChunks': totalChunks,
+            'fileSha256': sha,
+            'receiverId': receiverSettings.deviceId,
+            'ackAtMs': ackAtMs,
+            'signature': sig,
+          }));
+        await req.response.close();
+      });
+
+      final senderRouter = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          senderSettings.copyWith(
+            httpPort: 0,
+            discoveryPort: 0,
+            routePreference: TransferRoutePreference.lanOnly,
+          ),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempRoot.path}/sender_recv',
+        ),
+        autoStart: false,
+      );
+      addTearDown(senderRouter.dispose);
+      await senderRouter.initialize(startNetwork: true);
+
+      // Create a 3-chunk (600 KiB) file:
+      final srcFile = File('${tempRoot.path}/cancel_mid_lan.bin');
+      await srcFile.writeAsBytes(Uint8List(600 * 1024));
+
+      final targetPeer = PeerDevice(
+        deviceId: receiverSettings.deviceId,
+        deviceName: receiverSettings.deviceName,
+        platform: DevicePlatform.android,
+        lanAddress: '127.0.0.1',
+        lanPort: lanServer.port,
+        lanLastSeen: DateTime.now(),
+      );
+
+      final sendFuture = senderRouter.sendFile(srcFile, target: targetPeer);
+      await chunk0Arrived.future;
+
+      // Rotate pairing credentials while chunk 0 is in flight:
+      await senderRouter.resetCredentialsAndStart(startNetwork: false);
+      chunk0AckGate.complete();
+
+      final result = await sendFuture;
+      expect(result.deliveredCount, equals(0));
+      expect(result.failedCount, equals(1));
+      // Subsequent chunks (1 and 2) MUST NOT be sent to the old-group peer:
+      expect(receivedChunkIndices, equals([0]));
+    });
+
+    test('received files remain discoverable, exportable, and deletable after clearHistory() and across app restarts', () async {
+      final cipher = AesGcmPayloadCipher();
+      final tempRoot = await Directory.systemTemp.createTemp('fota_pr3_persist_recv_');
+      addTearDown(() => tempRoot.delete(recursive: true));
+      final andRecvDir = '${tempRoot.path}/android_no_backup_received';
+
+      final (winSettings, andSettings) = await _createPairedDevices(cipher: cipher);
+      final andBridge1 = NoopPlatformBridge(defaultReceiveDirectory: andRecvDir);
+      final andRouter1 = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          andSettings.copyWith(
+            httpPort: 0,
+            discoveryPort: 0,
+            routePreference: TransferRoutePreference.lanOnly,
+          ),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: andBridge1,
+        autoStart: false,
+      );
+      final winRouter = TransferRouter(
+        settingsStore: InMemorySettingsStore(
+          winSettings.copyWith(
+            httpPort: 0,
+            discoveryPort: 0,
+            routePreference: TransferRoutePreference.lanOnly,
+          ),
+        ),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempRoot.path}/win_recv',
+        ),
+        autoStart: false,
+      );
+      addTearDown(winRouter.dispose);
+
+      await andRouter1.initialize(startNetwork: true);
+      await winRouter.initialize(startNetwork: true);
+
+      final srcFile = File('${tempRoot.path}/important_contract.pdf');
+      await srcFile.writeAsBytes(Uint8List.fromList(List<int>.generate(4096, (i) => i % 251)));
+
+      final sendRes = await winRouter.sendFile(
+        srcFile,
+        target: PeerDevice(
+          deviceId: andSettings.deviceId,
+          deviceName: andSettings.deviceName,
+          platform: DevicePlatform.android,
+          lanAddress: '127.0.0.1',
+          lanPort: andRouter1.lanBoundPort,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      expect(sendRes.deliveredCount, equals(1));
+      expect(andRouter1.history.length, equals(1));
+      expect(andRouter1.receivedFiles.length, equals(1));
+      expect(andRouter1.receivedFiles.single.fileName, equals('important_contract.pdf'));
+
+      // 1. Clear transient memory history -> receivedFiles MUST remain accessible:
+      andRouter1.clearHistory();
+      expect(andRouter1.history, isEmpty);
+      expect(andRouter1.receivedFiles.length, equals(1));
+      andRouter1.dispose();
+
+      // 2. Simulate full Android app restart (fresh router with empty _history):
+      final andBridge2 = NoopPlatformBridge(defaultReceiveDirectory: andRecvDir);
+      final restartedRouter = TransferRouter(
+        settingsStore: InMemorySettingsStore(andSettings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: andBridge2,
+        autoStart: false,
+      );
+      addTearDown(restartedRouter.dispose);
+
+      await restartedRouter.initialize(startNetwork: false);
+      expect(restartedRouter.history, isEmpty);
+      expect(restartedRouter.receivedFiles.length, equals(1));
+      final persistedFile = restartedRouter.receivedFiles.single;
+      expect(persistedFile.fileName, equals('important_contract.pdf'));
+
+      // 3. Export via directory-backed entry without needing _history:
+      final exported = await restartedRouter.exportOrRevealDiskFile(persistedFile);
+      expect(exported, isTrue);
+      expect(andBridge2.lastExportedSourcePath, equals(persistedFile.filePath));
+
+      // 4. Delete from receive directory when user cleans up storage:
+      final deleted = await restartedRouter.deleteReceivedDiskFile(persistedFile);
+      expect(deleted, isTrue);
+      expect(restartedRouter.receivedFiles, isEmpty);
+      expect(await File(persistedFile.filePath).exists(), isFalse);
+    });
+
+    testWidgets('HistoryPage renders directory-backed received files when history is empty and supports export & delete', (tester) async {
+      String? exportedPath;
+      String? deletedPath;
+      final mockDiskFiles = <Map<String, Object>>[
+        <String, Object>{
+          'name': 'offline_invoice.pdf',
+          'path': '/data/user/0/com.fota.fota_app/no_backup/received_files/offline_invoice.pdf',
+          'size': 8192,
+          'modifiedMs': 1765000000000,
+        },
+      ];
+
+      const testChannel = MethodChannel('com.fota.test/pr3_disk_files_ui');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(testChannel, (call) async {
+        if (call.method == 'listReceivedFiles') {
+          return List<Map<String, Object>>.of(mockDiskFiles);
+        }
+        if (call.method == 'exportReceivedFile') {
+          final args = call.arguments as Map;
+          exportedPath = args['sourcePath'] as String?;
+          return true;
+        }
+        if (call.method == 'deleteReceivedFile') {
+          final args = call.arguments as Map;
+          deletedPath = args['sourcePath'] as String?;
+          mockDiskFiles.removeWhere((m) => m['path'] == deletedPath);
+          return true;
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, null);
+      });
+
+      final bridge = MethodChannelPlatformBridge(
+        channel: testChannel,
+        isAndroidOverride: true,
+        isWindowsOverride: false,
+      );
+      final router = TransferRouter(
+        settingsStore: InMemorySettingsStore(),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+
+      await router.initialize(startNetwork: false);
+      expect(router.history, isEmpty);
+      expect(router.receivedFiles.length, equals(1));
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(body: HistoryPage(router: router)),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('已保存的接收文件 (1) · 重启保留'), findsOneWidget);
+      expect(find.text('offline_invoice.pdf'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.save_alt));
+      await tester.pumpAndSettle();
+      expect(
+        exportedPath,
+        equals('/data/user/0/com.fota.fota_app/no_backup/received_files/offline_invoice.pdf'),
+      );
+
+      await tester.tap(find.byIcon(Icons.delete_forever_outlined));
+      await tester.pumpAndSettle();
+      expect(
+        deletedPath,
+        equals('/data/user/0/com.fota.fota_app/no_backup/received_files/offline_invoice.pdf'),
+      );
+      expect(find.text('暂无隔空传送记录'), findsOneWidget);
+    });
   });
 }
 

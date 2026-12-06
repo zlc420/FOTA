@@ -49,6 +49,8 @@ class LanTransferService {
   AppSettings? _settings;
   int _settingsGeneration = 0;
   int _inFlightRequests = 0;
+  bool _stopped = false;
+  final Set<HttpClient> _activeOutboundClients = <HttpClient>{};
 
   bool get isRunning => _server != null;
   int? get boundPort => _server?.port;
@@ -62,11 +64,52 @@ class LanTransferService {
     }
   }
 
+  /// Force-closes all active outbound LAN HTTP sockets (e.g. when rotating pairing
+  /// credentials or switching to cloud-only mid-transfer).
+  void abortActiveOutboundTransfers() {
+    final active = _activeOutboundClients.toList(growable: false);
+    _activeOutboundClients.clear();
+    for (final client in active) {
+      client.close(force: true);
+    }
+  }
+
+  bool _isOutboundAllowed(
+    AppSettings snapshot, {
+    int? expectedGeneration,
+    bool Function()? shouldContinue,
+  }) {
+    if (_stopped) {
+      return false;
+    }
+    if (shouldContinue != null && !shouldContinue()) {
+      return false;
+    }
+    if (expectedGeneration != null) {
+      if (isGenerationValid != null && !isGenerationValid!(expectedGeneration)) {
+        return false;
+      }
+      if (_settings != null && _settingsGeneration != expectedGeneration) {
+        return false;
+      }
+    }
+    final active = _settings;
+    if (active != null) {
+      if (active.roomId != snapshot.roomId ||
+          active.pairKey != snapshot.pairKey ||
+          active.routePreference == TransferRoutePreference.cloudOnly) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   Future<void> start(
     AppSettings settings, {
     int settingsGeneration = 0,
   }) async {
     await stop();
+    _stopped = false;
     _settings = settings;
     _settingsGeneration = settingsGeneration;
 
@@ -406,12 +449,22 @@ class LanTransferService {
     required PeerDevice peer,
     required String transferId,
     required String text,
+    int? expectedGeneration,
+    bool Function()? shouldContinue,
   }) async {
     if (!peer.isLanReachable) return false;
+    if (!_isOutboundAllowed(
+      settings,
+      expectedGeneration: expectedGeneration,
+      shouldContinue: shouldContinue,
+    )) {
+      return false;
+    }
     final trustedPeer = settings.trustedPeers[peer.deviceId];
     if (trustedPeer == null) return false;
 
     final client = HttpClient()..connectionTimeout = requestTimeout;
+    _activeOutboundClients.add(client);
     try {
       return await _executeBoundedSend(
         client: client,
@@ -420,10 +473,13 @@ class LanTransferService {
         trustedPeer: trustedPeer,
         transferId: transferId,
         text: text,
+        expectedGeneration: expectedGeneration,
+        shouldContinue: shouldContinue,
       ).timeout(requestTimeout);
     } catch (_) {
       return false;
     } finally {
+      _activeOutboundClients.remove(client);
       client.close(force: true);
     }
   }
@@ -433,16 +489,33 @@ class LanTransferService {
     required PeerDevice peer,
     required String transferId,
     required PreparedOutboundFile preparedFile,
+    int? expectedGeneration,
+    bool Function()? shouldContinue,
     void Function(int completedChunks, int totalChunks)? onProgress,
   }) async {
     if (!peer.isLanReachable) return false;
+    if (!_isOutboundAllowed(
+      settings,
+      expectedGeneration: expectedGeneration,
+      shouldContinue: shouldContinue,
+    )) {
+      return false;
+    }
     final trustedPeer = settings.trustedPeers[peer.deviceId];
     if (trustedPeer == null) return false;
 
     final client = HttpClient()..connectionTimeout = fileChunkTimeout;
+    _activeOutboundClients.add(client);
     try {
       await for (final (chunkIndex, clearBytes)
           in preparedFile.openVerifiedChunks()) {
+        if (!_isOutboundAllowed(
+          settings,
+          expectedGeneration: expectedGeneration,
+          shouldContinue: shouldContinue,
+        )) {
+          return false;
+        }
         final chunkOk = await _executeBoundedFileChunkSend(
           client: client,
           settings: settings,
@@ -452,8 +525,15 @@ class LanTransferService {
           preparedFile: preparedFile,
           chunkIndex: chunkIndex,
           clearBytes: clearBytes,
+          expectedGeneration: expectedGeneration,
+          shouldContinue: shouldContinue,
         ).timeout(fileChunkTimeout);
-        if (!chunkOk) {
+        if (!chunkOk ||
+            !_isOutboundAllowed(
+              settings,
+              expectedGeneration: expectedGeneration,
+              shouldContinue: shouldContinue,
+            )) {
           return false;
         }
         onProgress?.call(chunkIndex + 1, preparedFile.totalChunks);
@@ -462,6 +542,7 @@ class LanTransferService {
     } catch (_) {
       return false;
     } finally {
+      _activeOutboundClients.remove(client);
       client.close(force: true);
     }
   }
@@ -475,6 +556,8 @@ class LanTransferService {
     required PreparedOutboundFile preparedFile,
     required int chunkIndex,
     required List<int> clearBytes,
+    int? expectedGeneration,
+    bool Function()? shouldContinue,
   }) async {
     final watch = Stopwatch()..start();
     Duration remaining() {
@@ -502,7 +585,8 @@ class LanTransferService {
       sentAtMs: sentAtMs,
     );
     final envelope = await cipher.encryptFileChunk(
-      clearBytes: clearBytes is Uint8List ? clearBytes : Uint8List.fromList(clearBytes),
+      clearBytes:
+          clearBytes is Uint8List ? clearBytes : Uint8List.fromList(clearBytes),
       pairKey: settings.pairKey,
       metadata: metadata,
     );
@@ -511,6 +595,14 @@ class LanTransferService {
       metadata: metadata,
       envelope: envelope,
     );
+
+    if (!_isOutboundAllowed(
+      settings,
+      expectedGeneration: expectedGeneration,
+      shouldContinue: shouldContinue,
+    )) {
+      return false;
+    }
 
     final uri = Uri(
       scheme: 'http',
@@ -620,6 +712,8 @@ class LanTransferService {
     required TrustedPeer trustedPeer,
     required String transferId,
     required String text,
+    int? expectedGeneration,
+    bool Function()? shouldContinue,
   }) async {
     final watch = Stopwatch()..start();
     Duration remaining() {
@@ -650,6 +744,14 @@ class LanTransferService {
       metadata: metadata,
       envelope: envelope,
     );
+
+    if (!_isOutboundAllowed(
+      settings,
+      expectedGeneration: expectedGeneration,
+      shouldContinue: shouldContinue,
+    )) {
+      return false;
+    }
 
     final uri = Uri(
       scheme: 'http',
@@ -732,6 +834,9 @@ class LanTransferService {
   }
 
   Future<void> stop() async {
+    _stopped = true;
+    _settings = null;
+    abortActiveOutboundTransfers();
     await _server?.close(force: true);
     _server = null;
   }

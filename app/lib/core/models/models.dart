@@ -157,6 +157,24 @@ class SharedFileAttachment {
   }
 }
 
+class ReceivedDiskFile {
+  const ReceivedDiskFile({
+    required this.fileName,
+    required this.filePath,
+    required this.sizeBytes,
+    required this.modifiedAt,
+    this.mimeType = 'application/octet-stream',
+  });
+
+  final String fileName;
+  final String filePath;
+  final int sizeBytes;
+  final DateTime modifiedAt;
+  final String mimeType;
+
+  bool get isImage => mimeType.toLowerCase().startsWith('image/');
+}
+
 class TransferRecord {
   const TransferRecord({
     required this.id,
@@ -195,6 +213,7 @@ class TransferRecord {
     String? peerName,
     DeliveryStatus? deliveryStatus,
     String? savedPath,
+    bool clearSavedPath = false,
     int? completedChunks,
     int? totalChunks,
   }) {
@@ -210,7 +229,7 @@ class TransferRecord {
       fileName: fileName,
       fileSize: fileSize,
       mimeType: mimeType,
-      savedPath: savedPath ?? this.savedPath,
+      savedPath: clearSavedPath ? null : (savedPath ?? this.savedPath),
       completedChunks: completedChunks ?? this.completedChunks,
       totalChunks: totalChunks ?? this.totalChunks,
     );

@@ -360,8 +360,9 @@ void FlutterWindow::ShowTrayContextMenu() {
   }
 
   ::AppendMenuW(menu, MF_STRING, kMenuOpenId, L"打开 FOTA 主界面");
-  ::AppendMenuW(menu, MF_STRING, kMenuQuickSendId,
-                L"一键发送剪贴板 (Ctrl+Alt+S)");
+  ::AppendMenuW(
+      menu, MF_STRING, kMenuQuickSendId,
+      hotkey_registered_ ? L"一键发送剪贴板 (Ctrl+Alt+S)" : L"一键发送剪贴板");
   ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   ::AppendMenuW(menu, MF_STRING, kMenuQuitId, L"退出 FOTA");
 
@@ -381,7 +382,7 @@ void FlutterWindow::ShowTrayContextMenu() {
   } else if (selected == static_cast<int>(kMenuQuickSendId)) {
     if (platform_channel_) {
       platform_channel_->InvokeMethod(
-          "onQuickSendHotkey", std::make_unique<flutter::EncodableValue>());
+          "onTrayQuickSend", std::make_unique<flutter::EncodableValue>());
     }
   } else if (selected == static_cast<int>(kMenuQuitId)) {
     is_quitting_ = true;
