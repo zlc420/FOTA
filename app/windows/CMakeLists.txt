@@ -90,11 +90,13 @@ endif()
 # Bundle MSVC C++ redistributable runtime DLLs (vcruntime140.dll, msvcp140.dll, etc.)
 # so the Release zip runs out of the box on clean Windows 10/11 installations.
 set(CMAKE_INSTALL_UCRT_LIBRARIES FALSE)
+set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
 include(InstallRequiredSystemLibraries)
 if(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS)
-  install(FILES ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
+  install(PROGRAMS ${CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS}
     DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
+    COMPONENT Runtime
+    OPTIONAL)
 endif()
 
 # Copy the native assets provided by the hook/build.dart from all packages.
