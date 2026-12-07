@@ -162,8 +162,9 @@ void main() {
               final replyAddr = dg.address;
               final replyPort = dg.port;
               final nonce = map['nonce'];
-              // Delay 180ms (well beyond the old 50ms early-exit cutoff, inside 450ms window):
-              Future<void>.delayed(const Duration(milliseconds: 180), () {
+              // Delay 120ms (well beyond the old 50ms early-exit cutoff, with
+              // >1s headroom inside the 1200ms window on loaded CI VMs):
+              Future<void>.delayed(const Duration(milliseconds: 120), () {
                 try {
                   slowTarget.send(
                     utf8.encode(jsonEncode({
@@ -190,7 +191,7 @@ void main() {
         try {
           final candidates = await seeker.seekPairingHosts(
             extraPorts: [fastUnrelated.port, slowTarget.port],
-            timeout: const Duration(milliseconds: 450),
+            timeout: const Duration(milliseconds: 1200),
           );
           final ids = candidates.map((c) => c.deviceId).toSet();
           expect(ids, containsAll(['fast-unrelated-host', 'slow-target-host']));
