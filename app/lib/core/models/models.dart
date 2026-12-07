@@ -78,12 +78,14 @@ class SendResult {
     this.deliveredCount = 0,
     this.submittedCount = 0,
     this.failedCount = 0,
+    this.deliveredPeerIds = const <String>[],
   });
 
   final String message;
   final int deliveredCount;
   final int submittedCount;
   final int failedCount;
+  final List<String> deliveredPeerIds;
 
   /// True only when at least one peer has cryptographically acknowledged receipt
   /// and no targeted peer failed (preventing text loss on partial delivery).

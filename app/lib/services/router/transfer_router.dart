@@ -261,6 +261,9 @@ class TransferRouter extends ChangeNotifier {
   final Map<String, (String, int)> _lastKnownLan = {};
   final Set<String> _probingPeers = <String>{};
   String? _lastClipboardDigest;
+  String? _partialClipboardDigest;
+  int? _partialClipboardGen;
+  final Set<String> _partialClipboardDeliveredPeers = <String>{};
   int _clipboardDigestEpoch = 0;
   int? _clipboardRetryGen;
   DateTime? _clipboardRetryNotBefore;
@@ -346,6 +349,17 @@ class TransferRouter extends ChangeNotifier {
   }
 
   bool get _hasReachableTrustedPeer => onlineTrustedPeers.isNotEmpty;
+
+  bool get _hasReachableUnsyncedClipboardPeer {
+    if (_partialClipboardDigest == null ||
+        _partialClipboardGen != _pairingGeneration ||
+        _partialClipboardDeliveredPeers.isEmpty) {
+      return _hasReachableTrustedPeer;
+    }
+    return onlineTrustedPeers.any(
+      (p) => !_partialClipboardDeliveredPeers.contains(p.deviceId),
+    );
+  }
 
   void _storeFileDrafts(List<SharedFileAttachment> files) {
     if (files.isEmpty) return;
@@ -576,7 +590,22 @@ class TransferRouter extends ChangeNotifier {
       if (_clipboardDigestEpoch == digestEpoch &&
           await _readClipboardSafely() == text &&
           _clipboardDigestEpoch == digestEpoch) {
-        await _rememberClipboardDigest(text);
+        final coveredIds = <String>{
+          ...result.deliveredPeerIds,
+          if (!hasFailedRecipients && target != null) target.deviceId,
+        };
+        if (!hasFailedRecipients &&
+            target == null &&
+            result.deliveredCount >= _settings.trustedPeers.length) {
+          await _rememberClipboardDigest(text);
+        } else if (coveredIds.isNotEmpty) {
+          await _recordClipboardDelivered(
+            text,
+            digestEpoch: digestEpoch,
+            expectedGen: expectedGen,
+            deliveredPeerIds: coveredIds,
+          );
+        }
       }
       if (_disposed) return result;
       if (!fromClipboard && hasFailedRecipients) {
@@ -770,6 +799,9 @@ class TransferRouter extends ChangeNotifier {
     final digest = await _clipboardDigestOf(text);
     if (epoch != _clipboardDigestEpoch) return;
     _lastClipboardDigest = digest;
+    _partialClipboardDigest = null;
+    _partialClipboardGen = null;
+    _partialClipboardDeliveredPeers.clear();
     _clipboardDigestLoaded = true;
     _clipboardDigestWriteOp = _clipboardDigestWriteOp.then((_) async {
       if (epoch == _clipboardDigestEpoch) {
@@ -777,6 +809,38 @@ class TransferRouter extends ChangeNotifier {
       }
     });
     await _clipboardDigestWriteOp;
+  }
+
+  Future<void> _recordClipboardDelivered(
+    String text, {
+    required int digestEpoch,
+    required int expectedGen,
+    required Iterable<String> deliveredPeerIds,
+  }) async {
+    if (_disposed ||
+        expectedGen != _pairingGeneration ||
+        _clipboardDigestEpoch != digestEpoch) {
+      return;
+    }
+    final digest = await _clipboardDigestOf(text);
+    if (_disposed ||
+        expectedGen != _pairingGeneration ||
+        _clipboardDigestEpoch != digestEpoch) {
+      return;
+    }
+    if (_partialClipboardGen != expectedGen ||
+        _partialClipboardDigest != digest) {
+      _partialClipboardGen = expectedGen;
+      _partialClipboardDigest = digest;
+      _partialClipboardDeliveredPeers.clear();
+    }
+    _partialClipboardDeliveredPeers.addAll(deliveredPeerIds);
+    final allTrustedCovered = _settings.trustedPeers.isNotEmpty &&
+        _settings.trustedPeers.keys
+            .every(_partialClipboardDeliveredPeers.contains);
+    if (allTrustedCovered && _clipboardDigestEpoch == digestEpoch) {
+      await _rememberClipboardDigest(text);
+    }
   }
 
   Future<String?> _readClipboardSafely() async {
@@ -818,35 +882,167 @@ class TransferRouter extends ChangeNotifier {
     if (text.length > ProtocolConstants.maxSharedTextChars) return;
     await _ensureClipboardDigestLoaded();
     final digest = await _clipboardDigestOf(text);
-    if (!isEligible() || gen != _pairingGeneration) return;
+    if (!isEligible() ||
+        gen != _pairingGeneration ||
+        _clipboardDigestEpoch != digestEpoch) {
+      return;
+    }
     if (digest == _lastClipboardDigest) {
       _clipboardRetryGen = null;
       return;
     }
-    if (!_hasReachableTrustedPeer) {
+    if (_partialClipboardGen != gen || _partialClipboardDigest != digest) {
+      _partialClipboardGen = gen;
+      _partialClipboardDigest = digest;
+      _partialClipboardDeliveredPeers.clear();
+    }
+
+    Set<String> unsyncedTrustedIds() => _settings.trustedPeers.keys
+        .where((id) => !_partialClipboardDeliveredPeers.contains(id))
+        .toSet();
+
+    List<PeerDevice> unsyncedOnlinePeers() {
+      final need = unsyncedTrustedIds();
+      return onlineTrustedPeers
+          .where((p) => need.contains(p.deviceId))
+          .toList(growable: false);
+    }
+
+    if (unsyncedTrustedIds().isEmpty) {
+      _clipboardRetryGen = null;
+      if (_clipboardDigestEpoch == digestEpoch) {
+        await _rememberClipboardDigest(text);
+      }
+      return;
+    }
+
+    if (unsyncedOnlinePeers().isEmpty) {
+      _clipboardRetryGen = null;
       await _reviveTrustedPeersViaProbe();
-      if (!isEligible() || gen != _pairingGeneration) return;
-      // Leave the digest untouched and retry once a paired device appears.
-      if (!_hasReachableTrustedPeer) {
+      if (!isEligible() ||
+          gen != _pairingGeneration ||
+          _clipboardDigestEpoch != digestEpoch) {
+        return;
+      }
+      // Leave the global digest untouched and retry once an unsynced peer appears.
+      if (unsyncedOnlinePeers().isEmpty) {
         _markClipboardRetryPending(gen, backoff: Duration.zero);
         return;
       }
     }
-    if (!isEligible() || gen != _pairingGeneration) return;
-    final result = await sendText(text);
-    if (_disposed) return;
-    if (result.deliveredCount > 0) {
-      _clipboardRetryGen = null;
-      // Commit the synced digest only after a confirmed delivery, and only if
-      // no newer clipboard update (e.g. an incoming transfer written to the
-      // local clipboard while sendText was in flight) has superseded it.
-      if (_clipboardDigestEpoch == digestEpoch) {
-        await _rememberClipboardDigest(text);
+    if (!isEligible() ||
+        gen != _pairingGeneration ||
+        _clipboardDigestEpoch != digestEpoch) {
+      return;
+    }
+
+    if (_settings.trustedPeers.length <= 1) {
+      final result = await sendText(text);
+      if (_disposed) return;
+      if (result.deliveredCount > 0 && result.failedCount == 0) {
+        _clipboardRetryGen = null;
+        if (_clipboardDigestEpoch == digestEpoch) {
+          await _rememberClipboardDigest(text);
+        }
+        _emitNotice('剪贴板已同步：${result.message}');
+      } else if (isEligible() &&
+          gen == _pairingGeneration &&
+          _clipboardDigestEpoch == digestEpoch) {
+        _markClipboardRetryPending(gen, backoff: const Duration(seconds: 5));
+        _emitNotice('剪贴板同步失败：${result.message}');
       }
-      _emitNotice('剪贴板已同步：${result.message}');
+      return;
+    }
+
+    // Multi-peer per-recipient synchronization: deliver only to trusted peers
+    // that have not yet received this clipboard digest, and keep retry
+    // eligibility open until every trusted peer has acknowledged it.
+    final newlyDelivered = <String>[];
+    var failedNow = 0;
+    SendResult lastResult = const SendResult(message: '');
+
+    Future<void> deliverToTargets(List<PeerDevice> targets) async {
+      for (final peer in targets) {
+        if (!isEligible() ||
+            gen != _pairingGeneration ||
+            _clipboardDigestEpoch != digestEpoch) {
+          return;
+        }
+        final r = await sendText(text, target: peer);
+        if (_disposed) return;
+        lastResult = r;
+        if (r.deliveredCount > 0 && r.failedCount == 0) {
+          newlyDelivered.add(peer.deviceId);
+          _partialClipboardDeliveredPeers.add(peer.deviceId);
+        } else {
+          failedNow++;
+        }
+      }
+    }
+
+    final attemptedIds = <String>{};
+    final initialTargets = unsyncedOnlinePeers();
+    attemptedIds.addAll(initialTargets.map((p) => p.deviceId));
+    await deliverToTargets(initialTargets);
+    if (_disposed) return;
+
+    // If any trusted peer was not online initially (e.g. Wi-Fi power saving
+    // dropped its UDP heartbeats), probe offline trusted peers now and deliver
+    // to any newly revived unsynced peers in the same pass.
+    if (isEligible() &&
+        gen == _pairingGeneration &&
+        _clipboardDigestEpoch == digestEpoch &&
+        unsyncedTrustedIds().any((id) => !attemptedIds.contains(id))) {
+      _clipboardRetryGen = null;
+      await _reviveTrustedPeersViaProbe();
+      if (isEligible() &&
+          gen == _pairingGeneration &&
+          _clipboardDigestEpoch == digestEpoch) {
+        final revivedTargets = unsyncedOnlinePeers()
+            .where((p) => !attemptedIds.contains(p.deviceId))
+            .toList(growable: false);
+        if (revivedTargets.isNotEmpty) {
+          await deliverToTargets(revivedTargets);
+        }
+      }
+    }
+    if (_disposed) return;
+
+    if (newlyDelivered.isNotEmpty) {
+      await _recordClipboardDelivered(
+        text,
+        digestEpoch: digestEpoch,
+        expectedGen: gen,
+        deliveredPeerIds: newlyDelivered,
+      );
+    }
+    if (_disposed || _clipboardDigestEpoch != digestEpoch && _lastClipboardDigest != digest) {
+      return;
+    }
+
+    final hasRemainingUnsynced = isEligible() &&
+        gen == _pairingGeneration &&
+        _lastClipboardDigest != digest &&
+        unsyncedTrustedIds().isNotEmpty;
+    if (!hasRemainingUnsynced) {
+      _clipboardRetryGen = null;
+      if (newlyDelivered.isNotEmpty) {
+        _emitNotice('剪贴板已同步：${lastResult.message}');
+      }
     } else if (isEligible() && gen == _pairingGeneration) {
-      _markClipboardRetryPending(gen, backoff: const Duration(seconds: 5));
-      _emitNotice('剪贴板同步失败：${result.message}');
+      _markClipboardRetryPending(
+        gen,
+        backoff: failedNow > 0 ? const Duration(seconds: 5) : Duration.zero,
+      );
+      if (newlyDelivered.isNotEmpty && failedNow > 0) {
+        _emitNotice(
+          '剪贴板部分同步：已送达 ${newlyDelivered.length} 台，失败 $failedNow 台稍后自动重试',
+        );
+      } else if (newlyDelivered.isNotEmpty) {
+        _emitNotice('剪贴板已同步：${lastResult.message}');
+      } else {
+        _emitNotice('剪贴板同步失败：${lastResult.message}');
+      }
     }
   }
 
@@ -855,8 +1051,8 @@ class TransferRouter extends ChangeNotifier {
     _clipboardRetryNotBefore = DateTime.now().add(backoff);
   }
 
-  /// Re-runs a clipboard check that was deferred because no paired device was
-  /// reachable (or delivery failed), once presence information improves.
+  /// Re-runs a clipboard check that was deferred because an unsynced paired
+  /// device was not reachable (or delivery failed), once presence improves.
   void _maybeRetryPendingClipboardSync() {
     final pendingGen = _clipboardRetryGen;
     if (pendingGen == null || _disposed) return;
@@ -864,7 +1060,7 @@ class TransferRouter extends ChangeNotifier {
       _clipboardRetryGen = null;
       return;
     }
-    if (!_hasReachableTrustedPeer) return;
+    if (!_hasReachableUnsyncedClipboardPeer) return;
     final notBefore = _clipboardRetryNotBefore;
     if (notBefore != null && DateTime.now().isBefore(notBefore)) return;
     _clipboardRetryGen = null;
@@ -1283,10 +1479,16 @@ class TransferRouter extends ChangeNotifier {
     if (pairingChanged) {
       _pairingGeneration++;
       _peers.clear();
+      _partialClipboardDigest = null;
+      _partialClipboardGen = null;
+      _partialClipboardDeliveredPeers.clear();
       _lanTransfer.abortActiveOutboundTransfers();
       _cloudRelay.abortActiveOutboundTransfers();
       await _inboundFileCoordinator.abortAllSessions();
     } else if (peersChanged) {
+      _partialClipboardDeliveredPeers.removeWhere(
+        (id) => !updated.trustedPeers.containsKey(id),
+      );
       _lanTransfer.abortActiveOutboundTransfers();
       _cloudRelay.abortActiveOutboundTransfers();
     }
@@ -1771,13 +1973,19 @@ class TransferRouter extends ChangeNotifier {
   }
 
   SendResult _summarizeOutcomes(
-    List<(DeliveryStatus, TransportChannel)> outcomes,
-  ) {
+    List<(DeliveryStatus, TransportChannel)> outcomes, {
+    List<String> peerIds = const <String>[],
+  }) {
     var lanDelivered = 0;
     var cloudDelivered = 0;
     var failed = 0;
-    for (final (status, ch) in outcomes) {
+    final deliveredIds = <String>[];
+    for (var i = 0; i < outcomes.length; i++) {
+      final (status, ch) = outcomes[i];
       if (status == DeliveryStatus.delivered) {
+        if (i < peerIds.length) {
+          deliveredIds.add(peerIds[i]);
+        }
         if (ch == TransportChannel.lan) {
           lanDelivered++;
         } else {
@@ -1794,17 +2002,20 @@ class TransferRouter extends ChangeNotifier {
         return SendResult(
           message: '对端已接收：局域网直连 $lanDelivered 台 + 云端中转 $cloudDelivered 台',
           deliveredCount: totalDelivered,
+          deliveredPeerIds: List<String>.unmodifiable(deliveredIds),
         );
       }
       if (lanDelivered > 0) {
         return SendResult(
           message: '已通过局域网直连送达 $lanDelivered 台设备',
           deliveredCount: lanDelivered,
+          deliveredPeerIds: List<String>.unmodifiable(deliveredIds),
         );
       }
       return SendResult(
         message: '已通过云端加密中转送达 $cloudDelivered 台设备',
         deliveredCount: cloudDelivered,
+        deliveredPeerIds: List<String>.unmodifiable(deliveredIds),
       );
     }
 
@@ -1813,6 +2024,7 @@ class TransferRouter extends ChangeNotifier {
         message: '部分送达：成功 $totalDelivered 台，失败 $failed 台',
         deliveredCount: totalDelivered,
         failedCount: failed,
+        deliveredPeerIds: List<String>.unmodifiable(deliveredIds),
       );
     }
 
@@ -1864,6 +2076,7 @@ class TransferRouter extends ChangeNotifier {
         return SendResult(
           message: '已通过${outcome.$2.label}送达 ${trusted.displayName}',
           deliveredCount: 1,
+          deliveredPeerIds: <String>[target.deviceId],
         );
       }
       final reason = _lastSendFailureReason;
@@ -1907,7 +2120,10 @@ class TransferRouter extends ChangeNotifier {
       }),
     );
 
-    return _summarizeOutcomes(outcomes);
+    return _summarizeOutcomes(
+      outcomes,
+      peerIds: peerSnapshot.map((p) => p.deviceId).toList(growable: false),
+    );
   }
 
   /// Streams [file] in 256 KiB E2EE chunks to [target] or all online trusted peers,
@@ -2256,8 +2472,26 @@ class TransferRouter extends ChangeNotifier {
       return const SendResult(message: '发送已取消（配对组已变更）');
     }
     final result = await sendText(text, target: target);
-    if (result.deliveredCount > 0 && _clipboardDigestEpoch == digestEpoch) {
-      await _rememberClipboardDigest(text);
+    if (!_disposed &&
+        result.deliveredCount > 0 &&
+        gen == _pairingGeneration &&
+        _clipboardDigestEpoch == digestEpoch) {
+      final coveredIds = <String>{
+        ...result.deliveredPeerIds,
+        if (result.failedCount == 0 && target != null) target.deviceId,
+      };
+      if (result.failedCount == 0 &&
+          target == null &&
+          result.deliveredCount >= _settings.trustedPeers.length) {
+        await _rememberClipboardDigest(text);
+      } else if (coveredIds.isNotEmpty) {
+        await _recordClipboardDelivered(
+          text,
+          digestEpoch: digestEpoch,
+          expectedGen: gen,
+          deliveredPeerIds: coveredIds,
+        );
+      }
     }
     return result;
   }

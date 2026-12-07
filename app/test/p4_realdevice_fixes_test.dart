@@ -27,22 +27,26 @@ class _RecordingQuickRouter extends TransferRouter {
     required AppSettings initialSettings,
     required NoopPlatformBridge bridge,
     _ClipboardHook? clipboardHook,
+    ClipboardSyncStore? clipboardSyncStore,
   }) : this._internal(
           initialSettings: initialSettings,
           bridge: bridge,
           clipboardHook: clipboardHook ?? _ClipboardHook(),
+          clipboardSyncStore: clipboardSyncStore,
         );
 
   _RecordingQuickRouter._internal({
     required AppSettings initialSettings,
     required NoopPlatformBridge bridge,
     required this.clipboardHook,
+    ClipboardSyncStore? clipboardSyncStore,
   }) : super(
           initialSettings: initialSettings,
           settingsStore: InMemorySettingsStore(initialSettings),
           replayStore: InMemoryReplayStore(),
           platformBridge: bridge,
-          clipboardSyncStore: InMemoryClipboardSyncStore(),
+          clipboardSyncStore:
+              clipboardSyncStore ?? InMemoryClipboardSyncStore(),
           clipboardReader: () => clipboardHook.read(),
           clipboardWriter: (_) async {},
           primeClipboardOnStart: false,
@@ -54,6 +58,7 @@ class _RecordingQuickRouter extends TransferRouter {
   final List<(String fileName, String? targetId)> sentFiles = [];
   final List<(String text, String? targetId)> sentTexts = [];
   SendResult? nextTextResult;
+  SendResult Function(String text, PeerDevice? target)? onSendText;
   Future<TrustedPeer> Function(String rawCode)? onPairWithCode;
 
   @override
@@ -86,6 +91,10 @@ class _RecordingQuickRouter extends TransferRouter {
   @override
   Future<SendResult> sendText(String text, {PeerDevice? target}) async {
     sentTexts.add((text, target?.deviceId));
+    final handler = onSendText;
+    if (handler != null) {
+      return handler(text, target);
+    }
     final override = nextTextResult;
     if (override != null) {
       nextTextResult = null;
@@ -94,6 +103,9 @@ class _RecordingQuickRouter extends TransferRouter {
     return SendResult(
       message: '已送达 ${target?.deviceName ?? "全部在线设备"}',
       deliveredCount: target != null ? 1 : onlineTrustedPeers.length,
+      deliveredPeerIds: target != null
+          ? <String>[target.deviceId]
+          : onlineTrustedPeers.map((p) => p.deviceId).toList(growable: false),
     );
   }
 }
@@ -1618,6 +1630,153 @@ void main() {
       await Future<void>.delayed(const Duration(milliseconds: 180));
 
       expect(router.sentTexts, isEmpty);
+    });
+
+    test('multi-peer automatic clipboard sync tracks per-recipient delivery '
+        'and retries failed or offline peers without sending duplicates',
+        () async {
+      final cipher = AesGcmPayloadCipher();
+      final pub1 =
+          await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      final pub2 =
+          await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      const peer1Id = 'peer-multi-pc-1';
+      const peer2Id = 'peer-multi-pc-2';
+
+      final settings = _settings('MultiPeer-Phone').copyWith(
+        clipboardSync: true,
+        trustedPeers: {
+          peer1Id: TrustedPeer(
+            deviceId: peer1Id,
+            publicKey: pub1,
+            displayName: '办公台式机',
+            platform: DevicePlatform.windows,
+          ),
+          peer2Id: TrustedPeer(
+            deviceId: peer2Id,
+            publicKey: pub2,
+            displayName: '随身笔记本',
+            platform: DevicePlatform.windows,
+          ),
+        },
+      );
+      final bridge = NoopPlatformBridge();
+      final syncStore = InMemoryClipboardSyncStore();
+      var currentClip = '第一次多端剪贴板内容';
+      var readCount = 0;
+      final hook = _ClipboardHook()
+        ..read = () async {
+          readCount++;
+          return currentClip;
+        };
+      final router = _RecordingQuickRouter(
+        initialSettings: settings,
+        bridge: bridge,
+        clipboardHook: hook,
+        clipboardSyncStore: syncStore,
+      );
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: false);
+
+      final peer1Online = PeerDevice(
+        deviceId: peer1Id,
+        deviceName: '办公台式机',
+        platform: DevicePlatform.windows,
+        lanAddress: '127.0.0.1',
+        lanPort: 45881,
+        lanLastSeen: DateTime.now(),
+      );
+      final peer2Online = PeerDevice(
+        deviceId: peer2Id,
+        deviceName: '随身笔记本',
+        platform: DevicePlatform.windows,
+        lanAddress: '127.0.0.1',
+        lanPort: 45882,
+        lanLastSeen: DateTime.now(),
+      );
+      router.debugInjectLanPeer(peer1Online);
+      router.debugInjectLanPeer(peer2Online);
+
+      // 1. Both peers online, but peer2 fails on the first check:
+      var failPeer2 = true;
+      router.onSendText = (text, target) {
+        if (target?.deviceId == peer2Id && failPeer2) {
+          return const SendResult(
+            message: '发送给 随身笔记本 失败',
+            failedCount: 1,
+          );
+        }
+        return SendResult(
+          message: '已送达 ${target?.deviceName}',
+          deliveredCount: 1,
+          deliveredPeerIds:
+              target != null ? <String>[target.deviceId] : const <String>[],
+        );
+      };
+
+      bridge.triggerClipboardCheckForTest();
+      await _waitUntil(() => router.sentTexts.length == 2);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      expect(
+        router.sentTexts,
+        equals([
+          ('第一次多端剪贴板内容', peer1Id),
+          ('第一次多端剪贴板内容', peer2Id),
+        ]),
+      );
+      // Global digest MUST NOT be committed while peer2 is still unsynced:
+      expect(await syncStore.readDigest(), isNull);
+
+      // Next explicit clipboard check retries ONLY peer2 (no duplicate to peer1)
+      // and commits the global digest once all trusted peers are covered:
+      failPeer2 = false;
+      bridge.triggerClipboardCheckForTest();
+      await _waitUntil(() => router.sentTexts.length == 3);
+      await _waitUntil(() => syncStore.digest != null);
+
+      expect(router.sentTexts.last, equals(('第一次多端剪贴板内容', peer2Id)));
+      final firstCommittedDigest = await syncStore.readDigest();
+      expect(firstCommittedDigest, isNotNull);
+
+      // Further checks with unchanged clipboard send nothing:
+      bridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(router.sentTexts.length, equals(3));
+
+      // 2. Peer 2 goes offline; new clipboard text delivers immediately to
+      //    online Peer 1 and automatically delivers ONLY to Peer 2 when Peer 2
+      //    reconnects later:
+      router.debugForgetLanPeer(peer2Id, keepLastKnown: false);
+      currentClip = '第二次多端剪贴板（笔记本离线后复制）';
+      bridge.triggerClipboardCheckForTest();
+      await _waitUntil(() => router.sentTexts.length == 4);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+
+      expect(
+        router.sentTexts.last,
+        equals(('第二次多端剪贴板（笔记本离线后复制）', peer1Id)),
+      );
+      // Global digest stays at firstCommittedDigest until offline peer2 gets it:
+      expect(await syncStore.readDigest(), equals(firstCommittedDigest));
+
+      // Routine LAN heartbeats from already-synced peer1 do not trigger
+      // redundant clipboard reads or duplicate sends:
+      final readsBeforePeer1Heartbeat = readCount;
+      router.debugInjectLanPeer(peer1Online);
+      await Future<void>.delayed(const Duration(milliseconds: 60));
+      expect(readCount, equals(readsBeforePeer1Heartbeat));
+      expect(router.sentTexts.length, equals(4));
+
+      // As soon as peer2 comes online, automatic retry delivers ONLY to peer2:
+      router.debugInjectLanPeer(peer2Online);
+      await _waitUntil(() => router.sentTexts.length == 5);
+      await _waitUntil(() => syncStore.digest != firstCommittedDigest);
+
+      expect(
+        router.sentTexts.last,
+        equals(('第二次多端剪贴板（笔记本离线后复制）', peer2Id)),
+      );
     });
   });
 }
