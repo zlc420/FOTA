@@ -1,0 +1,18 @@
+# Copy this file to `Caddyfile` in `relay-server/` and set `RELAY_DOMAIN=relay.example.com` in `.env`.
+# Client Relay URL to configure in FOTA Settings: wss://<RELAY_DOMAIN>/ws
+
+{$RELAY_DOMAIN} {
+	encode zstd gzip
+
+	@fota_endpoints {
+		path /ws /healthz
+	}
+
+	handle @fota_endpoints {
+		reverse_proxy fota-relay:8080
+	}
+
+	handle {
+		respond "FOTA Encrypted Relay Active" 200
+	}
+}

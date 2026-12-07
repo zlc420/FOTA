@@ -1,0 +1,497 @@
+name: FOTA Release & Test Package Builder
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_label:
+        description: 'Package version label (letters, digits, dots, underscores, hyphens)'
+        required: true
+        default: 'v0.2.0-rc1'
+        type: string
+      publish_github_release:
+        description: 'Publish/update a GitHub Release (marked Pre-release on workflow_dispatch)'
+        required: false
+        default: false
+        type: boolean
+      allow_ephemeral_test_signing:
+        description: 'Allow 1-day ephemeral test keystore on workflow_dispatch if ANDROID_* secrets are unset'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-metadata:
+    name: Validate Version & Quality Gate
+    runs-on: ubuntu-latest
+    outputs:
+      safe_version: ${{ steps.meta.outputs.safe_version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate and normalize version label
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version_label }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            RAW_VER="$REF_NAME"
+          else
+            RAW_VER="$INPUT_VERSION"
+          fi
+          if [[ ! "$RAW_VER" =~ ^v?[0-9A-Za-z][0-9A-Za-z._-]{0,62}$ ]] || [[ "$RAW_VER" == *".."* ]]; then
+            echo "ERROR: Invalid version label '$RAW_VER'. Use [A-Za-z0-9._-] without '..'."
+            exit 1
+          fi
+          echo "safe_version=$RAW_VER" >> "$GITHUB_OUTPUT"
+          echo "Validated version label: $RAW_VER"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Run Go Relay vet & race tests
+        working-directory: relay-server
+        run: |
+          go vet ./...
+          go test -race -count=5 ./...
+
+      - name: Run Flutter analyze & full test suite (including live WSS E2E)
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  package-relay-server:
+    name: Package Go Cloud Relay Binaries
+    needs: prepare-metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+
+      - name: Build cross-platform static relay binaries
+        env:
+          SAFE_VERSION: ${{ needs.prepare-metadata.outputs.safe_version }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/out-relay"
+          STAGE_ROOT="$RUNNER_TEMP/stage-relay"
+          mkdir -p "$OUT_DIR"
+
+          for TARGET in "linux:amd64:" "linux:arm64:" "windows:amd64:.exe"; do
+            IFS=":" read -r GOOS GOARCH EXT <<< "$TARGET"
+            PKG_DIR="$STAGE_ROOT/fota-relay-${GOOS}-${GOARCH}"
+            mkdir -p "$PKG_DIR"
+
+            (
+              cd relay-server
+              CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+                go build -trimpath -ldflags="-s -w" \
+                -o "$PKG_DIR/fota-relay${EXT}" .
+            )
+            cp relay-server/Dockerfile "$PKG_DIR/"
+            cp relay-server/go.mod "$PKG_DIR/"
+            cp relay-server/go.sum "$PKG_DIR/"
+            cp relay-server/main.go "$PKG_DIR/"
+            cp relay-server/docker-compose.yml "$PKG_DIR/"
+            cp relay-server/Caddyfile.example "$PKG_DIR/"
+            cp docs/DEPLOYMENT_AND_TESTING.md "$PKG_DIR/"
+
+            if [[ "$GOOS" == "windows" ]]; then
+              (
+                cd "$STAGE_ROOT"
+                zip -rq "$OUT_DIR/fota-${SAFE_VERSION}-relay-${GOOS}-${GOARCH}.zip" "fota-relay-${GOOS}-${GOARCH}"
+              )
+            else
+              tar -C "$STAGE_ROOT" -czf \
+                "$OUT_DIR/fota-${SAFE_VERSION}-relay-${GOOS}-${GOARCH}.tar.gz" \
+                "fota-relay-${GOOS}-${GOARCH}"
+            fi
+          done
+          ls -lh "$OUT_DIR"
+
+      - name: Upload Relay Server packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-relay-server
+          path: ${{ runner.temp }}/out-relay/*
+          if-no-files-found: error
+          retention-days: 14
+
+  package-android:
+    name: Package Signed Android APKs
+    needs: prepare-metadata
+    runs-on: ubuntu-latest
+    outputs:
+      signing_mode: ${{ steps.sign_build.outputs.signing_mode }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Install Flutter dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Configure signing, build split-ABI APKs, and verify signatures
+        id: sign_build
+        working-directory: app
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SAFE_VERSION: ${{ needs.prepare-metadata.outputs.safe_version }}
+          ALLOW_EPHEMERAL: ${{ inputs.allow_ephemeral_test_signing }}
+          SECRET_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          SECRET_STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          OUT_DIR="$RUNNER_TEMP/out-android"
+          mkdir -p "$OUT_DIR"
+          KEYSTORE_PATH="$RUNNER_TEMP/fota-signing.jks"
+          rm -f "$KEYSTORE_PATH" android/key.properties
+
+          SET_COUNT=0
+          [[ -n "$SECRET_KEYSTORE_B64" ]] && SET_COUNT=$((SET_COUNT + 1))
+          [[ -n "$SECRET_STORE_PASS" ]] && SET_COUNT=$((SET_COUNT + 1))
+          [[ -n "$SECRET_KEY_ALIAS" ]] && SET_COUNT=$((SET_COUNT + 1))
+          [[ -n "$SECRET_KEY_PASS" ]] && SET_COUNT=$((SET_COUNT + 1))
+
+          if [[ "$SET_COUNT" -gt 0 && "$SET_COUNT" -lt 4 ]]; then
+            echo "ERROR: Partial Android signing secret configuration ($SET_COUNT/4 secrets set)."
+            echo "Configure all four repository secrets: ANDROID_KEYSTORE_BASE64, ANDROID_STORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD."
+            exit 1
+          fi
+
+          if [[ "$SET_COUNT" -eq 4 ]]; then
+            SIGNING_MODE="production"
+            APK_SUFFIX="release"
+            python3 - "$KEYSTORE_PATH" <<'PY'
+          import base64, os, sys
+          ks_path = sys.argv[1]
+          raw = base64.b64decode(os.environ["SECRET_KEYSTORE_B64"].strip(), validate=False)
+          if not raw:
+              raise SystemExit("Decoded ANDROID_KEYSTORE_BASE64 is empty")
+          with open(ks_path, "wb") as fh:
+              fh.write(raw)
+          os.chmod(ks_path, 0o600)
+
+          def escape_java_prop(val: str) -> str:
+              out = []
+              for idx, ch in enumerate(val):
+                  code = ord(ch)
+                  if ch == "\\":
+                      out.append("\\\\")
+                  elif ch == "\n":
+                      out.append("\\n")
+                  elif ch == "\r":
+                      out.append("\\r")
+                  elif ch == "\t":
+                      out.append("\\t")
+                  elif ch == "\f":
+                      out.append("\\f")
+                  elif ch in "#!=:" or (idx == 0 and ch == " "):
+                      out.append("\\" + ch)
+                  elif code < 0x20 or code > 0x7E:
+                      utf16_be = ch.encode("utf-16-be")
+                      for offset in range(0, len(utf16_be), 2):
+                          unit = (utf16_be[offset] << 8) | utf16_be[offset + 1]
+                          out.append(f"\\u{unit:04x}")
+                  else:
+                      out.append(ch)
+              return "".join(out)
+
+          props = [
+              f"storePassword={escape_java_prop(os.environ['SECRET_STORE_PASS'])}",
+              f"keyPassword={escape_java_prop(os.environ['SECRET_KEY_PASS'])}",
+              f"keyAlias={escape_java_prop(os.environ['SECRET_KEY_ALIAS'])}",
+              f"storeFile={escape_java_prop(ks_path)}",
+          ]
+          with open("android/key.properties", "w", encoding="ascii") as pf:
+              pf.write("\n".join(props) + "\n")
+          os.chmod("android/key.properties", 0o600)
+          PY
+          else
+            if [[ "$EVENT_NAME" == "push" ]]; then
+              echo "ERROR: Official tag push ($SAFE_VERSION) requires production Android signing secrets:"
+              echo "  ANDROID_KEYSTORE_BASE64, ANDROID_STORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD"
+              exit 1
+            fi
+            if [[ "$ALLOW_EPHEMERAL" != "true" ]]; then
+              echo "ERROR: ANDROID_* secrets are not configured and allow_ephemeral_test_signing is false."
+              exit 1
+            fi
+            SIGNING_MODE="ephemeral_test"
+            APK_SUFFIX="UNVERIFIED-TEST-KEY"
+            export EPHEMERAL_PASS
+            EPHEMERAL_PASS="$(head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 28)"
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -alias fota-ephemeral-test \
+              -keyalg RSA -keysize 2048 -validity 1 \
+              -storepass:env EPHEMERAL_PASS \
+              -keypass:env EPHEMERAL_PASS \
+              -dname "CN=FOTA Ephemeral Test Build, O=FOTA, C=CN" >/dev/null 2>&1
+            chmod 600 "$KEYSTORE_PATH"
+            cat > android/key.properties <<EOF
+          storePassword=$EPHEMERAL_PASS
+          keyPassword=$EPHEMERAL_PASS
+          keyAlias=fota-ephemeral-test
+          storeFile=$KEYSTORE_PATH
+          EOF
+            chmod 600 android/key.properties
+          fi
+
+          echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
+
+          flutter build apk --release --split-per-abi
+          rm -f android/key.properties "$KEYSTORE_PATH"
+
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)
+
+          for ABI in "arm64-v8a" "x86_64"; do
+            SRC_APK="build/app/outputs/flutter-apk/app-${ABI}-release.apk"
+            DST_APK="$OUT_DIR/fota-${SAFE_VERSION}-android-${ABI}-${APK_SUFFIX}.apk"
+            cp "$SRC_APK" "$DST_APK"
+
+            "$AAPT2" dump xmltree "$DST_APK" --file AndroidManifest.xml > "$RUNNER_TEMP/manifest_${ABI}.txt"
+            grep -q "allowBackup.*false" "$RUNNER_TEMP/manifest_${ABI}.txt"
+
+            "$APKSIGNER" verify --verbose "$DST_APK" > "$RUNNER_TEMP/apksigner_${ABI}.txt"
+            grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" "$RUNNER_TEMP/apksigner_${ABI}.txt"
+          done
+          ls -lh "$OUT_DIR"
+
+      - name: Scrub temporary signing files (always)
+        if: always()
+        run: |
+          rm -f app/android/key.properties "$RUNNER_TEMP"/*.jks
+          test ! -f app/android/key.properties
+
+      - name: Upload Android APK packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-android-apk
+          path: ${{ runner.temp }}/out-android/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+  package-windows:
+    name: Package Windows x64 Desktop Zip
+    needs: prepare-metadata
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Build Windows Release desktop bundle
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter build windows --release
+
+      - name: Stage and compress Windows x64 Release zip
+        shell: pwsh
+        env:
+          SAFE_VERSION: ${{ needs.prepare-metadata.outputs.safe_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ReleaseDir = "app/build/windows/x64/runner/Release"
+          if (-not (Test-Path "$ReleaseDir/fota_app.exe")) {
+            throw "Missing fota_app.exe in $ReleaseDir"
+          }
+          if (-not (Test-Path "$ReleaseDir/flutter_windows.dll")) {
+            throw "Missing flutter_windows.dll in $ReleaseDir"
+          }
+
+          $StageDir = Join-Path $env:RUNNER_TEMP "stage-win\fota-windows-x64"
+          $OutDir = Join-Path $env:RUNNER_TEMP "out-windows"
+          New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+          New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+          Copy-Item -Path "$ReleaseDir\*" -Destination $StageDir -Recurse -Force
+          Copy-Item -Path "docs\DEPLOYMENT_AND_TESTING.md" -Destination "$StageDir\README-TESTING.md" -Force
+
+          $ZipPath = Join-Path $OutDir "fota-$($env:SAFE_VERSION)-windows-x64.zip"
+          Compress-Archive -Path $StageDir -DestinationPath $ZipPath -Force
+          Get-Item $ZipPath | Select-Object Name, Length
+
+      - name: Upload Windows x64 package
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-windows-x64
+          path: ${{ runner.temp }}/out-windows/*.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  assemble-and-publish:
+    name: Assemble Checksums & Publish Bundle
+    needs:
+      - prepare-metadata
+      - package-relay-server
+      - package-android
+      - package-windows
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: incoming
+          merge-multiple: true
+
+      - name: Generate BUILD-MANIFEST.txt and SHA256SUMS.txt
+        env:
+          SAFE_VERSION: ${{ needs.prepare-metadata.outputs.safe_version }}
+          SIGNING_MODE: ${{ needs.package-android.outputs.signing_mode }}
+          COMMIT_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp incoming/* dist/
+
+          BUILD_TIME_UTC="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          if [[ "$SIGNING_MODE" == "production" ]]; then
+            SIGNING_NOTE="Production keystore (ANDROID_KEYSTORE_BASE64) — supports in-place Android APK upgrades."
+          else
+            SIGNING_NOTE="1-day ephemeral test keystore (UNVERIFIED-TEST-KEY) — for dual-device live testing only; uninstall previous test APK before installing a newer ephemeral build."
+          fi
+
+          cat > dist/BUILD-MANIFEST.txt <<EOF
+          FOTA Distribution Bundle
+          ========================
+          Version:             $SAFE_VERSION
+          Commit SHA:          $COMMIT_SHA
+          Built At (UTC):      $BUILD_TIME_UTC
+          Trigger Event:       $EVENT_NAME
+          Android Signing:     $SIGNING_MODE
+          Signing Details:     $SIGNING_NOTE
+          EOF
+
+          (
+            cd dist
+            sha256sum fota-* BUILD-MANIFEST.txt > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+          )
+          ls -lh dist/
+
+      - name: Upload unified downloadable bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: fota-dist-${{ needs.prepare-metadata.outputs.safe_version }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release / Pre-release (when enabled)
+        if: github.event_name == 'push' || inputs.publish_github_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SAFE_VERSION: ${{ needs.prepare-metadata.outputs.safe_version }}
+          SIGNING_MODE: ${{ needs.package-android.outputs.signing_mode }}
+          EVENT_NAME: ${{ github.event_name }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+
+          if git rev-parse -q --verify "refs/tags/$SAFE_VERSION" >/dev/null; then
+            TAG_COMMIT="$(git rev-list -n 1 "refs/tags/$SAFE_VERSION")"
+            if [[ "$TAG_COMMIT" != "$TARGET_SHA" ]]; then
+              echo "ERROR: Tag '$SAFE_VERSION' already points to commit $TAG_COMMIT (current workflow SHA is $TARGET_SHA)."
+              echo "Pick a fresh version_label instead of overwriting an existing tag's artifacts."
+              exit 1
+            fi
+          fi
+
+          NOTES_FILE="$RUNNER_TEMP/release-notes.md"
+          if [[ "$SIGNING_MODE" == "production" ]]; then
+            CERT_BANNER='- **Android APK 签名状态**：正式发布签名（支持覆盖升级）'
+          else
+            CERT_BANNER='- **Android APK 签名状态**：⚠️ 一次性临时测试证书（`UNVERIFIED-TEST-KEY`，仅用于双机联调验收；跨次安装需先卸载旧测试包；正式生产证书标记为 `待验证`）'
+          fi
+
+          cat > "$NOTES_FILE" <<EOF
+          ## FOTA ${SAFE_VERSION} 安装包与云端中转产物
+
+          - **构建提交**：\`${TARGET_SHA}\`
+          ${CERT_BANNER}
+          - **包含产物**：
+            - \`fota-${SAFE_VERSION}-windows-x64.zip\`：Windows 10/11 (x64) 免安装绿色版（含系统托盘、\`Ctrl+Alt+S\` 全局快传热键及 MSVC 运行库）
+            - \`fota-${SAFE_VERSION}-android-arm64-v8a-*.apk\`：Android 真机安装包（主流 64 位手机）
+            - \`fota-${SAFE_VERSION}-android-x86_64-*.apk\`：Android x86_64 模拟器安装包
+            - \`fota-${SAFE_VERSION}-relay-linux-amd64.tar.gz\` / \`arm64.tar.gz\` / \`windows-amd64.zip\`：Go 云端加密中转静态可执行文件与 Docker Compose + Caddy 部署模板
+            - \`SHA256SUMS.txt\` & \`BUILD-MANIFEST.txt\`：全量产物 SHA-256 校验清单
+          EOF
+
+          IS_PRERELEASE="false"
+          TITLE_SUFFIX=""
+          if [[ "$EVENT_NAME" != "push" || "$SIGNING_MODE" != "production" ]]; then
+            IS_PRERELEASE="true"
+            TITLE_SUFFIX=" (Pre-release / Test Build)"
+          fi
+
+          if gh release view "$SAFE_VERSION" -R "$REPO" >/dev/null 2>&1; then
+            EXISTING_PRERELEASE="$(gh release view "$SAFE_VERSION" -R "$REPO" --json isPrerelease --jq .isPrerelease)"
+            if [[ "$SIGNING_MODE" != "production" && "$EXISTING_PRERELEASE" != "true" ]]; then
+              echo "ERROR: Refusing to upload ephemeral-signed test artifacts onto non-prerelease '$SAFE_VERSION'."
+              exit 1
+            fi
+            gh release upload "$SAFE_VERSION" -R "$REPO" --clobber dist/*
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              gh release edit "$SAFE_VERSION" -R "$REPO" \
+                --title "FOTA ${SAFE_VERSION}${TITLE_SUFFIX}" \
+                --notes-file "$NOTES_FILE" \
+                --prerelease
+            else
+              gh release edit "$SAFE_VERSION" -R "$REPO" \
+                --title "FOTA ${SAFE_VERSION}${TITLE_SUFFIX}" \
+                --notes-file "$NOTES_FILE" \
+                --prerelease=false
+            fi
+          else
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              gh release create "$SAFE_VERSION" dist/* \
+                -R "$REPO" \
+                --target "$TARGET_SHA" \
+                --title "FOTA ${SAFE_VERSION}${TITLE_SUFFIX}" \
+                --notes-file "$NOTES_FILE" \
+                --prerelease
+            else
+              gh release create "$SAFE_VERSION" dist/* \
+                -R "$REPO" \
+                --target "$TARGET_SHA" \
+                --title "FOTA ${SAFE_VERSION}${TITLE_SUFFIX}" \
+                --notes-file "$NOTES_FILE"
+            fi
+          fi
