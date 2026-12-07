@@ -28,13 +28,15 @@ class PendingTargetSelection {
     required this.files,
     required this.generation,
   })  : text = null,
-        fromClipboard = false;
+        fromClipboard = false,
+        digestEpoch = null;
 
   const PendingTargetSelection.text({
     required this.id,
     required String this.text,
     required this.generation,
     this.fromClipboard = false,
+    this.digestEpoch,
   }) : files = const <SharedFileAttachment>[];
 
   final int id;
@@ -42,6 +44,7 @@ class PendingTargetSelection {
   final String? text;
   final int generation;
   final bool fromClipboard;
+  final int? digestEpoch;
 
   bool get isFiles => files.isNotEmpty;
 
@@ -328,12 +331,13 @@ class TransferRouter extends ChangeNotifier {
       _pendingTargetSelections.isEmpty ? null : _pendingTargetSelections.first;
   List<PendingTargetSelection> get pendingTargetSelections =>
       List<PendingTargetSelection>.unmodifiable(_pendingTargetSelections);
+  int get pairingGeneration => _pairingGeneration;
 
-  /// Short user-facing notices (auto-send results, clipboard sync, receive
+  /// Short user-facing notices (send results, clipboard sync, receive
   /// errors) that the UI surfaces as snackbars.
   Stream<String> get notices => _noticeController.stream;
 
-  /// True while a quick-send / share-sheet item is being sent automatically.
+  /// True while a picker-confirmed transfer batch is being transmitted.
   bool get isAutoSending => _autoSendInFlight > 0;
 
   void _emitNotice(String message) {
@@ -357,7 +361,7 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
-  void _cancelPendingTargetSelectionsOnPairingChange() {
+  void _cancelPendingTargetSelectionsToDraft() {
     if (_pendingTargetSelections.isEmpty) return;
     final cancelled = List<PendingTargetSelection>.of(_pendingTargetSelections);
     _pendingTargetSelections.clear();
@@ -376,17 +380,18 @@ class TransferRouter extends ChangeNotifier {
       _storeFileDrafts(aggregatedFiles);
     }
     if (retainedAnyNonClipboard) {
-      _emitNotice('配对已变更，待发内容已保留在待发区');
+      _emitNotice('本机凭据已重置，待发内容已保留在待发区');
     } else {
-      _emitNotice('配对已变更，剪贴板发送已取消');
+      _emitNotice('本机凭据已重置，剪贴板发送已取消');
     }
   }
 
-  /// Unified quick-send entry point for any text (OS Share Sheet, composer when
-  /// 2+ clients are online, or hotkey/tray clipboard quick-send):
-  /// - 1 online paired client -> sends immediately without confirmation
-  /// - >= 2 online paired clients -> prompts user to pick target client
-  /// - unpaired / 0 online -> retains in draft composer
+  /// Unified target-picker dispatch for any text (OS Share Sheet, composer
+  /// `发送文字`, `一键发送剪贴板`, or Windows hotkey/tray quick-send).
+  ///
+  /// Always opens `TargetDevicePickerSheet` showing all paired devices
+  /// (online + offline) and an inline 8-digit pairing box when none are online
+  /// so the user explicitly sees and chooses which receiver gets the payload.
   Future<void> quickDispatchText(
     String sharedText, {
     bool waitForPeer = false,
@@ -411,79 +416,40 @@ class TransferRouter extends ChangeNotifier {
       if (fromClipboard) _emitNotice('当前剪贴板为空');
       return;
     }
-    if (_storageError != null || _settings.trustedPeers.isEmpty) {
+    if (_storageError != null) {
       if (!fromClipboard) {
         _retainTextDraft(sharedText);
-      } else {
-        _emitNotice(
-          _storageError != null
-              ? '存储异常：${_storageError!.message}'
-              : '尚未配对设备，请先输入 8 位数字配对码连接',
-        );
       }
+      _emitNotice('存储异常：${_storageError!.message}');
       notifyListeners();
       return;
     }
-    final intakeGen = expectedGeneration ?? _pairingGeneration;
-    _autoSendInFlight++;
-    notifyListeners();
-    try {
-      await _prepareQuickSendTargets(
-        waitForPeer: waitForPeer,
-        expectedGen: intakeGen,
-      );
-      if (_disposed) return;
-      if (intakeGen != _pairingGeneration) {
-        if (!fromClipboard) {
-          _retainTextDraft(sharedText);
-          _emitNotice('配对已变更，分享的文字已保留，请确认后再发送');
-        } else {
-          _emitNotice('发送已取消（配对组已变更）');
-        }
-        return;
-      }
-      final targets = onlineTrustedPeers;
-      if (targets.isEmpty) {
-        if (!fromClipboard) {
-          _retainTextDraft(sharedText);
-          _emitNotice('已配对设备暂不在线（文字已保留，可稍后点击发送）');
-        } else {
-          _emitNotice('已配对设备暂不在线，请确认两台设备已打开 FOTA');
-        }
-        return;
-      }
-      if (targets.length >= 2) {
-        unawaited(_platformBridge.showMainWindow());
-        _pendingTargetSelections.add(
-          PendingTargetSelection.text(
-            id: ++_nextTargetSelectionId,
-            text: sharedText,
-            generation: intakeGen,
-            fromClipboard: fromClipboard,
-          ),
-        );
-        return;
-      }
-      await _sendQuickTextToTarget(
-        sharedText,
-        target: targets.single,
+
+    unawaited(_platformBridge.showMainWindow());
+    _pendingTargetSelections.add(
+      PendingTargetSelection.text(
+        id: ++_nextTargetSelectionId,
+        text: sharedText,
+        generation: _pairingGeneration,
         fromClipboard: fromClipboard,
-        expectedGen: intakeGen,
-        initialDigestEpoch: initialDigestEpoch,
-      );
-    } finally {
-      _autoSendInFlight--;
-      if (!_disposed) notifyListeners();
+        digestEpoch: initialDigestEpoch ?? _clipboardDigestEpoch,
+      ),
+    );
+    notifyListeners();
+
+    if (_settings.trustedPeers.isNotEmpty &&
+        onlineTrustedPeers.length < _settings.trustedPeers.length) {
+      unawaited(probeTrustedPeers());
     }
   }
 
-  /// Unified quick-send entry point for any 1+ files/photos/documents from
+  /// Unified target-picker dispatch for 1+ files/photos/documents from
   /// Android Share Sheet (`ACTION_SEND` / `ACTION_SEND_MULTIPLE`), Windows
   /// Explorer `Send to -> FOTA`, Windows drag-and-drop (`WM_DROPFILES`), CLI
-  /// arguments, or the in-app `选择文件` picker:
-  /// - 1 online paired client -> sends immediately without confirmation
-  /// - >= 2 online paired clients -> prompts user to pick target client
-  /// - unpaired / 0 online -> retains in draft composer
+  /// arguments, or the in-app `选择文件` / `发送文件` buttons.
+  ///
+  /// Always opens `TargetDevicePickerSheet` showing all paired devices
+  /// (online + offline) and an inline 8-digit pairing box when none are online.
   Future<void> quickDispatchFiles(
     List<SharedFileAttachment> sharedFiles, {
     bool waitForPeer = false,
@@ -491,83 +457,72 @@ class TransferRouter extends ChangeNotifier {
     if (sharedFiles.isEmpty) return;
     await _settingsReady.future;
     if (_disposed) return;
-    if (_storageError != null || _settings.trustedPeers.isEmpty) {
+    if (_storageError != null) {
       _storeFileDrafts(sharedFiles);
+      _emitNotice('存储异常：${_storageError!.message}');
       notifyListeners();
       return;
     }
-    final intakeGen = _pairingGeneration;
-    _autoSendInFlight++;
+
+    unawaited(_platformBridge.showMainWindow());
+    _pendingTargetSelections.add(
+      PendingTargetSelection.files(
+        id: ++_nextTargetSelectionId,
+        files: List<SharedFileAttachment>.unmodifiable(sharedFiles),
+        generation: _pairingGeneration,
+      ),
+    );
     notifyListeners();
-    try {
-      await _prepareQuickSendTargets(
-        waitForPeer: waitForPeer,
-        expectedGen: intakeGen,
-      );
-      if (_disposed) return;
-      if (intakeGen != _pairingGeneration) {
-        _storeFileDrafts(sharedFiles);
-        _emitNotice('配对已变更，分享的文件已保留，请确认后再发送');
-        return;
-      }
-      final targets = onlineTrustedPeers;
-      if (targets.isEmpty) {
-        _storeFileDrafts(sharedFiles);
-        _emitNotice('已配对设备暂不在线（文件已保留，可稍后点击发送）');
-        return;
-      }
-      if (targets.length >= 2) {
-        unawaited(_platformBridge.showMainWindow());
-        _pendingTargetSelections.add(
-          PendingTargetSelection.files(
-            id: ++_nextTargetSelectionId,
-            files: List<SharedFileAttachment>.unmodifiable(sharedFiles),
-            generation: intakeGen,
-          ),
-        );
-        return;
-      }
-      await _sendFilesBatchToTarget(
-        sharedFiles,
-        target: targets.single,
-        expectedGen: intakeGen,
-      );
-    } finally {
-      _autoSendInFlight--;
-      if (!_disposed) notifyListeners();
+
+    if (_settings.trustedPeers.isNotEmpty &&
+        onlineTrustedPeers.length < _settings.trustedPeers.length) {
+      unawaited(probeTrustedPeers());
     }
   }
 
-  /// Resolves the active multi-peer target-device picker prompt.
+  /// Resolves the active target-device picker prompt.
+  ///
+  /// When [confirmedGeneration] is supplied by the UI, verifies that no
+  /// concurrent pairing change occurred between rendering the tapped target row
+  /// and executing the send; if pairing changed in that race window, keeps the
+  /// selection queued so the user can confirm against the updated device list.
   Future<SendResult?> resolveTargetSelection(
     int selectionId, {
     PeerDevice? target,
     bool broadcastAll = false,
     bool cancelToDraft = false,
+    int? confirmedGeneration,
   }) async {
     final idx =
         _pendingTargetSelections.indexWhere((s) => s.id == selectionId);
     if (idx < 0) return null;
+
+    if (!cancelToDraft &&
+        (broadcastAll || target != null) &&
+        confirmedGeneration != null &&
+        confirmedGeneration != _pairingGeneration) {
+      _emitNotice('设备配对状态已更新，请重新选择接收设备');
+      if (!_disposed) notifyListeners();
+      return null;
+    }
+
     final selection = _pendingTargetSelections.removeAt(idx);
     notifyListeners();
 
-    if (cancelToDraft ||
-        selection.generation != _pairingGeneration ||
-        (!broadcastAll && target == null)) {
+    if (cancelToDraft || (!broadcastAll && target == null)) {
       if (selection.isFiles) {
         _storeFileDrafts(selection.files);
       } else if (!selection.fromClipboard && selection.text != null) {
         _retainTextDraft(selection.text!);
       }
-      if (selection.generation != _pairingGeneration) {
-        _emitNotice('配对已变更，待发内容已保留在待发区');
-      } else if (!selection.fromClipboard) {
+      if (!selection.fromClipboard) {
         _emitNotice('已取消发送，内容已保留在待发区');
       }
       if (!_disposed) notifyListeners();
       return null;
     }
 
+    final sendGen = confirmedGeneration ?? _pairingGeneration;
     _autoSendInFlight++;
     notifyListeners();
     try {
@@ -575,14 +530,15 @@ class TransferRouter extends ChangeNotifier {
         return await _sendFilesBatchToTarget(
           selection.files,
           target: broadcastAll ? null : target,
-          expectedGen: selection.generation,
+          expectedGen: sendGen,
         );
       }
       return await _sendQuickTextToTarget(
         selection.text ?? '',
         target: broadcastAll ? null : target,
         fromClipboard: selection.fromClipboard,
-        expectedGen: selection.generation,
+        expectedGen: sendGen,
+        initialDigestEpoch: selection.digestEpoch,
       );
     } finally {
       _autoSendInFlight--;
@@ -618,7 +574,7 @@ class TransferRouter extends ChangeNotifier {
         _retainTextDraft(text);
       }
       if (_clipboardDigestEpoch == digestEpoch &&
-          (fromClipboard || await _readClipboardSafely() == text) &&
+          await _readClipboardSafely() == text &&
           _clipboardDigestEpoch == digestEpoch) {
         await _rememberClipboardDigest(text);
       }
@@ -626,7 +582,7 @@ class TransferRouter extends ChangeNotifier {
       if (!fromClipboard && hasFailedRecipients) {
         _emitNotice('${result.message}（文字已保留，可稍后对未送达设备重试）');
       } else {
-        _emitNotice('已自动发送：${result.message}');
+        _emitNotice('已发送：${result.message}');
       }
     } else {
       if (!fromClipboard) {
@@ -673,9 +629,9 @@ class TransferRouter extends ChangeNotifier {
     }
     if (failedFiles.isEmpty) {
       if (files.length == 1) {
-        _emitNotice('已自动发送：${lastResult.message}');
+        _emitNotice('已发送：${lastResult.message}');
       } else {
-        _emitNotice('已自动发送全部 ${files.length} 个文件（${lastResult.message}）');
+        _emitNotice('已发送全部 ${files.length} 个文件（${lastResult.message}）');
       }
     } else {
       _storeFileDrafts(failedFiles);
@@ -691,40 +647,12 @@ class TransferRouter extends ChangeNotifier {
     return lastResult;
   }
 
-  Future<void> _prepareQuickSendTargets({
-    required bool waitForPeer,
-    required int expectedGen,
-  }) async {
-    if (waitForPeer) {
-      await _waitForReachableTrustedPeer();
-      if (_disposed || expectedGen != _pairingGeneration) return;
-      if (_settings.trustedPeers.length >= 2 &&
-          onlineTrustedPeers.length < _settings.trustedPeers.length &&
-          sharedAutoSendPeerWait > Duration.zero) {
-        await _reviveTrustedPeersViaProbe();
-        if (onlineTrustedPeers.length < _settings.trustedPeers.length) {
-          final settle = sharedAutoSendPeerWait < const Duration(milliseconds: 220)
-              ? sharedAutoSendPeerWait
-              : const Duration(milliseconds: 220);
-          await Future<void>.delayed(settle);
-        }
-      }
-    } else if (onlineTrustedPeers.length < _settings.trustedPeers.length) {
-      await _reviveTrustedPeersViaProbe();
-    }
-  }
-
-  /// Waits (bounded) until at least one paired device is reachable, probing
-  /// last-known LAN addresses so a just-launched app can send immediately.
-  Future<void> _waitForReachableTrustedPeer() async {
-    if (_hasReachableTrustedPeer) return;
+  /// Triggers an immediate LAN announcement and probes last-known LAN endpoints
+  /// for any paired devices not currently marked reachable.
+  Future<void> probeTrustedPeers() async {
+    if (_disposed) return;
+    unawaited(_lanDiscovery.triggerImmediateAnnounce());
     await _reviveTrustedPeersViaProbe();
-    final deadline = DateTime.now().add(sharedAutoSendPeerWait);
-    while (!_disposed &&
-        !_hasReachableTrustedPeer &&
-        DateTime.now().isBefore(deadline)) {
-      await Future<void>.delayed(const Duration(milliseconds: 250));
-    }
   }
 
   /// Probes the last-known LAN address of every paired device that is not
@@ -1061,16 +989,12 @@ class TransferRouter extends ChangeNotifier {
     }
     _quickSendInFlight = true;
     try {
-      if (onlineTrustedPeers.length >= 2) {
-        await quickDispatchClipboard();
-        return;
-      }
-      final targets = onlineTrustedPeers;
-      final result = await sendClipboard(
-        target: targets.length == 1 ? targets.single : null,
-      );
+      final beforeCount = _pendingTargetSelections.length;
+      await quickDispatchClipboard();
       if (!_disposed) {
-        _statusMessage = '$sourceLabel：${result.message}';
+        final queued = _pendingTargetSelections.length > beforeCount;
+        _statusMessage =
+            '$sourceLabel：${queued ? "请选择接收设备" : "当前剪贴板为空或已取消"}';
         notifyListeners();
       }
     } finally {
@@ -1217,7 +1141,7 @@ class TransferRouter extends ChangeNotifier {
         _settings = fresh;
         _storageError = null;
         _pairingGeneration++;
-        _cancelPendingTargetSelectionsOnPairingChange();
+        _cancelPendingTargetSelectionsToDraft();
         _peers.clear();
         _lastKnownLan.clear();
         _lanDiscovery.clearAddressHints();
@@ -1358,15 +1282,11 @@ class TransferRouter extends ChangeNotifier {
     _settings = updated;
     if (pairingChanged) {
       _pairingGeneration++;
-      _cancelPendingTargetSelectionsOnPairingChange();
       _peers.clear();
       _lanTransfer.abortActiveOutboundTransfers();
       _cloudRelay.abortActiveOutboundTransfers();
       await _inboundFileCoordinator.abortAllSessions();
     } else if (peersChanged) {
-      if (updated.trustedPeers.isEmpty) {
-        _cancelPendingTargetSelectionsOnPairingChange();
-      }
       _lanTransfer.abortActiveOutboundTransfers();
       _cloudRelay.abortActiveOutboundTransfers();
     }
@@ -1537,7 +1457,6 @@ class TransferRouter extends ChangeNotifier {
 
       _settings = updated;
       _pairingGeneration++;
-      _cancelPendingTargetSelectionsOnPairingChange();
       _peers.clear();
       _lastKnownLan.clear();
       _lanDiscovery.clearAddressHints();

@@ -115,15 +115,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _sendClipboard({PeerDevice? target}) async {
-    final online = widget.router.onlineTrustedPeers;
-    if (target == null && online.length >= 2) {
+    if (target == null) {
       await widget.router.quickDispatchClipboard();
       return;
     }
     setState(() => _sending = true);
-    final result = await widget.router.sendClipboard(
-      target: target ?? (online.length == 1 ? online.single : null),
-    );
+    final result = await widget.router.sendClipboard(target: target);
     if (!mounted) return;
     setState(() => _sending = false);
     ScaffoldMessenger.of(context)
@@ -132,8 +129,13 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _sendText({PeerDevice? target}) async {
     final text = _textController.text;
-    final online = widget.router.onlineTrustedPeers;
-    if (target == null && text.trim().isNotEmpty && online.length >= 2) {
+    if (target == null) {
+      if (text.trim().isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('发送内容不能为空')),
+        );
+        return;
+      }
       _draftRevision++;
       _textController.clear();
       await widget.router.quickDispatchText(text, waitForPeer: false);
@@ -144,10 +146,7 @@ class _HomePageState extends State<HomePage> {
       _sending = true;
       _inFlightText = text;
     });
-    final result = await widget.router.sendText(
-      text,
-      target: target ?? (online.length == 1 ? online.single : null),
-    );
+    final result = await widget.router.sendText(text, target: target);
     if (!mounted) return;
     setState(() {
       _sending = false;
@@ -185,8 +184,7 @@ class _HomePageState extends State<HomePage> {
   Future<void> _sendAttachedFiles({PeerDevice? target}) async {
     final attachments = _attachedFiles;
     if (attachments.isEmpty) return;
-    final online = widget.router.onlineTrustedPeers;
-    if (target == null && online.length >= 2) {
+    if (target == null) {
       setState(() {
         _fileDraftRevision++;
         _attachedFiles = const <SharedFileAttachment>[];
@@ -196,8 +194,7 @@ class _HomePageState extends State<HomePage> {
     }
 
     final sentFileRevision = _fileDraftRevision;
-    final effectiveTarget =
-        target ?? (online.length == 1 ? online.single : null);
+    final effectiveTarget = target;
 
     setState(() {
       _sending = true;

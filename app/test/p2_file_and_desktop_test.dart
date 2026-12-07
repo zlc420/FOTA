@@ -621,6 +621,33 @@ void main() {
       final router = _ControllableFileSendRouter(platformBridge: bridge);
       addTearDown(router.dispose);
       await router.initialize(startNetwork: false);
+      final peerPub = await AesGcmPayloadCipher().derivePublicKey(
+        AppSettings.generateSigningSeed(),
+      );
+      const peerId = 'win-p2-inline-target';
+      await router.updateSettings(
+        router.settings.copyWith(
+          trustedPeers: {
+            peerId: TrustedPeer(
+              deviceId: peerId,
+              publicKey: peerPub,
+              displayName: '办公室台式机',
+              platform: DevicePlatform.windows,
+            ),
+          },
+        ),
+        restartNetwork: false,
+      );
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: peerId,
+          deviceName: '办公室台式机',
+          platform: DevicePlatform.windows,
+          lanAddress: '192.168.1.30',
+          lanPort: 45820,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
 
       await tester.pumpWidget(FotaApp(router: router));
 
@@ -628,7 +655,7 @@ void main() {
       await tester.tap(find.text('记录'));
       await tester.pumpAndSettle();
 
-      // Push Android shared image draft -> switches to Home tab & previews attachment without auto-sending!
+      // Push Android shared image -> switches to Home tab & opens TargetDevicePickerSheet without auto-sending!
       bridge.pushSharedFileForTest(
         const SharedFileAttachment(
           path: '/tmp/shared_1.png',
@@ -638,13 +665,19 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-
-      expect(find.text('shared_1.png'), findsOneWidget);
-      expect(find.text('发送文件'), findsOneWidget);
+      expect(find.text('选择接收设备'), findsOneWidget);
       expect(router.history, isEmpty);
 
-      // Start sending `shared_1.png`, then push `shared_2.pdf` while `sendFile` is awaiting ACK:
-      await tester.tap(find.text('发送文件'));
+      // Cancel to draft -> attachment card appears on HomePage:
+      await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
+      await tester.pumpAndSettle();
+      expect(find.text('shared_1.png'), findsOneWidget);
+      expect(find.text('发送文件'), findsOneWidget);
+
+      // Start sending `shared_1.png` directly to the paired device, then push `shared_2.pdf` while `sendFile` is awaiting ACK:
+      await tester.ensureVisible(find.byTooltip('发送文件到此设备'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('发送文件到此设备'));
       await tester.pump();
       expect(router.pendingFileSend, isNotNull);
 
@@ -656,6 +689,8 @@ void main() {
           mimeType: 'application/pdf',
         ),
       );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
       await tester.pumpAndSettle();
       expect(find.text('shared_2.pdf'), findsOneWidget);
 

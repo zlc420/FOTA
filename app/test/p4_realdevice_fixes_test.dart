@@ -54,6 +54,19 @@ class _RecordingQuickRouter extends TransferRouter {
   final List<(String fileName, String? targetId)> sentFiles = [];
   final List<(String text, String? targetId)> sentTexts = [];
   SendResult? nextTextResult;
+  Future<TrustedPeer> Function(String rawCode)? onPairWithCode;
+
+  @override
+  Future<TrustedPeer> pairWithCode(
+    String rawCode, {
+    Iterable<int>? extraDiscoveryPorts,
+  }) {
+    final handler = onPairWithCode;
+    if (handler != null) {
+      return handler(rawCode);
+    }
+    return super.pairWithCode(rawCode, extraDiscoveryPorts: extraDiscoveryPorts);
+  }
 
   @override
   Future<SendResult> sendFile(
@@ -227,8 +240,9 @@ void main() {
   HttpOverrides.global = null;
 
   group('P4 real-device fixes', () {
-    test('paired share intake auto-sends files and text without a tap; '
-        'unpaired intake keeps the draft', () async {
+    test('share intake queues unified target selection (never sends blindly); '
+        'unpaired share allows inline SPAKE2 pairing while keeping the '
+        'selection open and then delivers to the chosen peer', () async {
       final tempDir = await Directory.systemTemp.createTemp('fota_p4_share_');
       addTearDown(() => tempDir.delete(recursive: true));
       final pair = await _createPairedRouters(tempDir);
@@ -239,7 +253,7 @@ void main() {
       final sub = pair.phone.notices.listen(notices.add);
       addTearDown(sub.cancel);
 
-      // Shared photo (multi-chunk) from the gallery:
+      // Shared photo (multi-chunk) from the gallery opens target selection:
       final photo = File('${tempDir.path}/IMG_2024.jpg');
       final bytes = List<int>.generate(700 * 1024, (i) => (i * 31) & 0xff);
       await photo.writeAsBytes(bytes);
@@ -252,6 +266,14 @@ void main() {
         ),
       );
 
+      await _waitUntil(() => pair.phone.activeTargetSelection != null);
+      expect(pair.pc.history, isEmpty); // Never auto-sends before user selects!
+      await pair.phone.resolveTargetSelection(
+        pair.phone.activeTargetSelection!.id,
+        target: pair.phone.onlineTrustedPeers.single,
+        confirmedGeneration: pair.phone.pairingGeneration,
+      );
+
       await _waitUntil(
         () => pair.pc.history.any(
           (r) => r.kind == TransferKind.file && r.fileName == 'IMG_2024.jpg',
@@ -260,21 +282,29 @@ void main() {
       );
       await _waitUntil(() => !pair.phone.isAutoSending);
       expect(pair.phone.pendingSharedFileDraft, isNull);
-      expect(notices.any((n) => n.startsWith('已自动发送')), isTrue);
+      expect(notices.any((n) => n.startsWith('已发送')), isTrue);
       final received = pair.pc.history.firstWhere(
         (r) => r.fileName == 'IMG_2024.jpg',
       );
       expect(await File(received.savedPath!).readAsBytes(), equals(bytes));
 
-      // Shared text:
+      // Shared text also awaits explicit target selection:
       pair.phoneBridge.pushSharedTextForTest('分享过来的文字');
+      await _waitUntil(() => pair.phone.activeTargetSelection != null);
+      await pair.phone.resolveTargetSelection(
+        pair.phone.activeTargetSelection!.id,
+        target: pair.phone.onlineTrustedPeers.single,
+        confirmedGeneration: pair.phone.pairingGeneration,
+      );
       await _waitUntil(
         () => pair.pc.history.any((r) => r.content == '分享过来的文字'),
       );
       await _waitUntil(() => !pair.phone.isAutoSending);
       expect(pair.phone.pendingSharedDraft, isNull);
 
-      // An unpaired router keeps the draft for manual handling:
+      // Unpaired router: sharing opens target selection, allows live SPAKE2
+      // pairing right inside the open selection without cancelling it, and
+      // then sends directly to the newly paired host (or retains draft on cancel):
       final loneBridge = NoopPlatformBridge(
         defaultReceiveDirectory: '${tempDir.path}/lone_rx',
       );
@@ -288,13 +318,41 @@ void main() {
         clipboardReader: () async => null,
         clipboardWriter: (_) async {},
         primeClipboardOnStart: false,
+        pairingSeekTimeout: const Duration(milliseconds: 1200),
         autoStart: false,
       );
       addTearDown(lone.dispose);
-      await lone.initialize(startNetwork: false);
-      loneBridge.pushSharedTextForTest('未配对时保留');
-      await _waitUntil(() => lone.pendingSharedDraft != null);
-      expect(lone.consumeSharedDraft(), equals('未配对时保留'));
+      await lone.initialize();
+
+      loneBridge.pushSharedTextForTest('未配对时取消保留');
+      await _waitUntil(() => lone.activeTargetSelection != null);
+      await lone.resolveTargetSelection(
+        lone.activeTargetSelection!.id,
+        cancelToDraft: true,
+      );
+      expect(lone.consumeSharedDraft(), equals('未配对时取消保留'));
+
+      // Now share again while unpaired and pair inline via 8-digit code:
+      loneBridge.pushSharedTextForTest('配对弹窗内直接配对后发送');
+      await _waitUntil(() => lone.activeTargetSelection != null);
+      final selectionBeforePair = lone.activeTargetSelection!.id;
+      final freshPcCode = await pair.pc.refreshPairingCode();
+      await lone.pairWithCode(
+        freshPcCode.code,
+        extraDiscoveryPorts: [pair.pc.lanDiscoveryBoundPort!],
+      );
+      // Pending selection stays alive across inline pairing!
+      expect(lone.activeTargetSelection?.id, equals(selectionBeforePair));
+      expect(lone.onlineTrustedPeers, hasLength(1));
+
+      await lone.resolveTargetSelection(
+        lone.activeTargetSelection!.id,
+        target: lone.onlineTrustedPeers.single,
+        confirmedGeneration: lone.pairingGeneration,
+      );
+      await _waitUntil(
+        () => pair.pc.history.any((r) => r.content == '配对弹窗内直接配对后发送'),
+      );
     });
 
     test('clipboard auto-sync sends newly copied text once, never echoes '
@@ -459,8 +517,9 @@ void main() {
         timeout: const Duration(seconds: 20),
       );
 
-      // 4. A pairing change during the reachability wait keeps the share as a
-      //    draft instead of sending it to the newly paired device.
+      // 4. Concurrent pairing rotation between rendering a target and
+      //    confirming it refuses to send under a stale confirmedGeneration,
+      //    keeping the selection open until re-confirmed or cancelled to draft:
       final waitSettings = _settings('Waiting-Phone');
       final peerPub = await AesGcmPayloadCipher().derivePublicKey(
         AppSettings.generateSigningSeed(),
@@ -487,15 +546,29 @@ void main() {
         clipboardReader: () async => null,
         clipboardWriter: (_) async {},
         primeClipboardOnStart: false,
-        sharedAutoSendPeerWait: const Duration(seconds: 2),
         autoStart: false,
       );
       addTearDown(waiting.dispose);
       await waiting.initialize(startNetwork: false);
       waitBridge.pushSharedTextForTest('只发给原设备');
-      await _waitUntil(() => waiting.isAutoSending);
+      await _waitUntil(() => waiting.activeTargetSelection != null);
+      final staleGen = waiting.pairingGeneration;
       await waiting.unpairPeer(offlineId);
-      await _waitUntil(() => !waiting.isAutoSending);
+
+      // Attempting to resolve with the stale pre-rotation generation is rejected
+      // and keeps the selection safely queued:
+      final rejected = await waiting.resolveTargetSelection(
+        waiting.activeTargetSelection!.id,
+        broadcastAll: true,
+        confirmedGeneration: staleGen,
+      );
+      expect(rejected, isNull);
+      expect(waiting.activeTargetSelection, isNotNull);
+
+      await waiting.resolveTargetSelection(
+        waiting.activeTargetSelection!.id,
+        cancelToDraft: true,
+      );
       expect(waiting.consumeSharedDraft(), equals('只发给原设备'));
     });
 
@@ -998,6 +1071,14 @@ void main() {
         ),
       ]);
 
+      await _waitUntil(() => pair.pc.activeTargetSelection != null);
+      expect(pair.phone.history, isEmpty);
+      await pair.pc.resolveTargetSelection(
+        pair.pc.activeTargetSelection!.id,
+        target: pair.pc.onlineTrustedPeers.single,
+        confirmedGeneration: pair.pc.pairingGeneration,
+      );
+
       await _waitUntil(
         () =>
             pair.phone.history.any((r) => r.fileName == 'photo.jpg') &&
@@ -1010,9 +1091,9 @@ void main() {
       expect(pair.pc.pendingSharedFileDraft, isNull);
     });
 
-    testWidgets('1 online client sends picked/shared files immediately without '
-        'a second tap; >= 2 online clients present TargetDevicePickerSheet and '
-        'deliver to the chosen client, all clients, or draft on cancel',
+    testWidgets('unified TargetDevicePickerSheet always opens on send/share, '
+        'lists both online and offline paired devices, and provides inline '
+        '8-digit pairing directly inside the modal when none are online',
         (tester) async {
       final cipher = AesGcmPayloadCipher();
       final pub1 =
@@ -1046,7 +1127,7 @@ void main() {
       addTearDown(router.dispose);
       await router.initialize(startNetwork: false);
 
-      // Start with ONLY 1 client online (`办公室电脑`):
+      // Start with 1 client online (`办公室电脑`) and 1 client offline (`客厅平板`):
       router.debugInjectLanPeer(
         PeerDevice(
           deviceId: peer1Id,
@@ -1062,8 +1143,9 @@ void main() {
       await tester.pumpWidget(FotaApp(router: router));
       await tester.pumpAndSettle();
 
-      // 1. Tapping `选择文件` when 1 client is online sends IMMEDIATELY (no
-      //    `发送文件` confirmation button needed!):
+      // 1. Tapping `选择文件` with 1 online + 1 offline client ALWAYS opens
+      //    `选择接收设备`, displaying BOTH the online device AND the offline
+      //    device so the user clearly sees and selects who receives it:
       bridge.nextPickedFile = const SharedFileAttachment(
         path: '/tmp/slides.pptx',
         fileName: 'slides.pptx',
@@ -1073,11 +1155,120 @@ void main() {
       );
       await tester.tap(find.text('选择文件'));
       await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      expect(find.byKey(const ValueKey('target_peer_$peer1Id')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('target_peer_offline_$peer2Id')),
+        findsOneWidget,
+      );
+      expect(router.sentFiles, isEmpty);
+
+      // User taps `办公室电脑` -> sends immediately to `办公室电脑`:
+      await tester.tap(find.byKey(const ValueKey('target_peer_$peer1Id')));
+      await tester.pumpAndSettle();
       expect(router.sentFiles, equals([('slides.pptx', peer1Id)]));
-      expect(find.text('发送文件'), findsNothing);
       expect(find.text('选择接收设备'), findsNothing);
 
-      // 2. Now a 2nd paired client (`客厅平板`) comes online simultaneously:
+      // 1b. When ALL paired devices are offline (`0` online), opening the
+      //     picker lists every offline paired device AND automatically opens
+      //     the inline 8-digit pairing panel right inside the modal:
+      router.debugForgetLanPeer(peer1Id);
+      expect(router.onlineTrustedPeers, isEmpty);
+      bridge.pushSharedFilesForTest(const [
+        SharedFileAttachment(
+          path: '/tmp/offline_share.jpg',
+          fileName: 'offline_share.jpg',
+          sizeBytes: 15000,
+          mimeType: 'image/jpeg',
+        ),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('target_peer_offline_$peer1Id')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('target_peer_offline_$peer2Id')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('target_picker_inline_pairing')),
+        findsOneWidget,
+      );
+      expect(find.text('已配对设备暂不在线 · 可直接在此配对'), findsOneWidget);
+
+      // Pair a brand-new laptop directly inside this open modal via 8-digit code:
+      const newPairedId = 'peer-newly-paired';
+      final newPairedPub =
+          await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      String? submittedCode;
+      router.onPairWithCode = (rawCode) async {
+        submittedCode = rawCode;
+        final newPeer = TrustedPeer(
+          deviceId: newPairedId,
+          publicKey: newPairedPub,
+          displayName: '新配对笔记本',
+          platform: DevicePlatform.windows,
+        );
+        await router.updateSettings(
+          router.settings.copyWith(
+            roomId: AppSettings.generateRoomId(),
+            pairKey: AppSettings.generatePairKey(),
+            trustedPeers: {newPairedId: newPeer},
+          ),
+          restartNetwork: false,
+        );
+        router.debugInjectLanPeer(
+          PeerDevice(
+            deviceId: newPairedId,
+            deviceName: '新配对笔记本',
+            platform: DevicePlatform.windows,
+            lanAddress: '192.168.1.88',
+            lanPort: 45820,
+            lanLastSeen: DateTime.now(),
+          ),
+        );
+        return newPeer;
+      };
+      await tester.enterText(
+        find.byKey(const ValueKey('picker_pair_code_input')),
+        '87654321',
+      );
+      await tester.tap(find.byKey(const ValueKey('picker_pair_connect_btn')));
+      await tester.pumpAndSettle();
+      expect(submittedCode, equals('87654321'));
+
+      // Modal stayed open and now displays `新配对笔记本` online ready to send!
+      expect(find.text('选择接收设备'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('target_peer_$newPairedId')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('target_peer_$newPairedId')));
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsNothing);
+      expect(
+        router.sentFiles,
+        equals([
+          ('slides.pptx', peer1Id),
+          ('offline_share.jpg', newPairedId),
+        ]),
+      );
+
+      // Restore baseSettings with BOTH `办公室电脑` and `客厅平板` online:
+      router.onPairWithCode = null;
+      await router.updateSettings(baseSettings, restartNetwork: false);
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: peer1Id,
+          deviceName: '办公室电脑',
+          platform: DevicePlatform.windows,
+          lanAddress: '192.168.1.10',
+          lanPort: 45820,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
       router.debugInjectLanPeer(
         PeerDevice(
           deviceId: peer2Id,
@@ -1089,8 +1280,9 @@ void main() {
         ),
       );
       expect(router.onlineTrustedPeers.length, equals(2));
+      await tester.pumpAndSettle();
 
-      // Sharing a batch of 2 files pops up `选择接收设备` instead of auto-sending:
+      // 2. Sharing a batch of 2 files pops up `选择接收设备`:
       bridge.pushSharedFilesForTest(const [
         SharedFileAttachment(
           path: '/tmp/invoice.pdf',
@@ -1108,7 +1300,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('选择接收设备'), findsOneWidget);
-      expect(router.sentFiles.length, equals(1)); // Nothing new sent yet!
+      expect(router.sentFiles.length, equals(2)); // Nothing new sent yet!
 
       // User picks `客厅平板` -> both files are sent ONLY to `客厅平板`:
       await tester.tap(find.byKey(const ValueKey('target_peer_$peer2Id')));
@@ -1118,6 +1310,7 @@ void main() {
         router.sentFiles,
         equals([
           ('slides.pptx', peer1Id),
+          ('offline_share.jpg', newPairedId),
           ('invoice.pdf', peer2Id),
           ('scan.png', peer2Id),
         ]),

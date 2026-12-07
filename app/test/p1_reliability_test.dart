@@ -727,9 +727,18 @@ void main() {
       bridge.pushSharedTextForTest('https://example.com/shared-from-android');
       await tester.pumpAndSettle();
 
-      // FotaApp automatically switches back to Home tab, populates TextField, and does NOT auto-send!
+      // FotaApp switches back to Home tab, opens unified TargetDevicePickerSheet
+      // (with inline pairing when unpaired), and does NOT auto-send:
       expect(find.text('隔空快传'), findsOneWidget);
-      final textField = tester.widget<TextField>(find.byType(TextField).first);
+      expect(find.text('选择接收设备'), findsOneWidget);
+      expect(router.history, isEmpty);
+
+      // Cancelling the sheet retains the shared text in HomePage's composer:
+      await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
+      await tester.pumpAndSettle();
+      final textField = tester.widget<TextField>(
+        find.byKey(const ValueKey('composer_text_field')),
+      );
       expect(
         textField.controller?.text,
         equals('https://example.com/shared-from-android'),
@@ -788,22 +797,55 @@ void main() {
       final router = _ControllableSendRouter(platformBridge: bridge);
       addTearDown(router.dispose);
       await router.initialize(startNetwork: false);
+      final peerPub = await AesGcmPayloadCipher().derivePublicKey(
+        AppSettings.generateSigningSeed(),
+      );
+      const peerId = 'win-p1-inline-target';
+      await router.updateSettings(
+        router.settings.copyWith(
+          trustedPeers: {
+            peerId: TrustedPeer(
+              deviceId: peerId,
+              publicKey: peerPub,
+              displayName: '办公室电脑',
+              platform: DevicePlatform.windows,
+            ),
+          },
+        ),
+        restartNetwork: false,
+      );
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: peerId,
+          deviceName: '办公室电脑',
+          platform: DevicePlatform.windows,
+          lanAddress: '192.168.1.20',
+          lanPort: 45820,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
 
       await tester.pumpWidget(FotaApp(router: router));
       await tester.pumpAndSettle();
 
-      // Enter initial text and tap '发送文字':
-      await tester.enterText(find.byType(TextField).first, 'First outbound message');
-      await tester.tap(find.text('发送文字'));
+      // Enter initial text and direct-send via the paired device's quick-send action:
+      const composerKey = ValueKey('composer_text_field');
+      await tester.enterText(find.byKey(composerKey), 'First outbound message');
+      await tester.pump();
+      await tester.ensureVisible(find.byTooltip('快传到此设备'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('快传到此设备'));
       await tester.pump();
       expect(router.pendingSendCompleter, isNotNull);
 
       // While earlier send is awaiting ACK, Android delivers a new Share Sheet intent
-      // (even if the user shares a brand-new URL):
+      // and the user keeps it in the draft area:
       bridge.pushSharedTextForTest('https://example.com/new-intent-during-send');
       await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
+      await tester.pumpAndSettle();
 
-      final tfDuring = tester.widget<TextField>(find.byType(TextField).first);
+      final tfDuring = tester.widget<TextField>(find.byKey(composerKey));
       expect(
         tfDuring.controller?.text,
         equals('https://example.com/new-intent-during-send'),
@@ -816,7 +858,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Newly shared draft MUST be preserved rather than cleared!
-      final tfAfter = tester.widget<TextField>(find.byType(TextField).first);
+      final tfAfter = tester.widget<TextField>(find.byKey(composerKey));
       expect(
         tfAfter.controller?.text,
         equals('https://example.com/new-intent-during-send'),

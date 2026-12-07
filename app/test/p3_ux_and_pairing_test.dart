@@ -692,6 +692,13 @@ void main() {
           mimeType: 'application/pdf',
         ),
       );
+      await tester.pump();
+      if (router.activeTargetSelection != null) {
+        await router.resolveTargetSelection(
+          router.activeTargetSelection!.id,
+          cancelToDraft: true,
+        );
+      }
 
       await tester.pumpWidget(
         MaterialApp(
