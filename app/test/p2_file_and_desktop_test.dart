@@ -675,11 +675,21 @@ void main() {
       expect(find.text('发送文件'), findsOneWidget);
 
       // Start sending `shared_1.png` directly to the paired device, then push `shared_2.pdf` while `sendFile` is awaiting ACK:
-      await tester.ensureVisible(find.byTooltip('发送文件到此设备'));
+      await tester.scrollUntilVisible(
+        find.byTooltip('发送文件到此设备'),
+        120,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('发送文件到此设备'));
       await tester.pump();
       expect(router.pendingFileSend, isNotNull);
+      await tester.scrollUntilVisible(
+        find.text('隔空快传'),
+        -120,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pump();
 
       bridge.pushSharedFileForTest(
         const SharedFileAttachment(

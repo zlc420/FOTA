@@ -832,11 +832,21 @@ void main() {
       const composerKey = ValueKey('composer_text_field');
       await tester.enterText(find.byKey(composerKey), 'First outbound message');
       await tester.pump();
-      await tester.ensureVisible(find.byTooltip('快传到此设备'));
+      await tester.scrollUntilVisible(
+        find.byTooltip('快传到此设备'),
+        120,
+        scrollable: find.byType(Scrollable).first,
+      );
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('快传到此设备'));
       await tester.pump();
       expect(router.pendingSendCompleter, isNotNull);
+      await tester.scrollUntilVisible(
+        find.byKey(composerKey),
+        -120,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pump();
 
       // While earlier send is awaiting ACK, Android delivers a new Share Sheet intent
       // and the user keeps it in the draft area:

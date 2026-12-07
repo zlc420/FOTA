@@ -963,6 +963,7 @@ void main() {
       final winCpp =
           await File('windows/runner/flutter_window.cpp').readAsString();
       expect(mainCpp, contains(r'\u9694\u7A7A\u4F20\u9001'));
+      expect(mainCpp, contains('GetFullPathNameW'));
       expect(winCpp, contains(r'\u6253\u5F00 FOTA \u4E3B\u754C\u9762'));
       expect(winCpp, contains(r'\u4E00\u952E\u53D1\u9001\u526A\u8D34\u677F'));
       expect(winCpp, contains(r'\u9000\u51FA FOTA'));

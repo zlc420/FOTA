@@ -27,10 +27,21 @@ std::vector<std::string> CollectCliSharedFilesUtf8() {
     if (arg == nullptr || arg[0] == L'\0' || arg[0] == L'-') {
       continue;
     }
+    DWORD needed = ::GetFullPathNameW(arg, 0, nullptr, nullptr);
+    std::wstring resolved;
+    if (needed > 1) {
+      std::vector<wchar_t> buffer(static_cast<size_t>(needed), L'\0');
+      DWORD written =
+          ::GetFullPathNameW(arg, needed, buffer.data(), nullptr);
+      if (written > 0 && written < needed) {
+        resolved.assign(buffer.data(), static_cast<size_t>(written));
+      }
+    }
+    const wchar_t* candidate = resolved.empty() ? arg : resolved.c_str();
     WIN32_FILE_ATTRIBUTE_DATA attr = {};
-    if (::GetFileAttributesExW(arg, GetFileExInfoStandard, &attr) &&
+    if (::GetFileAttributesExW(candidate, GetFileExInfoStandard, &attr) &&
         (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-      std::string utf8 = Utf8FromUtf16(arg);
+      std::string utf8 = Utf8FromUtf16(candidate);
       if (!utf8.empty()) {
         files.push_back(std::move(utf8));
       }
