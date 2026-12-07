@@ -161,6 +161,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           SAFE_VERSION: ${{ needs.prepare-metadata.outputs.safe_version }}
           ALLOW_EPHEMERAL: ${{ inputs.allow_ephemeral_test_signing }}
+          OFFICIAL_RELAY_URL: ${{ vars.FOTA_OFFICIAL_RELAY_URL }}
           SECRET_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           SECRET_STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
           SECRET_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -265,7 +266,7 @@ jobs:
 
           echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
 
-          flutter build apk --release --split-per-abi
+          flutter build apk --release --split-per-abi "--dart-define=FOTA_OFFICIAL_RELAY_URL=${OFFICIAL_RELAY_URL}"
           rm -f android/key.properties "$KEYSTORE_PATH"
 
           AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
@@ -310,9 +311,13 @@ jobs:
 
       - name: Build Windows Release desktop bundle
         working-directory: app
+        shell: pwsh
+        env:
+          OFFICIAL_RELAY_URL: ${{ vars.FOTA_OFFICIAL_RELAY_URL }}
         run: |
+          $ErrorActionPreference = "Stop"
           flutter pub get
-          flutter build windows --release
+          flutter build windows --release "--dart-define=FOTA_OFFICIAL_RELAY_URL=$($env:OFFICIAL_RELAY_URL)"
 
       - name: Stage and compress Windows x64 Release zip
         shell: pwsh

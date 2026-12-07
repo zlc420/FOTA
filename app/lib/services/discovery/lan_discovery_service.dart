@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,30 +7,36 @@ import '../../core/config/app_config.dart';
 import '../../core/models/models.dart';
 import '../../core/platform/platform_adapter.dart';
 import '../../core/platform/platform_bridge.dart';
+import '../pairing/quick_pairing_service.dart';
 
 typedef LanPeerDiscoveredCallback = void Function(PeerDevice peer);
 typedef LanPeerExpiredCallback = void Function(String deviceId);
 typedef NetworkInterfaceLister = Future<List<NetworkInterface>> Function();
 
-/// Multi-NIC UDP broadcast-based LAN peer discovery service.
+/// Multi-NIC UDP broadcast + unicast echo LAN peer discovery & pairing rendezvous service.
 ///
 /// Binds a listener on `0.0.0.0:<discoveryPort>` and transmits announcements
 /// out every active non-loopback IPv4 interface (both directed `/24` subnet
-/// broadcast and interface-bound `255.255.255.255`) so virtual adapters on
-/// Windows (WSL2 / Hyper-V / Docker / VPN) cannot hijack LAN discovery.
+/// broadcast, interface-bound `255.255.255.255`, and direct unicast to known
+/// peer IPs so Wi-Fi AP broadcast filters never cause one-sided discovery).
 /// On Android, acquires `WifiManager.MulticastLock` while running.
 class LanDiscoveryService {
   LanDiscoveryService({
     required this.onPeerDiscovered,
     required this.onPeerExpired,
+    this.isPairingOfferEnabled,
     this.platformBridge,
     NetworkInterfaceLister? interfaceLister,
   }) : _interfaceLister = interfaceLister ?? _defaultInterfaceLister;
 
   final LanPeerDiscoveredCallback onPeerDiscovered;
   final LanPeerExpiredCallback onPeerExpired;
+  final bool Function()? isPairingOfferEnabled;
   final PlatformBridge? platformBridge;
   final NetworkInterfaceLister _interfaceLister;
+
+  static const int _maxKnownPeerAddresses = 16;
+  static const Duration _unicastEchoCooldown = Duration(milliseconds: 2000);
 
   RawDatagramSocket? _listenerSocket;
   final Map<String, RawDatagramSocket> _interfaceSenders = {};
@@ -41,8 +48,11 @@ class LanDiscoveryService {
   bool _multicastLockHeld = false;
   int _runGen = 0;
   final Map<String, DateTime> _lastSeen = {};
+  final LinkedHashSet<String> _knownPeerAddresses = LinkedHashSet<String>();
+  final Map<String, DateTime> _lastUnicastEchoAt = {};
 
   bool get isRunning => _listenerSocket != null;
+  int? get boundDiscoveryPort => _listenerSocket?.port;
   bool get hasActiveTimers => _announceTimer != null || _cleanupTimer != null;
 
   static Future<List<NetworkInterface>> _defaultInterfaceLister() {
@@ -50,6 +60,33 @@ class LanDiscoveryService {
       includeLoopback: false,
       type: InternetAddressType.IPv4,
     );
+  }
+
+  /// Registers a peer IPv4 address so subsequent announcements and immediate
+  /// unicast heartbeats reach the peer even when the Wi-Fi router filters
+  /// UDP broadcast frames.
+  void registerPeerAddressHint(String? rawAddress) {
+    if (rawAddress == null) return;
+    final trimmed = rawAddress.trim();
+    if (trimmed.isEmpty) return;
+    final parsed = InternetAddress.tryParse(trimmed);
+    if (parsed == null || parsed.type != InternetAddressType.IPv4) return;
+    if (!_isUsableLanIpv4(parsed) && !parsed.isLoopback) return;
+
+    _knownPeerAddresses.remove(parsed.address);
+    _knownPeerAddresses.add(parsed.address);
+    while (_knownPeerAddresses.length > _maxKnownPeerAddresses) {
+      _knownPeerAddresses.remove(_knownPeerAddresses.first);
+    }
+  }
+
+  void clearAddressHints() {
+    _knownPeerAddresses.clear();
+    _lastUnicastEchoAt.clear();
+  }
+
+  Future<void> triggerImmediateAnnounce() async {
+    await _broadcastAnnounce(_runGen);
   }
 
   /// Computes `/24` directed broadcast addresses (e.g. `192.168.1.255`) for
@@ -66,7 +103,6 @@ class LanDiscoveryService {
       final a = octets[0]!;
       final b = octets[1]!;
       final c = octets[2]!;
-      // Skip loopback (127.0.0.0/8), link-local APIPA (169.254.0.0/16), and multicast/broadcast.
       if (a == 0 || a == 127 || a >= 224) continue;
       if (a == 169 && b == 254) continue;
       targets.add('$a.$b.$c.255');
@@ -157,20 +193,44 @@ class LanDiscoveryService {
     }
   }
 
+  List<int>? _buildAnnounceBytes(AppSettings settings) {
+    if (!_inboundHttpAvailable) return null;
+    final announcedPort = _boundHttpPort ?? settings.httpPort;
+    if (announcedPort <= 0 || announcedPort > 65535) return null;
+    final listenDiscPort = _listenerSocket?.port ?? settings.discoveryPort;
+    return utf8.encode(jsonEncode({
+      'type': 'announce',
+      'protocolVersion': ProtocolConstants.protocolVersion,
+      'deviceId': settings.deviceId,
+      'deviceName': settings.deviceName,
+      'platform': PlatformAdapter.currentPlatform.wireName,
+      'roomId': settings.roomId,
+      'httpPort': announcedPort,
+      'discoveryPort': listenDiscPort,
+      'timestamp': DateTime.now().toUtc().millisecondsSinceEpoch,
+    }));
+  }
+
   void _handleSocketEvent(RawSocketEvent event) {
     if (event != RawSocketEvent.read) return;
-    final datagram = _listenerSocket?.receive();
+    final mainSocket = _listenerSocket;
+    final datagram = mainSocket?.receive();
     final settings = _settings;
-    if (datagram == null || settings == null) return;
+    if (mainSocket == null || datagram == null || settings == null) return;
     if (datagram.data.length > 4096) return;
 
     try {
       final decoded = jsonDecode(utf8.decode(datagram.data));
       if (decoded is! Map<String, dynamic>) return;
-      if (decoded['type'] != 'announce') return;
-
       final version = decoded['protocolVersion'];
       if (version != ProtocolConstants.protocolVersion) return;
+
+      final type = decoded['type'];
+      if (type == 'pair_seek') {
+        _handlePairSeek(mainSocket, datagram, settings, decoded);
+        return;
+      }
+      if (type != 'announce') return;
 
       final deviceId = decoded['deviceId'];
       final roomId = decoded['roomId'];
@@ -186,21 +246,45 @@ class LanDiscoveryService {
           (rawPort is num) ? rawPort.toInt() : ProtocolConstants.defaultHttpPort;
       if (httpPort <= 0 || httpPort > 65535) return;
 
+      final rawPeerDiscPort = decoded['discoveryPort'];
+      final peerDiscoveryPort = (rawPeerDiscPort is num &&
+              rawPeerDiscPort.toInt() > 0 &&
+              rawPeerDiscPort.toInt() <= 65535)
+          ? rawPeerDiscPort.toInt()
+          : (settings.discoveryPort > 0
+              ? settings.discoveryPort
+              : ProtocolConstants.defaultDiscoveryPort);
+
       final rawName = decoded['deviceName'];
       final sanitizedName =
           (rawName is String && AppSettings.isValidDisplayName(rawName))
               ? rawName.trim()
               : deviceId;
 
+      final senderIp = datagram.address.address;
       final now = DateTime.now();
       _lastSeen[deviceId] = now;
+      registerPeerAddressHint(senderIp);
+
+      // Direct unicast echo so peers behind broadcast-filtering Wi-Fi APs
+      // immediately discover us in the reverse direction as well.
+      final lastEcho = _lastUnicastEchoAt[senderIp];
+      if (lastEcho == null || now.difference(lastEcho) >= _unicastEchoCooldown) {
+        _lastUnicastEchoAt[senderIp] = now;
+        final replyBytes = _buildAnnounceBytes(settings);
+        if (replyBytes != null) {
+          try {
+            mainSocket.send(replyBytes, datagram.address, peerDiscoveryPort);
+          } catch (_) {}
+        }
+      }
 
       onPeerDiscovered(
         PeerDevice(
           deviceId: deviceId,
           deviceName: sanitizedName,
           platform: DevicePlatform.fromWire(decoded['platform'] as String?),
-          lanAddress: datagram.address.address,
+          lanAddress: senderIp,
           lanPort: httpPort,
           lanLastSeen: now,
         ),
@@ -210,25 +294,204 @@ class LanDiscoveryService {
     }
   }
 
+  void _handlePairSeek(
+    RawDatagramSocket mainSocket,
+    Datagram datagram,
+    AppSettings settings,
+    Map<String, dynamic> decoded,
+  ) {
+    if (!_inboundHttpAvailable) return;
+    if (isPairingOfferEnabled == null || !isPairingOfferEnabled!()) return;
+    final seekNonce = decoded['nonce'];
+    if (seekNonce is! String || seekNonce.length < 8 || seekNonce.length > 64) {
+      return;
+    }
+    final announcedPort = _boundHttpPort ?? settings.httpPort;
+    if (announcedPort <= 0 || announcedPort > 65535) return;
+
+    final offerBytes = utf8.encode(jsonEncode({
+      'type': 'pair_offer',
+      'protocolVersion': ProtocolConstants.protocolVersion,
+      'nonce': seekNonce,
+      'deviceId': settings.deviceId,
+      'httpPort': announcedPort,
+    }));
+
+    try {
+      mainSocket.send(offerBytes, datagram.address, datagram.port);
+    } catch (_) {}
+  }
+
+  /// Sends ephemeral UDP `pair_seek` probes across all active LAN interfaces
+  /// (plus loopback and known peer IPs) and collects solicited unicast
+  /// `pair_offer` responses from devices with an active 8-digit pairing code.
+  Future<List<PairingRendezvousTarget>> seekPairingHosts({
+    Iterable<int>? extraPorts,
+    Duration timeout = const Duration(milliseconds: 700),
+  }) async {
+    final seekNonce = AppSettings.generateUuidV4();
+    final packetBytes = utf8.encode(jsonEncode({
+      'type': 'pair_seek',
+      'protocolVersion': ProtocolConstants.protocolVersion,
+      'nonce': seekNonce,
+    }));
+
+    final ports = <int>{
+      ProtocolConstants.defaultDiscoveryPort,
+      if ((_settings?.discoveryPort ?? 0) > 0) _settings!.discoveryPort,
+      if (extraPorts != null) ...extraPorts.where((p) => p > 0 && p <= 65535),
+    };
+
+    final sockets = <RawDatagramSocket>[];
+    final nicSockets = <String, RawDatagramSocket>{};
+    final found = <String, PairingRendezvousTarget>{};
+    final firstHit = Completer<void>();
+
+    void attachListener(RawDatagramSocket sock) {
+      sock.listen(
+        (event) {
+          if (event != RawSocketEvent.read) return;
+          final dg = sock.receive();
+          if (dg == null || dg.data.length > 4096) return;
+          try {
+            final map = jsonDecode(utf8.decode(dg.data));
+            if (map is! Map<String, dynamic>) return;
+            if (map['type'] != 'pair_offer' ||
+                map['protocolVersion'] != ProtocolConstants.protocolVersion ||
+                map['nonce'] != seekNonce) {
+              return;
+            }
+            final devId = map['deviceId'];
+            final rawPort = map['httpPort'];
+            final httpPort = (rawPort is num) ? rawPort.toInt() : 0;
+            if (devId is! String ||
+                !AppSettings.isValidIdentifier(devId) ||
+                devId == _settings?.deviceId ||
+                httpPort <= 0 ||
+                httpPort > 65535) {
+              return;
+            }
+            final host = dg.address.address;
+            found['$devId@$host:$httpPort'] = PairingRendezvousTarget(
+              host: host,
+              httpPort: httpPort,
+              deviceId: devId,
+            );
+            if (!firstHit.isCompleted) {
+              firstHit.complete();
+            }
+          } catch (_) {}
+        },
+        onError: (_) {},
+        cancelOnError: false,
+      );
+    }
+
+    try {
+      final anySock =
+          await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+      anySock.broadcastEnabled = true;
+      sockets.add(anySock);
+      attachListener(anySock);
+
+      try {
+        final interfaces = await _interfaceLister();
+        for (final iface in interfaces) {
+          for (final addr in iface.addresses) {
+            if (!_isUsableLanIpv4(addr)) continue;
+            try {
+              final nicSock = await RawDatagramSocket.bind(addr, 0);
+              nicSock.broadcastEnabled = true;
+              sockets.add(nicSock);
+              nicSockets[addr.address] = nicSock;
+              attachListener(nicSock);
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+
+      void sendBurst() {
+        for (final port in ports) {
+          // 1. Loopback for local dual-instance / desktop testing.
+          try {
+            anySock.send(packetBytes, InternetAddress.loopbackIPv4, port);
+          } catch (_) {}
+
+          // 2. Known peer unicast addresses.
+          for (final ip in _knownPeerAddresses) {
+            try {
+              anySock.send(packetBytes, InternetAddress(ip), port);
+            } catch (_) {}
+          }
+
+          // 3. Per-interface limited & directed /24 broadcasts.
+          if (nicSockets.isEmpty) {
+            try {
+              anySock.send(packetBytes, InternetAddress('255.255.255.255'), port);
+            } catch (_) {}
+          } else {
+            nicSockets.forEach((ip, sock) {
+              try {
+                sock.send(packetBytes, InternetAddress('255.255.255.255'), port);
+              } catch (_) {}
+              for (final bcast in computeDirectedBroadcastTargets([ip])) {
+                try {
+                  sock.send(packetBytes, InternetAddress(bcast), port);
+                } catch (_) {}
+              }
+            });
+          }
+        }
+      }
+
+      sendBurst();
+
+      final halfWait = Duration(
+        milliseconds: (timeout.inMilliseconds * 0.35).round().clamp(60, 250),
+      );
+      await Future.any([
+        firstHit.future,
+        Future<void>.delayed(halfWait),
+      ]);
+
+      if (found.isNotEmpty) {
+        // Brief settle window to gather multi-NIC or secondary offers.
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+        return found.values.toList(growable: false);
+      }
+
+      sendBurst();
+      final remaining = timeout - halfWait;
+      if (remaining > Duration.zero) {
+        await Future.any([
+          firstHit.future.then(
+            (_) => Future<void>.delayed(const Duration(milliseconds: 50)),
+          ),
+          Future<void>.delayed(remaining),
+        ]);
+      }
+      return found.values.toList(growable: false);
+    } catch (_) {
+      return found.values.toList(growable: false);
+    } finally {
+      for (final s in sockets) {
+        try {
+          s.close();
+        } catch (_) {}
+      }
+    }
+  }
+
   Future<void> _broadcastAnnounce(int gen) async {
     final mainSocket = _listenerSocket;
     final settings = _settings;
     if (gen != _runGen || mainSocket == null || settings == null) return;
-    if (!_inboundHttpAvailable) return;
+    final packetBytes = _buildAnnounceBytes(settings);
+    if (packetBytes == null) return;
 
-    final announcedPort = _boundHttpPort ?? settings.httpPort;
-    if (announcedPort <= 0 || announcedPort > 65535) return;
-
-    final packetBytes = utf8.encode(jsonEncode({
-      'type': 'announce',
-      'protocolVersion': ProtocolConstants.protocolVersion,
-      'deviceId': settings.deviceId,
-      'deviceName': settings.deviceName,
-      'platform': PlatformAdapter.currentPlatform.wireName,
-      'roomId': settings.roomId,
-      'httpPort': announcedPort,
-      'timestamp': DateTime.now().toUtc().millisecondsSinceEpoch,
-    }));
+    final targetPort = settings.discoveryPort > 0
+        ? settings.discoveryPort
+        : ProtocolConstants.defaultDiscoveryPort;
 
     final activeAddresses = <String, InternetAddress>{};
     try {
@@ -245,7 +508,6 @@ class LanDiscoveryService {
       // Fall back to global broadcast on the main socket below.
     }
 
-    // Close sender sockets for interfaces that disappeared.
     final staleIps = _interfaceSenders.keys
         .where((ip) => !activeAddresses.containsKey(ip))
         .toList(growable: false);
@@ -273,38 +535,43 @@ class LanDiscoveryService {
         }
       }
 
-      // 1. Interface-bound limited broadcast (reaches non-/24 subnets on this exact NIC).
       try {
         sender.send(
           packetBytes,
           InternetAddress('255.255.255.255'),
-          settings.discoveryPort,
+          targetPort,
         );
         sentViaInterface = true;
       } catch (_) {}
 
-      // 2. Directed /24 broadcast on this NIC.
       for (final target in computeDirectedBroadcastTargets([ip])) {
         try {
           sender.send(
             packetBytes,
             InternetAddress(target),
-            settings.discoveryPort,
+            targetPort,
           );
           sentViaInterface = true;
         } catch (_) {}
       }
     }
 
-    // Also send fallback broadcast on the primary socket so single-NIC / restricted
-    // environments still announce even if per-interface bind is unavailable.
     if (!sentViaInterface) {
       try {
         mainSocket.send(
           packetBytes,
           InternetAddress('255.255.255.255'),
-          settings.discoveryPort,
+          targetPort,
         );
+      } catch (_) {}
+    }
+
+    // Also send direct unicast announcements to recently seen / paired peer IPs
+    // so Wi-Fi AP broadcast suppression never breaks bidirectional discovery.
+    for (final peerIp in _knownPeerAddresses.toList(growable: false)) {
+      if (activeAddresses.containsKey(peerIp)) continue;
+      try {
+        mainSocket.send(packetBytes, InternetAddress(peerIp), targetPort);
       } catch (_) {}
     }
   }
@@ -337,6 +604,7 @@ class LanDiscoveryService {
     }
     _interfaceSenders.clear();
     _lastSeen.clear();
+    _lastUnicastEchoAt.clear();
 
     await _releaseLockIfHeld();
   }

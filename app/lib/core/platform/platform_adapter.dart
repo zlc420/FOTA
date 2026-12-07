@@ -17,12 +17,42 @@ class PlatformAdapter {
     return DevicePlatform.other;
   }
 
+  static bool _isUnhelpfulHostname(String value) {
+    final lower = value.trim().toLowerCase();
+    return lower.isEmpty ||
+        lower == 'localhost' ||
+        lower == '127.0.0.1' ||
+        lower == '::1' ||
+        lower == 'unknown';
+  }
+
   static String get defaultDeviceName {
     try {
+      final envComputer = Platform.environment['COMPUTERNAME']?.trim();
+      if (envComputer != null && !_isUnhelpfulHostname(envComputer)) {
+        return envComputer;
+      }
+      final envHost = Platform.environment['HOSTNAME']?.trim();
+      if (envHost != null && !_isUnhelpfulHostname(envHost)) {
+        return envHost;
+      }
       final host = Platform.localHostname.trim();
-      if (host.isNotEmpty) return host;
+      if (!_isUnhelpfulHostname(host)) {
+        return host;
+      }
     } catch (_) {}
-    return 'FOTA-${currentPlatform.label}';
+    switch (currentPlatform) {
+      case DevicePlatform.android:
+        return 'Android 手机';
+      case DevicePlatform.windows:
+        return 'Windows 电脑';
+      case DevicePlatform.ios:
+        return 'iPhone';
+      case DevicePlatform.macos:
+        return 'Mac';
+      case DevicePlatform.other:
+        return 'FOTA 设备';
+    }
   }
 
   /// Desktop platforms (Windows / macOS) will support system tray & hotkeys.

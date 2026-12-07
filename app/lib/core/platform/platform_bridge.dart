@@ -13,6 +13,7 @@ import '../models/models.dart';
 /// - Native file picker (`ACTION_OPEN_DOCUMENT` on Android, `GetOpenFileNameW` on Windows)
 /// - Windows desktop system tray (`Shell_NotifyIconW`), close-to-tray, and global hotkey (`Ctrl+Alt+S`)
 abstract class PlatformBridge {
+  Future<String?> getNativeDeviceName();
   Future<void> acquireMulticastLock();
   Future<void> releaseMulticastLock();
   Future<String?> pollSharedText();
@@ -287,6 +288,17 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<String?> getNativeDeviceName() async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return null;
+    try {
+      final raw = await _channel.invokeMethod<String>('getNativeDeviceName');
+      return AppSettings.sanitizeDeviceName(raw);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   Future<void> acquireMulticastLock() async {
     if (!_isAndroid || _disposed) return;
     try {
@@ -480,6 +492,7 @@ class NoopPlatformBridge implements PlatformBridge {
   NoopPlatformBridge({
     String? defaultReceiveDirectory,
     List<ReceivedDiskFile>? initialReceivedFiles,
+    this.nativeDeviceName,
   })  : _defaultReceiveDir = defaultReceiveDirectory,
         seededReceivedFiles = List<ReceivedDiskFile>.of(
           initialReceivedFiles ?? const <ReceivedDiskFile>[],
@@ -487,6 +500,7 @@ class NoopPlatformBridge implements PlatformBridge {
 
   final String? _defaultReceiveDir;
   final List<ReceivedDiskFile> seededReceivedFiles;
+  String? nativeDeviceName;
   final StreamController<String> _textController =
       StreamController<String>.broadcast();
   final StreamController<SharedFileAttachment> _fileController =
@@ -531,6 +545,11 @@ class NoopPlatformBridge implements PlatformBridge {
     if (!_trayQuickSendController.isClosed) {
       _trayQuickSendController.add(null);
     }
+  }
+
+  @override
+  Future<String?> getNativeDeviceName() async {
+    return AppSettings.sanitizeDeviceName(nativeDeviceName);
   }
 
   @override

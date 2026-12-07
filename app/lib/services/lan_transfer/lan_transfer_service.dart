@@ -8,6 +8,7 @@ import '../../core/crypto/payload_cipher.dart';
 import '../../core/models/models.dart';
 import '../../core/platform/platform_adapter.dart';
 import '../file_transfer/file_transfer_manager.dart';
+import '../pairing/quick_pairing_service.dart';
 import '../router/inbound_guard.dart';
 
 typedef IncomingTransferCallback = FutureOr<void> Function(
@@ -26,6 +27,8 @@ class LanTransferService {
     required this.inboundGuard,
     required this.onIncomingTransfer,
     this.inboundFileCoordinator,
+    this.quickPairingService,
+    this.onCommitHostPairing,
     this.isGenerationValid,
     this.maxBodyBytes = ProtocolConstants.maxLanBodyBytes,
     this.maxAckBytes = ProtocolConstants.maxLanAckBytes,
@@ -38,6 +41,8 @@ class LanTransferService {
   final InboundTransferGuard inboundGuard;
   final IncomingTransferCallback onIncomingTransfer;
   final InboundFileCoordinator? inboundFileCoordinator;
+  final QuickPairingService? quickPairingService;
+  final Future<void> Function(HostPairingCommit commit)? onCommitHostPairing;
   final bool Function(int capturedGen)? isGenerationValid;
   final int maxBodyBytes;
   final int maxAckBytes;
@@ -47,6 +52,7 @@ class LanTransferService {
 
   HttpServer? _server;
   AppSettings? _settings;
+  int? _configuredPort;
   int _settingsGeneration = 0;
   int _inFlightRequests = 0;
   bool _stopped = false;
@@ -54,6 +60,7 @@ class LanTransferService {
 
   bool get isRunning => _server != null;
   int? get boundPort => _server?.port;
+  int? get configuredPort => _configuredPort;
 
   void syncSettingsSnapshot(
     AppSettings updated, {
@@ -62,6 +69,18 @@ class LanTransferService {
     if (_settings != null && _settingsGeneration == expectedGeneration) {
       _settings = updated;
     }
+  }
+
+  /// Updates the active settings & pairing generation in place when the
+  /// listening `HttpServer` is already bound on the same `httpPort`, avoiding
+  /// unnecessary socket teardown or dropping an active pairing response.
+  void updateActiveGenerationAndSettings(
+    AppSettings updated, {
+    required int settingsGeneration,
+  }) {
+    _stopped = false;
+    _settings = updated;
+    _settingsGeneration = settingsGeneration;
   }
 
   /// Force-closes all active outbound LAN HTTP sockets (e.g. when rotating pairing
@@ -111,6 +130,7 @@ class LanTransferService {
     await stop();
     _stopped = false;
     _settings = settings;
+    _configuredPort = settings.httpPort;
     _settingsGeneration = settingsGeneration;
 
     try {
@@ -348,6 +368,76 @@ class LanTransferService {
             await request.response.close();
             return;
         }
+      }
+
+      if (request.method == 'POST' && request.uri.path == '/api/v1/pair/init') {
+        final pairSvc = quickPairingService;
+        if (pairSvc == null || onCommitHostPairing == null) {
+          request.response.statusCode = HttpStatus.notImplemented;
+          await request.response.close();
+          return;
+        }
+        final rawBody = await _readBoundedBody(
+          request,
+          contentLength: request.contentLength,
+          maxBytes: 16384,
+          timeout: requestTimeout,
+        ).timeout(requestTimeout);
+        final decoded = jsonDecode(rawBody);
+        if (decoded is! Map<String, dynamic>) {
+          request.response
+            ..statusCode = HttpStatus.badRequest
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({'status': 'invalid_request'}));
+          await request.response.close();
+          return;
+        }
+        final resp = await pairSvc.handlePairInit(decoded);
+        request.response
+          ..statusCode = resp.statusCode
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode(resp.body));
+        await request.response.close();
+        return;
+      }
+
+      if (request.method == 'POST' &&
+          request.uri.path == '/api/v1/pair/finish') {
+        final pairSvc = quickPairingService;
+        final commitCb = onCommitHostPairing;
+        if (pairSvc == null || commitCb == null) {
+          request.response.statusCode = HttpStatus.notImplemented;
+          await request.response.close();
+          return;
+        }
+        final rawBody = await _readBoundedBody(
+          request,
+          contentLength: request.contentLength,
+          maxBytes: 32768,
+          timeout: requestTimeout,
+        ).timeout(requestTimeout);
+        final decoded = jsonDecode(rawBody);
+        if (decoded is! Map<String, dynamic>) {
+          request.response
+            ..statusCode = HttpStatus.badRequest
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode({'status': 'invalid_request'}));
+          await request.response.close();
+          return;
+        }
+        final resp = await pairSvc.handlePairFinish(
+          requestJson: decoded,
+          readHostSettings: () => _settings ?? settings,
+          readHostHttpPort: () => _server?.port ?? settings.httpPort,
+          onCommitHostPairing: commitCb,
+          remoteAddress: request.connectionInfo?.remoteAddress.address,
+        );
+        request.response
+          ..statusCode = resp.statusCode
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode(resp.body));
+        await request.response.close();
+        return;
       }
 
       request.response.statusCode = HttpStatus.notFound;
@@ -836,6 +926,7 @@ class LanTransferService {
   Future<void> stop() async {
     _stopped = true;
     _settings = null;
+    _configuredPort = null;
     abortActiveOutboundTransfers();
     await _server?.close(force: true);
     _server = null;
