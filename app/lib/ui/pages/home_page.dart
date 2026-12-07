@@ -28,7 +28,9 @@ class _HomePageState extends State<HomePage> {
   final TextEditingController _textController = TextEditingController();
   bool _sending = false;
   int _draftRevision = 0;
+  String? _inFlightText;
   List<SharedFileAttachment> _attachedFiles = const <SharedFileAttachment>[];
+  List<SharedFileAttachment> _inFlightFiles = const <SharedFileAttachment>[];
   int _fileDraftRevision = 0;
 
   @override
@@ -66,9 +68,17 @@ class _HomePageState extends State<HomePage> {
     final textDraft = widget.router.consumeSharedDraft();
     if (textDraft != null) {
       _draftRevision++;
-      _textController.text = textDraft;
+      final existing = _textController.text;
+      final existingIsInFlight =
+          _inFlightText != null && existing == _inFlightText;
+      final merged = (existing.isEmpty ||
+              existingIsInFlight ||
+              existing == textDraft)
+          ? textDraft
+          : '$existing\n$textDraft';
+      _textController.text = merged;
       _textController.selection =
-          TextSelection.collapsed(offset: textDraft.length);
+          TextSelection.collapsed(offset: merged.length);
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('已填入分享文本，点击发送即可传送')),
       );
@@ -78,7 +88,15 @@ class _HomePageState extends State<HomePage> {
     if (fileDrafts.isNotEmpty) {
       setState(() {
         _fileDraftRevision++;
-        _attachedFiles = fileDrafts;
+        final unsentExisting = _inFlightFiles.isEmpty
+            ? _attachedFiles
+            : _attachedFiles
+                .where((f) => !_inFlightFiles.contains(f))
+                .toList(growable: false);
+        _attachedFiles = List<SharedFileAttachment>.unmodifiable([
+          ...unsentExisting,
+          ...fileDrafts,
+        ]);
       });
       final label = fileDrafts.length == 1
           ? '已载入文件「${fileDrafts.first.fileName}」，点击发送文件即可传送'
@@ -122,18 +140,34 @@ class _HomePageState extends State<HomePage> {
       return;
     }
     final sentRevision = _draftRevision;
-    setState(() => _sending = true);
+    setState(() {
+      _sending = true;
+      _inFlightText = text;
+    });
     final result = await widget.router.sendText(
       text,
       target: target ?? (online.length == 1 ? online.single : null),
     );
     if (!mounted) return;
-    setState(() => _sending = false);
+    setState(() {
+      _sending = false;
+      _inFlightText = null;
+    });
     if (result.shouldClearComposer &&
         _draftRevision == sentRevision &&
         _textController.text == text) {
       _draftRevision++;
       _textController.clear();
+    } else if (!result.shouldClearComposer &&
+        _draftRevision != sentRevision &&
+        text.trim().isNotEmpty &&
+        !_textController.text.contains(text)) {
+      _draftRevision++;
+      final current = _textController.text;
+      final restored = current.isEmpty ? text : '$text\n$current';
+      _textController.text = restored;
+      _textController.selection =
+          TextSelection.collapsed(offset: restored.length);
     }
     ScaffoldMessenger.of(context)
         .showSnackBar(SnackBar(content: Text(result.message)));
@@ -165,7 +199,10 @@ class _HomePageState extends State<HomePage> {
     final effectiveTarget =
         target ?? (online.length == 1 ? online.single : null);
 
-    setState(() => _sending = true);
+    setState(() {
+      _sending = true;
+      _inFlightFiles = attachments;
+    });
     final remainingFailed = <SharedFileAttachment>[];
     SendResult lastResult = const SendResult(message: '');
     for (final attachment in attachments) {
@@ -182,11 +219,18 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     setState(() {
       _sending = false;
+      _inFlightFiles = const <SharedFileAttachment>[];
       if (_fileDraftRevision == sentFileRevision) {
         _fileDraftRevision++;
         _attachedFiles = List<SharedFileAttachment>.unmodifiable(
           remainingFailed,
         );
+      } else if (remainingFailed.isNotEmpty) {
+        _fileDraftRevision++;
+        _attachedFiles = List<SharedFileAttachment>.unmodifiable([
+          ...remainingFailed,
+          ..._attachedFiles,
+        ]);
       }
     });
     final msg = attachments.length == 1

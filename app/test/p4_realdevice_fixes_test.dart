@@ -18,23 +18,39 @@ import 'package:fota_app/services/router/inbound_guard.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+class _ClipboardHook {
+  Future<String?> Function() read = () async => '剪贴板快传文字';
+}
+
 class _RecordingQuickRouter extends TransferRouter {
   _RecordingQuickRouter({
     required AppSettings initialSettings,
     required NoopPlatformBridge bridge,
+    _ClipboardHook? clipboardHook,
+  }) : this._internal(
+          initialSettings: initialSettings,
+          bridge: bridge,
+          clipboardHook: clipboardHook ?? _ClipboardHook(),
+        );
+
+  _RecordingQuickRouter._internal({
+    required AppSettings initialSettings,
+    required NoopPlatformBridge bridge,
+    required this.clipboardHook,
   }) : super(
           initialSettings: initialSettings,
           settingsStore: InMemorySettingsStore(initialSettings),
           replayStore: InMemoryReplayStore(),
           platformBridge: bridge,
           clipboardSyncStore: InMemoryClipboardSyncStore(),
-          clipboardReader: () async => '剪贴板快传文字',
+          clipboardReader: () => clipboardHook.read(),
           clipboardWriter: (_) async {},
           primeClipboardOnStart: false,
           sharedAutoSendPeerWait: Duration.zero,
           autoStart: false,
         );
 
+  final _ClipboardHook clipboardHook;
   final List<(String fileName, String? targetId)> sentFiles = [];
   final List<(String text, String? targetId)> sentTexts = [];
   SendResult? nextTextResult;
@@ -989,6 +1005,7 @@ void main() {
             pair.phone.history.any((r) => r.fileName == 'bundle.zip'),
         timeout: const Duration(seconds: 20),
       );
+      await _waitUntil(() => !pair.pc.isAutoSending);
       expect(pair.pc.activeTargetSelection, isNull);
       expect(pair.pc.pendingSharedFileDraft, isNull);
     });
@@ -1189,12 +1206,117 @@ void main() {
         equals('需要全部设备收到的通知'),
       );
 
-      // 7. Two file-batch shares queued for target selection when pairing
-      //    changes preserve ALL files from EVERY batch (never overwriting the
-      //    first batch with the second):
+      // 7. Sequential picker cancellations across frames preserve existing
+      //    idle attachments instead of replacing earlier cancelled batches:
       await tester.enterText(find.byKey(composerKey), '');
       await tester.pump();
 
+      bridge.pushSharedFilesForTest(const [
+        SharedFileAttachment(
+          path: '/tmp/seq_1.pdf',
+          fileName: 'seq_1.pdf',
+          sizeBytes: 1200,
+          mimeType: 'application/pdf',
+        ),
+      ]);
+      bridge.pushSharedFilesForTest(const [
+        SharedFileAttachment(
+          path: '/tmp/seq_2.png',
+          fileName: 'seq_2.png',
+          sizeBytes: 2400,
+          mimeType: 'image/png',
+        ),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
+      await tester.pumpAndSettle();
+      expect(find.text('seq_1.pdf'), findsOneWidget);
+      expect(find.text('选择接收设备'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsNothing);
+      expect(find.text('seq_1.pdf 等 2 个文件'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('移除待发文件'));
+      await tester.pumpAndSettle();
+
+      // 8. Pairing change while `quickDispatchClipboard()` is awaiting
+      //    `_readClipboardSafely()` cancels the send instead of dispatching to
+      //    a single reachable device under the replacement pairing (Codex P1):
+      final clipReadStarted = Completer<void>();
+      final clipReadGate = Completer<String?>();
+      router.clipboardHook.read = () {
+        if (!clipReadStarted.isCompleted) clipReadStarted.complete();
+        return clipReadGate.future;
+      };
+      await tester.tap(find.text('一键发送剪贴板'));
+      await tester.pump();
+      expect(clipReadStarted.isCompleted, isTrue);
+
+      final replacementId = 'peer-replacement-pc';
+      final replacementPub =
+          await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      await router.updateSettings(
+        router.settings.copyWith(
+          roomId: AppSettings.generateRoomId(),
+          pairKey: AppSettings.generatePairKey(),
+          trustedPeers: {
+            replacementId: TrustedPeer(
+              deviceId: replacementId,
+              publicKey: replacementPub,
+              displayName: '新配对电脑',
+              platform: DevicePlatform.windows,
+            ),
+          },
+        ),
+        restartNetwork: false,
+      );
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: replacementId,
+          deviceName: '新配对电脑',
+          platform: DevicePlatform.windows,
+          lanAddress: '192.168.1.99',
+          lanPort: 45820,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      clipReadGate.complete('旧配对下读取的剪贴板机密');
+      await tester.pumpAndSettle();
+      expect(
+        router.sentTexts.any((e) => e.$1 == '旧配对下读取的剪贴板机密'),
+        isFalse,
+      );
+
+      // Restore 2 online peers for step 9:
+      router.clipboardHook.read = () async => '剪贴板快传文字';
+      await router.updateSettings(baseSettings, restartNetwork: false);
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: peer1Id,
+          deviceName: '办公室电脑',
+          platform: DevicePlatform.windows,
+          lanAddress: '192.168.1.10',
+          lanPort: 45820,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: peer2Id,
+          deviceName: '客厅平板',
+          platform: DevicePlatform.android,
+          lanAddress: '192.168.1.11',
+          lanPort: 45820,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // 9. Two file-batch shares queued for target selection when pairing
+      //    changes preserve ALL files from EVERY batch (never overwriting the
+      //    first batch with the second):
       bridge.pushSharedFilesForTest(const [
         SharedFileAttachment(
           path: '/tmp/batch1_a.pdf',
@@ -1227,6 +1349,81 @@ void main() {
       // queued batches are preserved together in HomePage's draft area:
       expect(find.text('选择接收设备'), findsNothing);
       expect(find.text('batch1_a.pdf 等 3 个文件'), findsOneWidget);
+    });
+
+    test('disabling clipboardSync while peer reachability probe is in flight '
+        'cancels automatic clipboard delivery', () async {
+      final cipher = AesGcmPayloadCipher();
+      final pub1 =
+          await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      const peer1Id = 'peer-probe-pc';
+
+      final probeHit = Completer<void>();
+      final releaseProbe = Completer<void>();
+      final probeServer =
+          await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => probeServer.close(force: true));
+      probeServer.listen((req) async {
+        await req.drain<void>();
+        if (!probeHit.isCompleted) probeHit.complete();
+        await releaseProbe.future;
+        req.response
+          ..statusCode = HttpStatus.ok
+          ..headers.contentType = ContentType.json
+          ..write(jsonEncode({
+            'protocolVersion': ProtocolConstants.protocolVersion,
+            'status': 'ok',
+            'deviceId': peer1Id,
+          }));
+        await req.response.close();
+      });
+
+      final settings = _settings('Probe-Phone').copyWith(
+        clipboardSync: true,
+        trustedPeers: {
+          peer1Id: TrustedPeer(
+            deviceId: peer1Id,
+            publicKey: pub1,
+            displayName: '书房电脑',
+            platform: DevicePlatform.windows,
+          ),
+        },
+      );
+      final bridge = NoopPlatformBridge();
+      final hook = _ClipboardHook()
+        ..read = () async => '关闭开关前刚读取的剪贴板';
+      final router = _RecordingQuickRouter(
+        initialSettings: settings,
+        bridge: bridge,
+        clipboardHook: hook,
+      );
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: true);
+
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: peer1Id,
+          deviceName: '书房电脑',
+          platform: DevicePlatform.windows,
+          lanAddress: '127.0.0.1',
+          lanPort: probeServer.port,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      router.debugForgetLanPeer(peer1Id, keepLastKnown: true);
+
+      bridge.triggerClipboardCheckForTest();
+      await probeHit.future;
+
+      // User turns off `剪贴板自动同步` while the HTTP probe is still pending:
+      await router.updateSettings(
+        router.settings.copyWith(clipboardSync: false),
+        restartNetwork: false,
+      );
+      releaseProbe.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+
+      expect(router.sentTexts, isEmpty);
     });
   });
 }

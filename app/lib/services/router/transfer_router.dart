@@ -391,9 +391,22 @@ class TransferRouter extends ChangeNotifier {
     String sharedText, {
     bool waitForPeer = false,
     bool fromClipboard = false,
+    int? expectedGeneration,
+    int? initialDigestEpoch,
   }) async {
     await _settingsReady.future;
     if (_disposed) return;
+    if (expectedGeneration != null &&
+        expectedGeneration != _pairingGeneration) {
+      if (!fromClipboard && sharedText.trim().isNotEmpty) {
+        _retainTextDraft(sharedText);
+        _emitNotice('配对已变更，分享的文字已保留，请确认后再发送');
+        notifyListeners();
+      } else if (fromClipboard) {
+        _emitNotice('发送已取消（配对组已变更）');
+      }
+      return;
+    }
     if (sharedText.trim().isEmpty) {
       if (fromClipboard) _emitNotice('当前剪贴板为空');
       return;
@@ -411,7 +424,7 @@ class TransferRouter extends ChangeNotifier {
       notifyListeners();
       return;
     }
-    final intakeGen = _pairingGeneration;
+    final intakeGen = expectedGeneration ?? _pairingGeneration;
     _autoSendInFlight++;
     notifyListeners();
     try {
@@ -424,6 +437,8 @@ class TransferRouter extends ChangeNotifier {
         if (!fromClipboard) {
           _retainTextDraft(sharedText);
           _emitNotice('配对已变更，分享的文字已保留，请确认后再发送');
+        } else {
+          _emitNotice('发送已取消（配对组已变更）');
         }
         return;
       }
@@ -453,6 +468,8 @@ class TransferRouter extends ChangeNotifier {
         sharedText,
         target: targets.single,
         fromClipboard: fromClipboard,
+        expectedGen: intakeGen,
+        initialDigestEpoch: initialDigestEpoch,
       );
     } finally {
       _autoSendInFlight--;
@@ -565,6 +582,7 @@ class TransferRouter extends ChangeNotifier {
         selection.text ?? '',
         target: broadcastAll ? null : target,
         fromClipboard: selection.fromClipboard,
+        expectedGen: selection.generation,
       );
     } finally {
       _autoSendInFlight--;
@@ -576,8 +594,22 @@ class TransferRouter extends ChangeNotifier {
     String text, {
     required PeerDevice? target,
     required bool fromClipboard,
+    required int expectedGen,
+    int? initialDigestEpoch,
   }) async {
-    final digestEpoch = _clipboardDigestEpoch;
+    if (_disposed) {
+      return const SendResult(message: '服务已停止');
+    }
+    if (expectedGen != _pairingGeneration) {
+      if (!fromClipboard) {
+        _retainTextDraft(text);
+        _emitNotice('配对已变更，待发内容已保留在待发区');
+      } else {
+        _emitNotice('发送已取消（配对组已变更）');
+      }
+      return const SendResult(message: '发送已取消（配对组已变更）');
+    }
+    final digestEpoch = initialDigestEpoch ?? _clipboardDigestEpoch;
     final result = await sendText(text, target: target);
     if (_disposed) return result;
     if (result.deliveredCount > 0) {
@@ -838,16 +870,18 @@ class TransferRouter extends ChangeNotifier {
   Future<void> _syncClipboardIfChanged() async {
     if (_disposed) return;
     await _settingsReady.future;
-    if (_disposed ||
-        _storageError != null ||
-        !_settings.clipboardSync ||
-        _settings.trustedPeers.isEmpty) {
+    bool isEligible() =>
+        !_disposed &&
+        _storageError == null &&
+        _settings.clipboardSync &&
+        _settings.trustedPeers.isNotEmpty;
+    if (!isEligible()) {
       return;
     }
     final gen = _pairingGeneration;
     final digestEpoch = _clipboardDigestEpoch;
     final text = await _readClipboardSafely();
-    if (_disposed ||
+    if (!isEligible() ||
         gen != _pairingGeneration ||
         text == null ||
         text.trim().isEmpty) {
@@ -856,21 +890,21 @@ class TransferRouter extends ChangeNotifier {
     if (text.length > ProtocolConstants.maxSharedTextChars) return;
     await _ensureClipboardDigestLoaded();
     final digest = await _clipboardDigestOf(text);
-    if (_disposed || gen != _pairingGeneration) return;
+    if (!isEligible() || gen != _pairingGeneration) return;
     if (digest == _lastClipboardDigest) {
       _clipboardRetryGen = null;
       return;
     }
     if (!_hasReachableTrustedPeer) {
       await _reviveTrustedPeersViaProbe();
-      if (_disposed || gen != _pairingGeneration) return;
+      if (!isEligible() || gen != _pairingGeneration) return;
       // Leave the digest untouched and retry once a paired device appears.
       if (!_hasReachableTrustedPeer) {
         _markClipboardRetryPending(gen, backoff: Duration.zero);
         return;
       }
     }
-    if (_disposed || gen != _pairingGeneration) return;
+    if (!isEligible() || gen != _pairingGeneration) return;
     final result = await sendText(text);
     if (_disposed) return;
     if (result.deliveredCount > 0) {
@@ -882,7 +916,7 @@ class TransferRouter extends ChangeNotifier {
         await _rememberClipboardDigest(text);
       }
       _emitNotice('剪贴板已同步：${result.message}');
-    } else if (gen == _pairingGeneration) {
+    } else if (isEligible() && gen == _pairingGeneration) {
       _markClipboardRetryPending(gen, backoff: const Duration(seconds: 5));
       _emitNotice('剪贴板同步失败：${result.message}');
     }
@@ -898,7 +932,7 @@ class TransferRouter extends ChangeNotifier {
   void _maybeRetryPendingClipboardSync() {
     final pendingGen = _clipboardRetryGen;
     if (pendingGen == null || _disposed) return;
-    if (pendingGen != _pairingGeneration) {
+    if (pendingGen != _pairingGeneration || !_settings.clipboardSync) {
       _clipboardRetryGen = null;
       return;
     }
@@ -936,10 +970,27 @@ class TransferRouter extends ChangeNotifier {
 
   /// Reads the current clipboard and dispatches it via [quickDispatchText]
   /// (direct send when 1 client is online, target picker when >= 2 are online).
+  /// Captures `_pairingGeneration` BEFORE reading the clipboard so a pairing
+  /// rotation during `_readClipboardSafely()` never transmits clipboard contents
+  /// to a replacement pairing.
   Future<void> quickDispatchClipboard() async {
+    await _settingsReady.future;
+    if (_disposed) return;
+    final gen = _pairingGeneration;
+    final digestEpoch = _clipboardDigestEpoch;
     final text = await _readClipboardSafely() ?? '';
     if (_disposed) return;
-    await quickDispatchText(text, waitForPeer: false, fromClipboard: true);
+    if (gen != _pairingGeneration) {
+      _emitNotice('发送已取消（配对组已变更）');
+      return;
+    }
+    await quickDispatchText(
+      text,
+      waitForPeer: false,
+      fromClipboard: true,
+      expectedGeneration: gen,
+      initialDigestEpoch: digestEpoch,
+    );
   }
 
   /// Opens the native OS file picker (Android `ACTION_OPEN_DOCUMENT` / Windows `GetOpenFileNameW`).
@@ -1788,6 +1839,7 @@ class TransferRouter extends ChangeNotifier {
     int? completedChunks,
     int? totalChunks,
   }) {
+    if (_disposed) return;
     final idx = _history.indexWhere((r) => r.id == recordId);
     if (idx < 0) return;
     _history[idx] = _history[idx].copyWith(
