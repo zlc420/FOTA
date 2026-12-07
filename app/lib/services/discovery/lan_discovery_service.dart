@@ -39,9 +39,12 @@ class LanDiscoveryService {
   static const Duration _unicastEchoCooldown = Duration(milliseconds: 2000);
 
   RawDatagramSocket? _listenerSocket;
+  RawDatagramSocket? _unicastSender;
+  Future<RawDatagramSocket?>? _unicastSenderOpening;
   final Map<String, RawDatagramSocket> _interfaceSenders = {};
   Timer? _announceTimer;
   Timer? _cleanupTimer;
+  Timer? _rebindTimer;
   AppSettings? _settings;
   bool _inboundHttpAvailable = true;
   int? _boundHttpPort;
@@ -53,7 +56,8 @@ class LanDiscoveryService {
 
   bool get isRunning => _listenerSocket != null;
   int? get boundDiscoveryPort => _listenerSocket?.port;
-  bool get hasActiveTimers => _announceTimer != null || _cleanupTimer != null;
+  bool get hasActiveTimers =>
+      _announceTimer != null || _cleanupTimer != null || _rebindTimer != null;
 
   static Future<List<NetworkInterface>> _defaultInterfaceLister() {
     return NetworkInterface.list(
@@ -139,6 +143,115 @@ class LanDiscoveryService {
     await platformBridge?.releaseMulticastLock();
   }
 
+  Future<RawDatagramSocket?> _bindListenerSocket(int gen, int port) async {
+    final socket = await RawDatagramSocket.bind(
+      InternetAddress.anyIPv4,
+      port,
+      reuseAddress: true,
+      reusePort: false,
+    );
+    if (gen != _runGen) {
+      socket.close();
+      return null;
+    }
+    socket.broadcastEnabled = true;
+    _listenerSocket = socket;
+    socket.listen(
+      _handleSocketEvent,
+      onError: (_) => _healListenerSocket(gen, socket),
+      onDone: () => _healListenerSocket(gen, socket),
+      cancelOnError: false,
+    );
+    return socket;
+  }
+
+  /// Windows Winsock delivers ICMP `ERROR_PORT_UNREACHABLE` (`WSAECONNRESET`)
+  /// on UDP `WSARecvFrom`, which halts Dart's IOCP read loop on that socket.
+  /// Rebinding transparently keeps LAN discovery and pairing offers alive.
+  void _healListenerSocket(int gen, RawDatagramSocket failed) {
+    if (gen != _runGen || !identical(_listenerSocket, failed)) return;
+    var previousPort = _settings?.discoveryPort ?? 0;
+    try {
+      previousPort = failed.port;
+    } catch (_) {}
+    try {
+      failed.close();
+    } catch (_) {}
+    _listenerSocket = null;
+    _rebindTimer?.cancel();
+    _rebindTimer = Timer(const Duration(milliseconds: 30), () async {
+      _rebindTimer = null;
+      if (gen != _runGen || _listenerSocket != null) return;
+      final s = _settings;
+      if (s == null) return;
+      try {
+        await _bindListenerSocket(gen, previousPort);
+        return;
+      } catch (_) {}
+      if (gen != _runGen || _listenerSocket != null) return;
+      if (previousPort != s.discoveryPort) {
+        try {
+          await _bindListenerSocket(gen, s.discoveryPort);
+        } catch (_) {}
+      }
+    });
+  }
+
+  Future<RawDatagramSocket?> _ensureUnicastSender(int gen) async {
+    final existing = _unicastSender;
+    if (existing != null) return existing;
+    final inflight = _unicastSenderOpening;
+    if (inflight != null) return inflight;
+
+    final future = () async {
+      try {
+        final sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+        if (gen != _runGen) {
+          sock.close();
+          return null;
+        }
+        sock.listen(
+          (_) {},
+          onError: (_) {
+            if (identical(_unicastSender, sock)) {
+              try {
+                sock.close();
+              } catch (_) {}
+              _unicastSender = null;
+            }
+          },
+          onDone: () {
+            if (identical(_unicastSender, sock)) {
+              _unicastSender = null;
+            }
+          },
+          cancelOnError: false,
+        );
+        _unicastSender = sock;
+        return sock;
+      } catch (_) {
+        return null;
+      } finally {
+        _unicastSenderOpening = null;
+      }
+    }();
+    _unicastSenderOpening = future;
+    return future;
+  }
+
+  Future<void> _sendUnicastPacket(
+    int gen,
+    List<int> bytes,
+    InternetAddress address,
+    int port,
+  ) async {
+    final sender = await _ensureUnicastSender(gen);
+    if (sender == null || gen != _runGen) return;
+    try {
+      sender.send(bytes, address, port);
+    } catch (_) {}
+  }
+
   Future<void> start(
     AppSettings settings, {
     bool inboundHttpAvailable = true,
@@ -157,29 +270,14 @@ class LanDiscoveryService {
     }
 
     try {
-      final socket = await RawDatagramSocket.bind(
-        InternetAddress.anyIPv4,
-        settings.discoveryPort,
-        reuseAddress: true,
-        reusePort: false,
-      );
-      if (gen != _runGen) {
-        socket.close();
+      final socket = await _bindListenerSocket(gen, settings.discoveryPort);
+      if (socket == null || gen != _runGen) {
         await _releaseLockIfHeld();
         return;
       }
 
-      socket.broadcastEnabled = true;
-      _listenerSocket = socket;
-
-      socket.listen(
-        _handleSocketEvent,
-        onError: (_) {},
-        cancelOnError: false,
-      );
-
       await _broadcastAnnounce(gen);
-      if (gen != _runGen || _listenerSocket != socket) {
+      if (gen != _runGen || _listenerSocket == null) {
         return;
       }
 
@@ -291,15 +389,22 @@ class LanDiscoveryService {
       registerPeerAddressHint(senderIp);
 
       // Direct unicast echo so peers behind broadcast-filtering Wi-Fi APs
-      // immediately discover us in the reverse direction as well.
+      // immediately discover us in the reverse direction as well. Sent via
+      // _unicastSender so an ICMP port-unreachable on Windows never disrupts
+      // _listenerSocket's WSARecvFrom loop.
       final lastEcho = _lastUnicastEchoAt[senderIp];
       if (lastEcho == null || now.difference(lastEcho) >= _unicastEchoCooldown) {
         _lastUnicastEchoAt[senderIp] = now;
         final replyBytes = _buildAnnounceBytes(settings);
         if (replyBytes != null) {
-          try {
-            mainSocket.send(replyBytes, datagram.address, peerDiscoveryPort);
-          } catch (_) {}
+          unawaited(
+            _sendUnicastPacket(
+              _runGen,
+              replyBytes,
+              datagram.address,
+              peerDiscoveryPort,
+            ),
+          );
         }
       }
 
@@ -410,12 +515,21 @@ class LanDiscoveryService {
       );
     }
 
+    Future<void> sendIsolatedUnicast(InternetAddress target, int port) async {
+      try {
+        final sock = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
+        sockets.add(sock);
+        attachListener(sock);
+        sock.send(packetBytes, target, port);
+      } catch (_) {}
+    }
+
     try {
-      final anySock =
+      final fallbackBroadcastSock =
           await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
-      anySock.broadcastEnabled = true;
-      sockets.add(anySock);
-      attachListener(anySock);
+      fallbackBroadcastSock.broadcastEnabled = true;
+      sockets.add(fallbackBroadcastSock);
+      attachListener(fallbackBroadcastSock);
 
       try {
         final interfaces = await _interfaceLister();
@@ -433,24 +547,31 @@ class LanDiscoveryService {
         }
       } catch (_) {}
 
-      void sendBurst() {
+      Future<void> sendBurst() async {
+        final knownIps = _knownPeerAddresses.toList(growable: false);
         for (final port in ports) {
-          // 1. Loopback for local dual-instance / desktop testing.
-          try {
-            anySock.send(packetBytes, InternetAddress.loopbackIPv4, port);
-          } catch (_) {}
+          // 1. Loopback for local dual-instance / desktop testing. Each
+          //    target:port uses its own ephemeral socket so a Windows Winsock
+          //    ICMP ERROR_PORT_UNREACHABLE from an unoccupied port never
+          //    halts WSARecvFrom for another port or broadcast socket.
+          await sendIsolatedUnicast(InternetAddress.loopbackIPv4, port);
 
-          // 2. Known peer unicast addresses.
-          for (final ip in _knownPeerAddresses) {
-            try {
-              anySock.send(packetBytes, InternetAddress(ip), port);
-            } catch (_) {}
+          // 2. Known peer unicast addresses (isolated per target:port).
+          for (final ip in knownIps) {
+            final parsed = InternetAddress.tryParse(ip);
+            if (parsed != null) {
+              await sendIsolatedUnicast(parsed, port);
+            }
           }
 
           // 3. Per-interface limited & directed /24 broadcasts.
           if (nicSockets.isEmpty) {
             try {
-              anySock.send(packetBytes, InternetAddress('255.255.255.255'), port);
+              fallbackBroadcastSock.send(
+                packetBytes,
+                InternetAddress('255.255.255.255'),
+                port,
+              );
             } catch (_) {}
           } else {
             nicSockets.forEach((ip, sock) {
@@ -474,11 +595,19 @@ class LanDiscoveryService {
       final firstHalf = Duration(milliseconds: (totalMs + 1) ~/ 2);
       final secondHalf = Duration(milliseconds: totalMs - firstHalf.inMilliseconds);
 
-      sendBurst();
-      await Future<void>.delayed(firstHalf);
+      final firstWatch = Stopwatch()..start();
+      await sendBurst();
+      final waitFirst = firstHalf - firstWatch.elapsed;
+      if (waitFirst > Duration.zero) {
+        await Future<void>.delayed(waitFirst);
+      }
       if (secondHalf > Duration.zero) {
-        sendBurst();
-        await Future<void>.delayed(secondHalf);
+        final secondWatch = Stopwatch()..start();
+        await sendBurst();
+        final waitSecond = secondHalf - secondWatch.elapsed;
+        if (waitSecond > Duration.zero) {
+          await Future<void>.delayed(waitSecond);
+        }
       }
       return found.values.toList(growable: false);
     } catch (_) {
@@ -577,12 +706,15 @@ class LanDiscoveryService {
     }
 
     // Also send direct unicast announcements to recently seen / paired peer IPs
-    // so Wi-Fi AP broadcast suppression never breaks bidirectional discovery.
+    // via _unicastSender so Wi-Fi AP broadcast suppression never breaks
+    // bidirectional discovery and Windows ICMP port-unreachable never disrupts
+    // _listenerSocket.
     for (final peerIp in _knownPeerAddresses.toList(growable: false)) {
       if (activeAddresses.containsKey(peerIp)) continue;
-      try {
-        mainSocket.send(packetBytes, InternetAddress(peerIp), targetPort);
-      } catch (_) {}
+      final parsed = InternetAddress.tryParse(peerIp);
+      if (parsed != null) {
+        await _sendUnicastPacket(gen, packetBytes, parsed, targetPort);
+      }
     }
   }
 
@@ -606,9 +738,14 @@ class LanDiscoveryService {
     _announceTimer = null;
     _cleanupTimer?.cancel();
     _cleanupTimer = null;
+    _rebindTimer?.cancel();
+    _rebindTimer = null;
 
     _listenerSocket?.close();
     _listenerSocket = null;
+    _unicastSender?.close();
+    _unicastSender = null;
+    _unicastSenderOpening = null;
     for (final s in _interfaceSenders.values) {
       s.close();
     }

@@ -37,6 +37,7 @@ class _RecordingQuickRouter extends TransferRouter {
 
   final List<(String fileName, String? targetId)> sentFiles = [];
   final List<(String text, String? targetId)> sentTexts = [];
+  SendResult? nextTextResult;
 
   @override
   Future<SendResult> sendFile(
@@ -56,6 +57,11 @@ class _RecordingQuickRouter extends TransferRouter {
   @override
   Future<SendResult> sendText(String text, {PeerDevice? target}) async {
     sentTexts.add((text, target?.deviceId));
+    final override = nextTextResult;
+    if (override != null) {
+      nextTextResult = null;
+      return override;
+    }
     return SendResult(
       message: '已送达 ${target?.deviceName ?? "全部在线设备"}',
       deliveredCount: target != null ? 1 : onlineTrustedPeers.length,
@@ -168,17 +174,23 @@ Future<_Pair> _createPairedRouters(Directory tempDir) async {
     phoneClipboardWrites: phoneWrites,
     pcClipboardWrites: pcWrites,
   );
-  await phone.initialize();
-  await pc.initialize();
-  final code = pc.activePairingCode!.code;
-  await phone.pairWithCode(
-    code,
-    extraDiscoveryPorts: [pc.lanDiscoveryBoundPort!],
-  );
-  await Future<void>.delayed(const Duration(milliseconds: 150));
-  expect(phone.isPaired, isTrue);
-  expect(pc.isPaired, isTrue);
-  return pair;
+  try {
+    await phone.initialize();
+    await pc.initialize();
+    final code = pc.activePairingCode!.code;
+    await phone.pairWithCode(
+      code,
+      extraDiscoveryPorts: [pc.lanDiscoveryBoundPort!],
+    );
+    await Future<void>.delayed(const Duration(milliseconds: 150));
+    expect(phone.isPaired, isTrue);
+    expect(pc.isPaired, isTrue);
+    return pair;
+  } catch (_) {
+    phone.dispose();
+    pc.dispose();
+    rethrow;
+  }
 }
 
 Future<void> _waitUntil(
@@ -1144,6 +1156,77 @@ void main() {
           ('第二条排队分享', peer2Id),
         ]),
       );
+
+      // 6. Partial broadcast text delivery (`全部发送` where 1 peer succeeds
+      //    and 1 peer fails) restores the composed text back into HomePage's
+      //    composer so the user can retry for the failed recipient:
+      await tester.tap(find.byTooltip('移除待发文件'));
+      await tester.pumpAndSettle();
+      expect(find.text('draft_archive.7z'), findsNothing);
+
+      const composerKey = ValueKey('composer_text_field');
+      await tester.enterText(find.byKey(composerKey), '需要全部设备收到的通知');
+      await tester.pump();
+      await tester.tap(find.text('发送文字'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      // Composer was cleared when handing off to the picker:
+      expect(
+        tester.widget<TextField>(find.byKey(composerKey)).controller!.text,
+        isEmpty,
+      );
+
+      router.nextTextResult = const SendResult(
+        message: '部分送达 (1/2)',
+        deliveredCount: 1,
+        failedCount: 1,
+      );
+      await tester.tap(find.byKey(const ValueKey('target_peer_send_all')));
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsNothing);
+      expect(
+        tester.widget<TextField>(find.byKey(composerKey)).controller!.text,
+        equals('需要全部设备收到的通知'),
+      );
+
+      // 7. Two file-batch shares queued for target selection when pairing
+      //    changes preserve ALL files from EVERY batch (never overwriting the
+      //    first batch with the second):
+      await tester.enterText(find.byKey(composerKey), '');
+      await tester.pump();
+
+      bridge.pushSharedFilesForTest(const [
+        SharedFileAttachment(
+          path: '/tmp/batch1_a.pdf',
+          fileName: 'batch1_a.pdf',
+          sizeBytes: 1000,
+          mimeType: 'application/pdf',
+        ),
+        SharedFileAttachment(
+          path: '/tmp/batch1_b.png',
+          fileName: 'batch1_b.png',
+          sizeBytes: 2000,
+          mimeType: 'image/png',
+        ),
+      ]);
+      bridge.pushSharedFilesForTest(const [
+        SharedFileAttachment(
+          path: '/tmp/batch2_c.zip',
+          fileName: 'batch2_c.zip',
+          sizeBytes: 3000,
+          mimeType: 'application/zip',
+        ),
+      ]);
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      expect(router.pendingTargetSelections.length, equals(2));
+
+      await router.resetCredentialsAndStart(startNetwork: false);
+      await tester.pumpAndSettle();
+      // Sheet auto-dismisses when pairing resets, and all 3 files from both
+      // queued batches are preserved together in HomePage's draft area:
+      expect(find.text('选择接收设备'), findsNothing);
+      expect(find.text('batch1_a.pdf 等 3 个文件'), findsOneWidget);
     });
   });
 }

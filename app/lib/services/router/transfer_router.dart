@@ -326,6 +326,8 @@ class TransferRouter extends ChangeNotifier {
       List<SharedFileAttachment>.unmodifiable(_pendingSharedFileDrafts);
   PendingTargetSelection? get activeTargetSelection =>
       _pendingTargetSelections.isEmpty ? null : _pendingTargetSelections.first;
+  List<PendingTargetSelection> get pendingTargetSelections =>
+      List<PendingTargetSelection>.unmodifiable(_pendingTargetSelections);
 
   /// Short user-facing notices (auto-send results, clipboard sync, receive
   /// errors) that the UI surfaces as snackbars.
@@ -342,23 +344,42 @@ class TransferRouter extends ChangeNotifier {
   bool get _hasReachableTrustedPeer => onlineTrustedPeers.isNotEmpty;
 
   void _storeFileDrafts(List<SharedFileAttachment> files) {
-    _pendingSharedFileDrafts
-      ..clear()
-      ..addAll(files);
+    if (files.isEmpty) return;
+    _pendingSharedFileDrafts.addAll(files);
+  }
+
+  void _retainTextDraft(String text) {
+    final existing = _pendingSharedDraft;
+    if (existing == null || existing.isEmpty || existing == text) {
+      _pendingSharedDraft = text;
+    } else {
+      _pendingSharedDraft = '$existing\n$text';
+    }
   }
 
   void _cancelPendingTargetSelectionsOnPairingChange() {
     if (_pendingTargetSelections.isEmpty) return;
     final cancelled = List<PendingTargetSelection>.of(_pendingTargetSelections);
     _pendingTargetSelections.clear();
+    final aggregatedFiles = <SharedFileAttachment>[];
+    var retainedAnyNonClipboard = false;
     for (final item in cancelled) {
       if (item.isFiles) {
-        _storeFileDrafts(item.files);
+        aggregatedFiles.addAll(item.files);
+        retainedAnyNonClipboard = true;
       } else if (!item.fromClipboard && item.text != null) {
-        _pendingSharedDraft = item.text;
+        _retainTextDraft(item.text!);
+        retainedAnyNonClipboard = true;
       }
     }
-    _emitNotice('配对已变更，待发内容已保留在待发区');
+    if (aggregatedFiles.isNotEmpty) {
+      _storeFileDrafts(aggregatedFiles);
+    }
+    if (retainedAnyNonClipboard) {
+      _emitNotice('配对已变更，待发内容已保留在待发区');
+    } else {
+      _emitNotice('配对已变更，剪贴板发送已取消');
+    }
   }
 
   /// Unified quick-send entry point for any text (OS Share Sheet, composer when
@@ -379,7 +400,7 @@ class TransferRouter extends ChangeNotifier {
     }
     if (_storageError != null || _settings.trustedPeers.isEmpty) {
       if (!fromClipboard) {
-        _pendingSharedDraft = sharedText;
+        _retainTextDraft(sharedText);
       } else {
         _emitNotice(
           _storageError != null
@@ -401,7 +422,7 @@ class TransferRouter extends ChangeNotifier {
       if (_disposed) return;
       if (intakeGen != _pairingGeneration) {
         if (!fromClipboard) {
-          _pendingSharedDraft = sharedText;
+          _retainTextDraft(sharedText);
           _emitNotice('配对已变更，分享的文字已保留，请确认后再发送');
         }
         return;
@@ -409,7 +430,7 @@ class TransferRouter extends ChangeNotifier {
       final targets = onlineTrustedPeers;
       if (targets.isEmpty) {
         if (!fromClipboard) {
-          _pendingSharedDraft = sharedText;
+          _retainTextDraft(sharedText);
           _emitNotice('已配对设备暂不在线（文字已保留，可稍后点击发送）');
         } else {
           _emitNotice('已配对设备暂不在线，请确认两台设备已打开 FOTA');
@@ -519,7 +540,7 @@ class TransferRouter extends ChangeNotifier {
       if (selection.isFiles) {
         _storeFileDrafts(selection.files);
       } else if (!selection.fromClipboard && selection.text != null) {
-        _pendingSharedDraft = selection.text;
+        _retainTextDraft(selection.text!);
       }
       if (selection.generation != _pairingGeneration) {
         _emitNotice('配对已变更，待发内容已保留在待发区');
@@ -560,15 +581,24 @@ class TransferRouter extends ChangeNotifier {
     final result = await sendText(text, target: target);
     if (_disposed) return result;
     if (result.deliveredCount > 0) {
+      final hasFailedRecipients = result.failedCount > 0;
+      if (!fromClipboard && hasFailedRecipients) {
+        _retainTextDraft(text);
+      }
       if (_clipboardDigestEpoch == digestEpoch &&
           (fromClipboard || await _readClipboardSafely() == text) &&
           _clipboardDigestEpoch == digestEpoch) {
         await _rememberClipboardDigest(text);
       }
-      _emitNotice('已自动发送：${result.message}');
+      if (_disposed) return result;
+      if (!fromClipboard && hasFailedRecipients) {
+        _emitNotice('${result.message}（文字已保留，可稍后对未送达设备重试）');
+      } else {
+        _emitNotice('已自动发送：${result.message}');
+      }
     } else {
       if (!fromClipboard) {
-        _pendingSharedDraft = text;
+        _retainTextDraft(text);
         _emitNotice('${result.message}（文字已保留，可稍后点击发送）');
       } else {
         _emitNotice(result.message);
