@@ -282,6 +282,123 @@ void main() {
       expect(await primedStore.readDigest(), equals(baseline));
     });
 
+    test('Codex PR#7: failed clipboard delivery keeps the text eligible, '
+        'deferred sync retries when the peer reappears, the switch is '
+        'authoritative and pairing changes cancel pending auto-sends',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_p4_codex_');
+      addTearDown(() => tempDir.delete(recursive: true));
+      final pair = await _createPairedRouters(tempDir);
+      addTearDown(pair.phone.dispose);
+      addTearDown(pair.pc.dispose);
+      final pcId = pair.pc.settings.deviceId;
+
+      // 1. Peer vanished (no reachable device, no last-known address): the
+      //    copy is deferred and sent automatically once the PC announces again.
+      pair.phone.debugForgetLanPeer(pcId);
+      expect(
+        pair.phone.peers.any((p) => p.deviceId == pcId && p.isLanReachable),
+        isFalse,
+      );
+      pair.phoneClipboard = '离线时复制的文字';
+      pair.phoneBridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(
+        pair.pc.history.any((r) => r.content == '离线时复制的文字'),
+        isFalse,
+      );
+      // The PC's next discovery announcement arrives:
+      pair.phone.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: pcId,
+          deviceName: pair.pc.settings.deviceName,
+          platform: DevicePlatform.windows,
+          lanAddress: '127.0.0.1',
+          lanPort: pair.pc.lanBoundPort,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      await _waitUntil(
+        () => pair.pc.history.any((r) => r.content == '离线时复制的文字'),
+        timeout: const Duration(seconds: 20),
+      );
+
+      // 2. The new switch is authoritative even if the legacy flag is set.
+      await pair.phone.updateSettings(
+        pair.phone.settings.copyWith(
+          clipboardSync: false,
+          autoCopyIncomingText: true,
+        ),
+        restartNetwork: false,
+      );
+      final writesBefore = pair.phoneClipboardWrites.length;
+      final r = await pair.pc.sendText('不应写入手机剪贴板');
+      expect(r.deliveredCount, equals(1));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(pair.phoneClipboardWrites.length, equals(writesBefore));
+      await pair.phone.updateSettings(
+        pair.phone.settings.copyWith(clipboardSync: true),
+        restartNetwork: false,
+      );
+
+      // 3. Delivery failure must not mark the text as synced: every later
+      //    check retries it.
+      final phoneNotices = <String>[];
+      final sub = pair.phone.notices.listen(phoneNotices.add);
+      addTearDown(sub.cancel);
+      pair.pc.dispose();
+      pair.phoneClipboard = '发送失败的文字';
+      pair.phoneBridge.triggerClipboardCheckForTest();
+      await _waitUntil(
+        () => phoneNotices.where((n) => n.startsWith('剪贴板同步失败')).length == 1,
+        timeout: const Duration(seconds: 20),
+      );
+      pair.phoneBridge.triggerClipboardCheckForTest();
+      await _waitUntil(
+        () => phoneNotices.where((n) => n.startsWith('剪贴板同步失败')).length == 2,
+        timeout: const Duration(seconds: 20),
+      );
+
+      // 4. A pairing change during the reachability wait keeps the share as a
+      //    draft instead of sending it to the newly paired device.
+      final waitSettings = _settings('Waiting-Phone');
+      final peerPub = await AesGcmPayloadCipher().derivePublicKey(
+        AppSettings.generateSigningSeed(),
+      );
+      final offlineId = AppSettings.generateDeviceId();
+      final withOfflinePeer = waitSettings.copyWith(
+        trustedPeers: {
+          offlineId: TrustedPeer(
+            deviceId: offlineId,
+            publicKey: peerPub,
+            displayName: 'Offline-PC',
+          ),
+        },
+      );
+      final waitBridge = NoopPlatformBridge(
+        defaultReceiveDirectory: '${tempDir.path}/wait_rx',
+      );
+      final waiting = TransferRouter(
+        initialSettings: withOfflinePeer,
+        settingsStore: InMemorySettingsStore(withOfflinePeer),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: waitBridge,
+        clipboardSyncStore: InMemoryClipboardSyncStore(),
+        clipboardReader: () async => null,
+        clipboardWriter: (_) async {},
+        primeClipboardOnStart: false,
+        sharedAutoSendPeerWait: const Duration(seconds: 2),
+        autoStart: false,
+      );
+      addTearDown(waiting.dispose);
+      await waiting.initialize(startNetwork: false);
+      waitBridge.pushSharedTextForTest('只发给原设备');
+      await _waitUntil(() => waiting.isAutoSending);
+      await waiting.unpairPeer(offlineId);
+      await _waitUntil(() => !waiting.isAutoSending);
+      expect(waiting.consumeSharedDraft(), equals('只发给原设备'));
+    });
+
     test('LAN file send retries a dropped chunk and surfaces the receiver '
         'rejection reason', () async {
       final tempDir = await Directory.systemTemp.createTemp('fota_p4_retry_');

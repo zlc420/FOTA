@@ -204,6 +204,8 @@ class TransferRouter extends ChangeNotifier {
   final Map<String, (String, int)> _lastKnownLan = {};
   final Set<String> _probingPeers = <String>{};
   String? _lastClipboardDigest;
+  int? _clipboardRetryGen;
+  DateTime? _clipboardRetryNotBefore;
   bool _clipboardDigestLoaded = false;
   Future<void> _clipboardOp = Future<void>.value();
   int _autoSendInFlight = 0;
@@ -281,11 +283,19 @@ class TransferRouter extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    final intakeGen = _pairingGeneration;
     _autoSendInFlight++;
     notifyListeners();
     try {
       await _waitForReachableTrustedPeer();
       if (_disposed) return;
+      if (intakeGen != _pairingGeneration) {
+        // Pairing changed while waiting: never redirect the share to a
+        // different device automatically.
+        _pendingSharedDraft = sharedText;
+        _emitNotice('配对已变更，分享的文字已保留，请确认后再发送');
+        return;
+      }
       final result = await sendText(sharedText);
       if (_disposed) return;
       if (result.deliveredCount > 0) {
@@ -309,12 +319,18 @@ class TransferRouter extends ChangeNotifier {
       notifyListeners();
       return;
     }
+    final intakeGen = _pairingGeneration;
     _autoSendInFlight++;
     notifyListeners();
     _emitNotice('正在发送「${sharedFile.fileName}」…');
     try {
       await _waitForReachableTrustedPeer();
       if (_disposed) return;
+      if (intakeGen != _pairingGeneration) {
+        _pendingSharedFileDraft = sharedFile;
+        _emitNotice('配对已变更，分享的文件已保留，请确认后再发送');
+        return;
+      }
       final result = await sendFile(
         File(sharedFile.path),
         preferredFileName: sharedFile.fileName,
@@ -386,7 +402,10 @@ class TransferRouter extends ChangeNotifier {
       _lanDiscovery.registerPeerAddressHint(entry.value.$1);
       _lanDiscovery.markPeerSeen(entry.key);
     }));
-    if (!_disposed) notifyListeners();
+    if (!_disposed) {
+      notifyListeners();
+      _maybeRetryPendingClipboardSync();
+    }
   }
 
   void _handleInboundFileRejected(String reason) {
@@ -487,20 +506,47 @@ class TransferRouter extends ChangeNotifier {
     await _ensureClipboardDigestLoaded();
     final digest = await _clipboardDigestOf(text);
     if (digest == _lastClipboardDigest) return;
+    final gen = _pairingGeneration;
     if (!_hasReachableTrustedPeer) {
       await _reviveTrustedPeersViaProbe();
-      // Leave the digest untouched so the text is sent on a later trigger.
-      if (!_hasReachableTrustedPeer) return;
+      // Leave the digest untouched and retry once a paired device appears.
+      if (!_hasReachableTrustedPeer) {
+        _markClipboardRetryPending(gen, backoff: Duration.zero);
+        return;
+      }
     }
-    _lastClipboardDigest = digest;
-    await _clipboardSyncStore.writeDigest(digest);
     final result = await sendText(text);
     if (_disposed) return;
     if (result.deliveredCount > 0) {
+      // Commit the synced digest only after a confirmed delivery so transient
+      // failures never suppress later automatic retries of the same text.
+      await _rememberClipboardDigest(text);
       _emitNotice('剪贴板已同步：${result.message}');
     } else {
+      _markClipboardRetryPending(gen, backoff: const Duration(seconds: 5));
       _emitNotice('剪贴板同步失败：${result.message}');
     }
+  }
+
+  void _markClipboardRetryPending(int gen, {required Duration backoff}) {
+    _clipboardRetryGen = gen;
+    _clipboardRetryNotBefore = DateTime.now().add(backoff);
+  }
+
+  /// Re-runs a clipboard check that was deferred because no paired device was
+  /// reachable (or delivery failed), once presence information improves.
+  void _maybeRetryPendingClipboardSync() {
+    final pendingGen = _clipboardRetryGen;
+    if (pendingGen == null || _disposed) return;
+    if (pendingGen != _pairingGeneration) {
+      _clipboardRetryGen = null;
+      return;
+    }
+    if (!_hasReachableTrustedPeer) return;
+    final notBefore = _clipboardRetryNotBefore;
+    if (notBefore != null && DateTime.now().isBefore(notBefore)) return;
+    _clipboardRetryGen = null;
+    requestClipboardSync();
   }
 
   /// Atomically consumes any text shared into FOTA via Android's system Share Sheet.
@@ -1184,6 +1230,7 @@ class TransferRouter extends ChangeNotifier {
       );
     }
     notifyListeners();
+    _maybeRetryPendingClipboardSync();
   }
 
   void _handleLanPeerExpired(String deviceId) {
@@ -1233,6 +1280,18 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
+  /// Test hook: forgets a peer's LAN presence and last-known address, as if
+  /// its announcements had been lost and it had expired.
+  @visibleForTesting
+  void debugForgetLanPeer(String deviceId) {
+    _lastKnownLan.remove(deviceId);
+    _dropLanPresence(deviceId);
+  }
+
+  /// Test hook: feeds a LAN discovery result as if an announcement arrived.
+  @visibleForTesting
+  void debugInjectLanPeer(PeerDevice peer) => _handleLanPeerDiscovered(peer);
+
   void _dropLanPresence(String deviceId) {
     final existing = _peers[deviceId];
     if (existing == null) return;
@@ -1276,6 +1335,7 @@ class TransferRouter extends ChangeNotifier {
       _peers.remove(id);
     }
     notifyListeners();
+    _maybeRetryPendingClipboardSync();
   }
 
   void _handleCloudStatusChanged(bool connected, String? error) {
@@ -1297,7 +1357,9 @@ class TransferRouter extends ChangeNotifier {
         _receivedFiles = files;
       }
     }
-    if ((_settings.clipboardSync || _settings.autoCopyIncomingText) &&
+    // `clipboardSync` replaces the legacy autoCopyIncomingText switch and is
+    // authoritative, so turning it off always stops clipboard overwrites.
+    if (_settings.clipboardSync &&
         record.kind == TransferKind.text &&
         record.direction == TransferDirection.received) {
       try {
