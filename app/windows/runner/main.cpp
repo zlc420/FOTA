@@ -18,6 +18,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // shortcut while the first instance is hidden in the tray) must not start a
   // second process that competes for the LAN HTTP/UDP ports and splits
   // inbound transfers. Instead, ask the running instance to show its window.
+  // "FOTA 隔空传送" encoded via explicit UTF-16 code units so the Win32 title
+  // bar and single-instance lookup never suffer code-page mojibake.
+  constexpr wchar_t kWindowTitle[] = L"FOTA \u9694\u7A7A\u4F20\u9001";
+
   HANDLE single_instance_mutex = ::CreateMutexW(
       nullptr, TRUE, L"Local\\FOTA_ClipboardSync_SingleInstance_v1");
   if (single_instance_mutex != nullptr &&
@@ -25,7 +29,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     const UINT activate_message =
         ::RegisterWindowMessageW(L"FOTA_ACTIVATE_EXISTING_INSTANCE_v1");
     HWND existing =
-        ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"FOTA 隔空传送");
+        ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", kWindowTitle);
     if (existing != nullptr && activate_message != 0) {
       DWORD existing_pid = 0;
       ::GetWindowThreadProcessId(existing, &existing_pid);
@@ -112,7 +116,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(origin_x, origin_y);
   Win32Window::Size size(win_width, win_height);
-  if (!window.Create(L"FOTA 隔空传送", origin, size)) {
+  if (!window.Create(kWindowTitle, origin, size)) {
+    ::CoUninitialize();
+    if (single_instance_mutex != nullptr) {
+      ::CloseHandle(single_instance_mutex);
+    }
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);

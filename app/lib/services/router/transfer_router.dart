@@ -209,10 +209,12 @@ class TransferRouter extends ChangeNotifier {
   final Map<String, (String, int)> _lastKnownLan = {};
   final Set<String> _probingPeers = <String>{};
   String? _lastClipboardDigest;
+  int _clipboardDigestEpoch = 0;
   int? _clipboardRetryGen;
   DateTime? _clipboardRetryNotBefore;
   bool _clipboardDigestLoaded = false;
   Future<void> _clipboardOp = Future<void>.value();
+  Future<void> _clipboardDigestWriteOp = Future<void>.value();
   int _autoSendInFlight = 0;
   String? _lastSendFailureReason;
 
@@ -301,10 +303,15 @@ class TransferRouter extends ChangeNotifier {
         _emitNotice('配对已变更，分享的文字已保留，请确认后再发送');
         return;
       }
+      final digestEpoch = _clipboardDigestEpoch;
       final result = await sendText(sharedText);
       if (_disposed) return;
       if (result.deliveredCount > 0) {
-        await _rememberClipboardDigest(sharedText);
+        if (_clipboardDigestEpoch == digestEpoch &&
+            await _readClipboardSafely() == sharedText &&
+            _clipboardDigestEpoch == digestEpoch) {
+          await _rememberClipboardDigest(sharedText);
+        }
         _emitNotice('已自动发送：${result.message}');
       } else {
         _pendingSharedDraft = sharedText;
@@ -469,16 +476,26 @@ class TransferRouter extends ChangeNotifier {
 
   Future<void> _ensureClipboardDigestLoaded() async {
     if (_clipboardDigestLoaded) return;
-    _clipboardDigestLoaded = true;
+    final epochBeforeLoad = _clipboardDigestEpoch;
     final stored = await _clipboardSyncStore.readDigest();
-    _lastClipboardDigest ??= stored;
+    _clipboardDigestLoaded = true;
+    if (_clipboardDigestEpoch == epochBeforeLoad) {
+      _lastClipboardDigest ??= stored;
+    }
   }
 
   Future<void> _rememberClipboardDigest(String text) async {
+    final epoch = ++_clipboardDigestEpoch;
     final digest = await _clipboardDigestOf(text);
+    if (epoch != _clipboardDigestEpoch) return;
     _lastClipboardDigest = digest;
     _clipboardDigestLoaded = true;
-    await _clipboardSyncStore.writeDigest(digest);
+    _clipboardDigestWriteOp = _clipboardDigestWriteOp.then((_) async {
+      if (epoch == _clipboardDigestEpoch) {
+        await _clipboardSyncStore.writeDigest(digest);
+      }
+    });
+    await _clipboardDigestWriteOp;
   }
 
   Future<String?> _readClipboardSafely() async {
@@ -506,33 +523,45 @@ class TransferRouter extends ChangeNotifier {
         _settings.trustedPeers.isEmpty) {
       return;
     }
+    final gen = _pairingGeneration;
+    final digestEpoch = _clipboardDigestEpoch;
     final text = await _readClipboardSafely();
-    if (_disposed || text == null || text.trim().isEmpty) return;
+    if (_disposed ||
+        gen != _pairingGeneration ||
+        text == null ||
+        text.trim().isEmpty) {
+      return;
+    }
     if (text.length > ProtocolConstants.maxSharedTextChars) return;
     await _ensureClipboardDigestLoaded();
     final digest = await _clipboardDigestOf(text);
+    if (_disposed || gen != _pairingGeneration) return;
     if (digest == _lastClipboardDigest) {
       _clipboardRetryGen = null;
       return;
     }
-    final gen = _pairingGeneration;
     if (!_hasReachableTrustedPeer) {
       await _reviveTrustedPeersViaProbe();
+      if (_disposed || gen != _pairingGeneration) return;
       // Leave the digest untouched and retry once a paired device appears.
       if (!_hasReachableTrustedPeer) {
         _markClipboardRetryPending(gen, backoff: Duration.zero);
         return;
       }
     }
+    if (_disposed || gen != _pairingGeneration) return;
     final result = await sendText(text);
     if (_disposed) return;
     if (result.deliveredCount > 0) {
       _clipboardRetryGen = null;
-      // Commit the synced digest only after a confirmed delivery so transient
-      // failures never suppress later automatic retries of the same text.
-      await _rememberClipboardDigest(text);
+      // Commit the synced digest only after a confirmed delivery, and only if
+      // no newer clipboard update (e.g. an incoming transfer written to the
+      // local clipboard while sendText was in flight) has superseded it.
+      if (_clipboardDigestEpoch == digestEpoch) {
+        await _rememberClipboardDigest(text);
+      }
       _emitNotice('剪贴板已同步：${result.message}');
-    } else {
+    } else if (gen == _pairingGeneration) {
       _markClipboardRetryPending(gen, backoff: const Duration(seconds: 5));
       _emitNotice('剪贴板同步失败：${result.message}');
     }
@@ -791,6 +820,7 @@ class TransferRouter extends ChangeNotifier {
         _storageError = null;
         _pairingGeneration++;
         _peers.clear();
+        _lastKnownLan.clear();
         _lanDiscovery.clearAddressHints();
         _quickPairing.clearSession();
         _lanTransfer.abortActiveOutboundTransfers();
@@ -1293,8 +1323,10 @@ class TransferRouter extends ChangeNotifier {
   /// Test hook: forgets a peer's LAN presence and last-known address, as if
   /// its announcements had been lost and it had expired.
   @visibleForTesting
-  void debugForgetLanPeer(String deviceId) {
-    _lastKnownLan.remove(deviceId);
+  void debugForgetLanPeer(String deviceId, {bool keepLastKnown = false}) {
+    if (!keepLastKnown) {
+      _lastKnownLan.remove(deviceId);
+    }
     _dropLanPresence(deviceId);
   }
 
@@ -1890,12 +1922,17 @@ class TransferRouter extends ChangeNotifier {
   }
 
   Future<SendResult> sendClipboard({PeerDevice? target}) async {
+    final gen = _pairingGeneration;
+    final digestEpoch = _clipboardDigestEpoch;
     final text = await _readClipboardSafely() ?? '';
     if (text.trim().isEmpty) {
       return const SendResult(message: '当前剪贴板为空');
     }
+    if (_disposed || gen != _pairingGeneration) {
+      return const SendResult(message: '发送已取消（配对组已变更）');
+    }
     final result = await sendText(text, target: target);
-    if (result.deliveredCount > 0) {
+    if (result.deliveredCount > 0 && _clipboardDigestEpoch == digestEpoch) {
       await _rememberClipboardDigest(text);
     }
     return result;

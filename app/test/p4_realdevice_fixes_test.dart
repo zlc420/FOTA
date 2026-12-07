@@ -642,5 +642,179 @@ void main() {
         isFalse,
       );
     });
+
+    test('rechecks pairing generation after probe before sending clipboard, '
+        'preserves newer incoming digest during concurrent outbound send, and '
+        'enforces UTF-8/UTF-16 escaping on Windows C++ title & tray strings',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_p4_r2_');
+      addTearDown(() => tempDir.delete(recursive: true));
+      final pair = await _createPairedRouters(tempDir);
+      addTearDown(pair.phone.dispose);
+      addTearDown(pair.pc.dispose);
+
+      // 1. Concurrent bidirectional sync (Codex P2): incoming text updates the
+      //    phone clipboard while the phone's outbound sendText is in flight;
+      //    finishing the outbound send must NOT clobber the newer digest or
+      //    echo the received text back.
+      final outboundEnteredProxy = Completer<void>();
+      final releaseOutbound = Completer<void>();
+      final proxy = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => proxy.close(force: true));
+      final forwardClient = HttpClient();
+      addTearDown(() => forwardClient.close(force: true));
+      final realPcPort = pair.pc.lanBoundPort!;
+
+      proxy.listen((req) async {
+        final body = await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+        if (req.uri.path == '/api/v1/transfer' &&
+            !outboundEnteredProxy.isCompleted) {
+          outboundEnteredProxy.complete();
+          await releaseOutbound.future;
+        }
+        final out = await forwardClient.openUrl(
+          req.method,
+          Uri.parse('http://127.0.0.1:$realPcPort${req.uri}'),
+        );
+        out.headers.contentType = req.headers.contentType;
+        out.add(body);
+        final resp = await out.close();
+        req.response.statusCode = resp.statusCode;
+        req.response.headers.contentType = resp.headers.contentType;
+        await req.response.addStream(resp);
+        await req.response.close();
+      });
+
+      pair.phone.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: pair.pc.settings.deviceId,
+          deviceName: pair.pc.settings.deviceName,
+          platform: DevicePlatform.windows,
+          lanAddress: '127.0.0.1',
+          lanPort: proxy.port,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+
+      pair.phoneClipboard = '手机先复制的旧文字';
+      pair.phoneBridge.triggerClipboardCheckForTest();
+      await outboundEnteredProxy.future;
+
+      // While outbound sendText is paused in flight, PC delivers newer text:
+      final inboundRes = await pair.pc.sendText('电脑并发发来的新文字');
+      expect(inboundRes.deliveredCount, equals(1));
+      await _waitUntil(
+        () => pair.phoneClipboard == '电脑并发发来的新文字',
+      );
+
+      // Queue a follow-up clipboard check (as Windows WM_CLIPBOARDUPDATE does)
+      // and release the older outbound send:
+      pair.phoneBridge.triggerClipboardCheckForTest();
+      releaseOutbound.complete();
+      await _waitUntil(
+        () => pair.pc.history.any((r) => r.content == '手机先复制的旧文字'),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(
+        pair.pc.history.where(
+          (r) =>
+              r.direction == TransferDirection.received &&
+              r.content == '电脑并发发来的新文字',
+        ),
+        isEmpty,
+      );
+
+      // 2. Pairing rotation mid-probe (Codex P1): clipboard text read under the
+      //    old pairing must NEVER be transmitted to a replacement device paired
+      //    while _reviveTrustedPeersViaProbe() is awaiting its HTTP ping.
+      final probeHit = Completer<void>();
+      final releaseProbe = Completer<void>();
+      final slowProbe = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => slowProbe.close(force: true));
+      slowProbe.listen((req) async {
+        await req.drain<void>();
+        if (!probeHit.isCompleted) probeHit.complete();
+        await releaseProbe.future;
+        req.response.statusCode = HttpStatus.serviceUnavailable;
+        await req.response.close();
+      });
+
+      // Record slowProbe as PC1's last-known LAN address, then drop active LAN
+      // presence so _peers is empty while _lastKnownLan[pc1] points at slowProbe:
+      pair.phone.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: pair.pc.settings.deviceId,
+          deviceName: pair.pc.settings.deviceName,
+          platform: DevicePlatform.windows,
+          lanAddress: '127.0.0.1',
+          lanPort: slowProbe.port,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      pair.phone.debugForgetLanPeer(
+        pair.pc.settings.deviceId,
+        keepLastKnown: true,
+      );
+
+      final pc2Settings = _settings('NEW-LAPTOP');
+      final pc2 = TransferRouter(
+        initialSettings: pc2Settings,
+        settingsStore: InMemorySettingsStore(pc2Settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempDir.path}/pc2_rx',
+        ),
+        clipboardSyncStore: InMemoryClipboardSyncStore(),
+        clipboardReader: () async => null,
+        clipboardWriter: (_) async {},
+        primeClipboardOnStart: false,
+        autoStart: false,
+      );
+      addTearDown(pc2.dispose);
+      await pc2.initialize();
+
+      pair.phoneClipboard = '仅属于旧配对设备的机密剪贴板';
+      pair.phoneBridge.triggerClipboardCheckForTest();
+      await probeHit.future;
+
+      // User pairs with PC2 while the probe for PC1 is still in flight:
+      await pair.phone.pairWithCode(
+        pc2.activePairingCode!.code,
+        extraDiscoveryPorts: [pc2.lanDiscoveryBoundPort!],
+      );
+      releaseProbe.complete();
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      expect(
+        pc2.history.any((r) => r.content == '仅属于旧配对设备的机密剪贴板'),
+        isFalse,
+      );
+
+      // 3. Windows C++ UTF-8 / UTF-16 encoding gate (prevents title/tray mojibake):
+      final cmake = await File('windows/CMakeLists.txt').readAsString();
+      expect(cmake, contains('/utf-8'));
+      for (final rel in [
+        'windows/runner/main.cpp',
+        'windows/runner/flutter_window.cpp',
+      ]) {
+        final lines = await File(rel).readAsLines();
+        for (var i = 0; i < lines.length; i++) {
+          final trimmed = lines[i].trimLeft();
+          if (trimmed.startsWith('//')) continue;
+          final codeOnly = lines[i].split('//').first;
+          expect(
+            codeOnly.codeUnits.every((c) => c <= 0x7f),
+            isTrue,
+            reason: '$rel:${i + 1} contains raw non-ASCII code literal',
+          );
+        }
+      }
+      final mainCpp = await File('windows/runner/main.cpp').readAsString();
+      final winCpp =
+          await File('windows/runner/flutter_window.cpp').readAsString();
+      expect(mainCpp, contains(r'\u9694\u7A7A\u4F20\u9001'));
+      expect(winCpp, contains(r'\u6253\u5F00 FOTA \u4E3B\u754C\u9762'));
+      expect(winCpp, contains(r'\u4E00\u952E\u53D1\u9001\u526A\u8D34\u677F'));
+      expect(winCpp, contains(r'\u9000\u51FA FOTA'));
+    });
   });
 }

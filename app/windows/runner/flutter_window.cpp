@@ -351,7 +351,8 @@ void FlutterWindow::AddTrayIcon() {
   if (nid.hIcon == nullptr) {
     nid.hIcon = ::LoadIconW(nullptr, IDI_APPLICATION);
   }
-  wcscpy_s(nid.szTip, L"FOTA 隔空传送");
+  // "FOTA 隔空传送"
+  wcscpy_s(nid.szTip, L"FOTA \u9694\u7A7A\u4F20\u9001");
 
   if (::Shell_NotifyIconW(tray_added_ ? NIM_MODIFY : NIM_ADD, &nid)) {
     tray_added_ = true;
@@ -394,12 +395,18 @@ void FlutterWindow::ShowTrayContextMenu() {
     return;
   }
 
-  ::AppendMenuW(menu, MF_STRING, kMenuOpenId, L"打开 FOTA 主界面");
+  // "打开 FOTA 主界面"
+  ::AppendMenuW(menu, MF_STRING, kMenuOpenId,
+                L"\u6253\u5F00 FOTA \u4E3B\u754C\u9762");
+  // "一键发送剪贴板 (Ctrl+Alt+S)" / "一键发送剪贴板"
   ::AppendMenuW(
       menu, MF_STRING, kMenuQuickSendId,
-      hotkey_registered_ ? L"一键发送剪贴板 (Ctrl+Alt+S)" : L"一键发送剪贴板");
+      hotkey_registered_
+          ? L"\u4E00\u952E\u53D1\u9001\u526A\u8D34\u677F (Ctrl+Alt+S)"
+          : L"\u4E00\u952E\u53D1\u9001\u526A\u8D34\u677F");
   ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-  ::AppendMenuW(menu, MF_STRING, kMenuQuitId, L"退出 FOTA");
+  // "退出 FOTA"
+  ::AppendMenuW(menu, MF_STRING, kMenuQuitId, L"\u9000\u51FA FOTA");
 
   POINT pt = {};
   ::GetCursorPos(&pt);
