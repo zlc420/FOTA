@@ -92,6 +92,7 @@ class QuickPairingBox extends StatefulWidget {
 class _QuickPairingBoxState extends State<QuickPairingBox> {
   final TextEditingController _codeController = TextEditingController();
   bool _connecting = false;
+  bool _hadCodeOnce = false;
 
   @override
   void initState() {
@@ -106,14 +107,22 @@ class _QuickPairingBoxState extends State<QuickPairingBox> {
   Future<void> _ensureCodeReady() async {
     try {
       await widget.router.ensurePairingCode();
-      if (mounted) setState(() {});
+      if (mounted) {
+        setState(() {
+          _hadCodeOnce = widget.router.activePairingCode != null;
+        });
+      }
     } catch (_) {}
   }
 
   Future<void> _refreshCode() async {
     try {
       await widget.router.refreshPairingCode();
-      if (mounted) setState(() {});
+      if (mounted) {
+        setState(() {
+          _hadCodeOnce = widget.router.activePairingCode != null;
+        });
+      }
     } catch (_) {}
   }
 
@@ -163,7 +172,12 @@ class _QuickPairingBoxState extends State<QuickPairingBox> {
       listenable: widget.router,
       builder: (context, _) {
         final active = widget.router.activePairingCode;
-        final displayCode = active?.formattedCode ?? '---- ----';
+        if (active != null) {
+          _hadCodeOnce = true;
+        }
+        final isExpired = active == null && _hadCodeOnce;
+        final displayCode =
+            active?.formattedCode ?? (isExpired ? '已过期 · 点刷新' : '生成中...');
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -192,12 +206,15 @@ class _QuickPairingBoxState extends State<QuickPairingBox> {
                       alignment: Alignment.centerRight,
                       child: SelectableText(
                         displayCode,
-                        style: const TextStyle(
-                          fontSize: 22,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 2.0,
-                          color: FotaPalette.primary,
-                          fontFeatures: [FontFeature.tabularFigures()],
+                        style: TextStyle(
+                          fontSize: isExpired ? 15 : 22,
+                          fontWeight:
+                              isExpired ? FontWeight.w600 : FontWeight.w800,
+                          letterSpacing: isExpired ? 0.5 : 2.0,
+                          color: isExpired
+                              ? FotaPalette.warning
+                              : FotaPalette.primary,
+                          fontFeatures: const [FontFeature.tabularFigures()],
                         ),
                       ),
                     ),

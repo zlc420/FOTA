@@ -25,11 +25,13 @@ class PairingRendezvousTarget {
 
 class ActivePairingCode {
   ActivePairingCode({
+    required this.sessionId,
     required this.code,
     required this.createdAt,
     required this.expiresAt,
   });
 
+  final int sessionId;
   final String code;
   final DateTime createdAt;
   final DateTime expiresAt;
@@ -53,6 +55,7 @@ class ActivePairingCode {
 
 class HostPairingCommit {
   const HostPairingCommit({
+    required this.sessionId,
     required this.roomId,
     required this.pairKey,
     required this.joinerPeer,
@@ -60,6 +63,7 @@ class HostPairingCommit {
     required this.remoteHttpPort,
   });
 
+  final int sessionId;
   final String roomId;
   final String pairKey;
   final TrustedPeer joinerPeer;
@@ -72,7 +76,6 @@ class QuickPairingOutcome {
     required this.roomId,
     required this.pairKey,
     required this.hostPeer,
-    required this.groupPeers,
     required this.hostAddress,
     required this.hostHttpPort,
     required this.relayUrl,
@@ -81,44 +84,45 @@ class QuickPairingOutcome {
   final String roomId;
   final String pairKey;
   final TrustedPeer hostPeer;
-  final List<TrustedPeer> groupPeers;
   final String hostAddress;
   final int hostHttpPort;
   final String relayUrl;
 }
 
-class _PendingPairHandshake {
-  const _PendingPairHandshake({
+class _PendingSpake2Handshake {
+  const _PendingSpake2Handshake({
     required this.handshakeId,
-    required this.codeSnapshot,
-    required this.hostKeyPair,
-    required this.pkABytes,
-    required this.pkBBytes,
-    required this.nonceABytes,
-    required this.nonceBBytes,
+    required this.sessionRef,
+    required this.xScalar,
+    required this.wScalar,
+    required this.pABytes,
+    required this.pBElement,
+    required this.pBBytes,
     required this.createdAt,
   });
 
   final String handshakeId;
-  final String codeSnapshot;
-  final SimpleKeyPair hostKeyPair;
-  final Uint8List pkABytes;
-  final Uint8List pkBBytes;
-  final Uint8List nonceABytes;
-  final Uint8List nonceBBytes;
+  final ActivePairingCode sessionRef;
+  final BigInt xScalar;
+  final BigInt wScalar;
+  final Uint8List pABytes;
+  final BigInt pBElement;
+  final Uint8List pBBytes;
   final DateTime createdAt;
 }
 
-class _DerivedHandshakeKeys {
-  const _DerivedHandshakeKeys({
-    required this.ctxBytes,
+class _Spake2DerivedKeys {
+  const _Spake2DerivedKeys({
+    required this.transcriptHash,
     required this.joinerConfirmKey,
+    required this.hostConfirmKey,
     required this.joinerBoxKey,
     required this.hostBoxKey,
   });
 
-  final Uint8List ctxBytes;
+  final Uint8List transcriptHash;
   final SecretKey joinerConfirmKey;
+  final SecretKey hostConfirmKey;
   final SecretKey joinerBoxKey;
   final SecretKey hostBoxKey;
 }
@@ -133,27 +137,137 @@ class QuickPairingHttpResponse {
   final Map<String, dynamic> body;
 }
 
-/// WeChat / Doubao-style 8-digit numeric one-step mutual pairing engine.
+/// RFC 3526 Section 4 (3072-bit safe prime MODP Group 15, `p = 2q + 1`)
+/// prime-order-`q` quadratic-residue subgroup parameters for **RFC 9382 SPAKE2**.
+///
+/// Using the quadratic residue subgroup `QR_p` of a safe prime `p = 2q + 1`:
+/// - `g = 4 = 2^2 mod p` generates the cyclic group `G` of exact prime order `q`.
+/// - Subgroup membership of any untrusted element `Y` is verified strictly via
+///   `1 < Y < p - 1 && Y^q mod p == 1`, eliminating small-subgroup attacks.
+/// - `M` and `N` are generated deterministically via Hash-and-Square into `QR_p`
+///   (`u = (H(label) mod (p - 3)) + 2`, `elem = u^2 mod p`), guaranteeing
+///   provably unknown discrete logarithms `log_g(M)` and `log_g(N)`.
+class Spake2Modp3072Group {
+  const Spake2Modp3072Group._();
+
+  static const int elementByteLength = 384; // 3072 bits
+  static const int scalarByteLength = 384;
+
+  static const String _pHex =
+      'FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1'
+      '29024E088A67CC74020BBEA63B139B22514A08798E3404DD'
+      'EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245'
+      'E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED'
+      'EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D'
+      'C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F'
+      '83655D23DCA3AD961C62F356208552BB9ED529077096966D'
+      '670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B'
+      'E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9'
+      'DE2BCBF6955817183995497CEA956AE515D2261898FA0510'
+      '15728E5A8AAAC42DAD33170D04507A33A85521ABDF1CBA64'
+      'ECFB850458DBEF0A8AEA71575D060C7DB3970F85A6E1E4C7'
+      'ABF5AE8CDB0933D71E8C94E04A25619DCEE3D2261AD2EE6B'
+      'F12FFA06D98A0864D87602733EC86A64521F2B18177B200C'
+      'BBE117577A615D6C770988C0BAD946E208E24FA074E5AB31'
+      '43DB5BFCE0FD108E4B82D120A93AD2CAFFFFFFFFFFFFFFFF';
+
+  static final BigInt p = BigInt.parse(_pHex, radix: 16);
+  static final BigInt q = (p - BigInt.one) >> 1;
+  static final BigInt g = BigInt.from(4);
+
+  static BigInt? _cachedM;
+  static BigInt? _cachedN;
+
+  static Future<(BigInt, BigInt)> loadGenerators(Sha256 sha256) async {
+    if (_cachedM != null && _cachedN != null) {
+      return (_cachedM!, _cachedN!);
+    }
+    _cachedM = await _hashAndSquareToSubgroup(
+      sha256,
+      'FOTA-SPAKE2-M-RFC3526-3072-v1',
+    );
+    _cachedN = await _hashAndSquareToSubgroup(
+      sha256,
+      'FOTA-SPAKE2-N-RFC3526-3072-v1',
+    );
+    return (_cachedM!, _cachedN!);
+  }
+
+  static Future<BigInt> _hashAndSquareToSubgroup(
+    Sha256 sha256,
+    String domainLabel,
+  ) async {
+    final builder = BytesBuilder(copy: false);
+    for (var counter = 0; counter < 16; counter++) {
+      final digest = await sha256.hash(utf8.encode('$domainLabel:$counter'));
+      builder.add(digest.bytes);
+    }
+    final raw = bytesToBigInt(builder.toBytes());
+    final u = (raw % (p - BigInt.from(3))) + BigInt.two;
+    final elem = (u * u) % p;
+    if (!isValidNonIdentitySubgroupElement(elem)) {
+      throw StateError('Invalid SPAKE2 generator derivation');
+    }
+    return elem;
+  }
+
+  static bool isValidNonIdentitySubgroupElement(BigInt candidate) {
+    if (candidate <= BigInt.one || candidate >= p - BigInt.one) {
+      return false;
+    }
+    return candidate.modPow(q, p) == BigInt.one;
+  }
+
+  static BigInt bytesToBigInt(List<int> bytes) {
+    var result = BigInt.zero;
+    for (final b in bytes) {
+      result = (result << 8) | BigInt.from(b & 0xff);
+    }
+    return result;
+  }
+
+  static Uint8List bigIntToFixedBytes(BigInt value, int byteLength) {
+    if (value.isNegative) {
+      throw ArgumentError('Cannot encode negative BigInt');
+    }
+    final out = Uint8List(byteLength);
+    var temp = value;
+    final mask = BigInt.from(0xff);
+    for (var i = byteLength - 1; i >= 0; i--) {
+      out[i] = (temp & mask).toInt();
+      temp = temp >> 8;
+    }
+    if (temp != BigInt.zero) {
+      throw ArgumentError('BigInt overflows $byteLength bytes');
+    }
+    return out;
+  }
+}
+
+/// WeChat / Doubao-style 8-digit numeric one-step mutual pairing engine
+/// powered by **RFC 9382 SPAKE2** over the prime-order subgroup of RFC 3526
+/// Group 15 (3072-bit safe prime MODP).
 ///
 /// Security properties:
-/// - **Never** derives the long-term `pairKey` from the 8-digit code.
-/// - Zero bits of the 8-digit code are sent or hashed during UDP discovery or
-///   Round-1 `pair/init`; both peers commit to ephemeral `X25519` public keys
-///   and random `128-bit` nonces before any code-derived key is evaluated.
-/// - Combines `X25519` ECDH with `PBKDF2-HMAC-SHA256` (`60,000` iterations,
-///   salted with `nonceA || nonceB`) and enforces a 3-strike burn limit so
-///   neither passive observers nor active MITMs can recover or brute-force `code`.
-/// - Both peers prove possession of their `Ed25519` identity keys before
-///   mutually enrolling into a full 256-bit `Random.secure()` `pairKey` group.
+/// - **True PAKE (RFC 9382 SPAKE2)**: Blinded ephemeral group elements
+///   `pA = g^x * M^w` and `pB = g^y * N^w` are uniformly distributed in `G`
+///   and prevent offline dictionary verification by passive eavesdroppers,
+///   rogue pairing initiators, and rogue LAN responders alike.
+/// - **Online rate limiting & session invalidation**: Enforces a 3-strike burn
+///   limit, 5-minute TTL with automatic UI expiry notification/rotation, and
+///   atomic session identity revalidation at the serialized trust-commit boundary.
+/// - **256-bit post-pairing secret**: Mutual `Ed25519` identity signatures bind
+///   each peer's public key to the SPAKE2 transcript before enrolling a fresh
+///   256-bit `Random.secure()` `pairKey` exclusively between the two peers.
 class QuickPairingService {
   QuickPairingService({
     required this.cipher,
     this.codeTtl = ProtocolConstants.pairingCodeTtl,
     this.maxFailures = ProtocolConstants.maxPairingCodeFailures,
-    this.pbkdf2Iterations = 60000,
     this.maxPendingHandshakes = 8,
     this.handshakeTtl = const Duration(seconds: 12),
     this.httpTimeout = const Duration(seconds: 6),
+    this.shouldAutoRefreshOnExpiry,
     this.onSessionChanged,
     Random? secureRandom,
   }) : _rng = secureRandom ?? Random.secure();
@@ -161,14 +275,13 @@ class QuickPairingService {
   final PayloadCipher cipher;
   final Duration codeTtl;
   final int maxFailures;
-  final int pbkdf2Iterations;
   final int maxPendingHandshakes;
   final Duration handshakeTtl;
   final Duration httpTimeout;
+  final bool Function()? shouldAutoRefreshOnExpiry;
   final void Function()? onSessionChanged;
 
   final Random _rng;
-  final X25519 _x25519 = X25519();
   final Ed25519 _ed25519 = Ed25519();
   final AesGcm _aesGcm = AesGcm.with256bits();
   final Hmac _hmacSha256 = Hmac.sha256();
@@ -176,7 +289,10 @@ class QuickPairingService {
   final Sha256 _sha256 = Sha256();
 
   ActivePairingCode? _activeSession;
-  final Map<String, _PendingPairHandshake> _pendingHandshakes = {};
+  Timer? _expiryTimer;
+  int _nextSessionId = 0;
+  bool _disposed = false;
+  final Map<String, _PendingSpake2Handshake> _pendingHandshakes = {};
   Future<void> _commitQueue = Future<void>.value();
 
   static final RegExp _eightDigits = RegExp(r'^\d{8}$');
@@ -211,27 +327,84 @@ class QuickPairingService {
   }
 
   Future<ActivePairingCode> refreshCode() async {
+    _invalidateCurrentSession(notify: false);
     final value = _rng.nextInt(100000000);
     final code = value.toString().padLeft(8, '0');
     final now = DateTime.now();
     final session = ActivePairingCode(
+      sessionId: ++_nextSessionId,
       code: code,
       createdAt: now,
       expiresAt: now.add(codeTtl),
     );
     _activeSession = session;
-    _pendingHandshakes.clear();
+    if (!_disposed) {
+      _expiryTimer = Timer(codeTtl, () => _handleSessionExpired(session));
+    }
     onSessionChanged?.call();
     return session;
   }
 
-  void clearSession() {
+  void _handleSessionExpired(ActivePairingCode expiredSession) {
+    if (_disposed || !identical(_activeSession, expiredSession)) {
+      return;
+    }
+    expiredSession.burned = true;
     _activeSession = null;
+    _expiryTimer = null;
     _pendingHandshakes.clear();
+    if (shouldAutoRefreshOnExpiry?.call() ?? false) {
+      unawaited(refreshCode());
+    } else {
+      onSessionChanged?.call();
+    }
+  }
+
+  void _invalidateCurrentSession({required bool notify}) {
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+    final prev = _activeSession;
+    if (prev != null) {
+      prev.burned = true;
+      _activeSession = null;
+    }
+    _pendingHandshakes.clear();
+    if (notify && prev != null && !_disposed) {
+      onSessionChanged?.call();
+    }
+  }
+
+  void clearSession() {
+    _invalidateCurrentSession(notify: true);
+  }
+
+  void dispose() {
+    _disposed = true;
+    _invalidateCurrentSession(notify: false);
   }
 
   Uint8List _randomBytes(int length) =>
       Uint8List.fromList(List<int>.generate(length, (_) => _rng.nextInt(256)));
+
+  BigInt _sampleUniformScalar() {
+    // 400 random bytes (3200 bits) reduced mod (q - 1) gives < 2^-129 bias.
+    final raw = Spake2Modp3072Group.bytesToBigInt(_randomBytes(400));
+    return (raw % (Spake2Modp3072Group.q - BigInt.one)) + BigInt.one;
+  }
+
+  Future<BigInt> _derivePasswordScalar(String normalizedCode) async {
+    final pbkdf2 = Pbkdf2(
+      macAlgorithm: _hmacSha256,
+      iterations: 10000,
+      bits: 512,
+    );
+    final key = await pbkdf2.deriveKeyFromPassword(
+      password: normalizedCode,
+      nonce: utf8.encode('FOTA-SPAKE2-MODP3072-PW-v2'),
+    );
+    final raw = Spake2Modp3072Group.bytesToBigInt(await key.extractBytes());
+    return (raw % (Spake2Modp3072Group.q - BigInt.one)) + BigInt.one;
+  }
 
   static bool _constantTimeEquals(List<int> a, List<int> b) {
     if (a.length != b.length) return false;
@@ -245,7 +418,8 @@ class QuickPairingService {
   void _sweepExpiredHandshakes(DateTime now) {
     final expiredIds = <String>[];
     _pendingHandshakes.forEach((id, hs) {
-      if (now.difference(hs.createdAt) > handshakeTtl) {
+      if (now.difference(hs.createdAt) > handshakeTtl ||
+          !hs.sessionRef.isValidAt(now, maxFailures: maxFailures)) {
         expiredIds.add(id);
       }
     });
@@ -254,78 +428,67 @@ class QuickPairingService {
     }
   }
 
-  Future<_DerivedHandshakeKeys> _deriveKeys({
-    required String code,
+  Future<_Spake2DerivedKeys> _deriveSpake2Keys({
     required String handshakeId,
-    required KeyPair localKeyPair,
-    required Uint8List remotePublicKeyBytes,
-    required Uint8List pkABytes,
-    required Uint8List pkBBytes,
-    required Uint8List nonceABytes,
-    required Uint8List nonceBBytes,
+    required Uint8List pABytes,
+    required Uint8List pBBytes,
+    required BigInt sharedElementZ,
+    required BigInt wScalar,
   }) async {
-    final sharedSecret = await _x25519.sharedSecretKey(
-      keyPair: localKeyPair,
-      remotePublicKey: SimplePublicKey(
-        remotePublicKeyBytes,
-        type: KeyPairType.x25519,
-      ),
-    );
-    final ecdhBytes = await sharedSecret.extractBytes();
-    if (ecdhBytes.length != 32 || ecdhBytes.every((b) => b == 0)) {
+    if (sharedElementZ <= BigInt.one ||
+        sharedElementZ >= Spake2Modp3072Group.p - BigInt.one) {
       throw const CipherAuthenticationException(
-        'Rejected invalid X25519 shared secret',
+        'Invalid SPAKE2 shared group element',
       );
     }
-
-    final pbkdf2Salt = encodeLengthPrefixed([
-      'FOTA-PAIR-PBKDF2-v2',
-      ProtocolConstants.protocolVersion,
-      nonceABytes,
-      nonceBBytes,
-    ]);
-    final pbkdf2 = Pbkdf2(
-      macAlgorithm: _hmacSha256,
-      iterations: pbkdf2Iterations,
-      bits: 256,
+    final zBytes = Spake2Modp3072Group.bigIntToFixedBytes(
+      sharedElementZ,
+      Spake2Modp3072Group.elementByteLength,
     );
-    final codeKey = await pbkdf2.deriveKeyFromPassword(
-      password: code,
-      nonce: pbkdf2Salt,
+    final wBytes = Spake2Modp3072Group.bigIntToFixedBytes(
+      wScalar,
+      Spake2Modp3072Group.scalarByteLength,
     );
-    final codeKeyBytes = await codeKey.extractBytes();
 
-    final ikm = Uint8List.fromList([...ecdhBytes, ...codeKeyBytes]);
-    final ctxBytes = encodeLengthPrefixed([
-      'FOTA-PAIR-CTX-v2',
+    // Canonical RFC 9382 SPAKE2 transcript binding roles, handshakeId, pA, pB, Z, and w:
+    final tt = encodeLengthPrefixed([
+      'FOTA-SPAKE2-RFC9382-MODP3072-v1',
       ProtocolConstants.protocolVersion,
       handshakeId,
-      pkABytes,
-      pkBBytes,
-      nonceABytes,
-      nonceBBytes,
+      'host',
+      'joiner',
+      pABytes,
+      pBBytes,
+      zBytes,
+      wBytes,
     ]);
-    final ctxHash = (await _sha256.hash(ctxBytes)).bytes;
+    final transcriptHash = Uint8List.fromList((await _sha256.hash(tt)).bytes);
 
     final joinerConfirmKey = await _hkdf.deriveKey(
-      secretKey: SecretKey(ikm),
-      nonce: ctxHash,
-      info: utf8.encode('fota-pair-v2-joiner-confirm'),
+      secretKey: SecretKey(transcriptHash),
+      nonce: utf8.encode('FOTA-SPAKE2-SALT-v1'),
+      info: utf8.encode('fota-spake2-confirm-joiner'),
+    );
+    final hostConfirmKey = await _hkdf.deriveKey(
+      secretKey: SecretKey(transcriptHash),
+      nonce: utf8.encode('FOTA-SPAKE2-SALT-v1'),
+      info: utf8.encode('fota-spake2-confirm-host'),
     );
     final joinerBoxKey = await _hkdf.deriveKey(
-      secretKey: SecretKey(ikm),
-      nonce: ctxHash,
-      info: utf8.encode('fota-pair-v2-joiner-box'),
+      secretKey: SecretKey(transcriptHash),
+      nonce: utf8.encode('FOTA-SPAKE2-SALT-v1'),
+      info: utf8.encode('fota-spake2-box-joiner'),
     );
     final hostBoxKey = await _hkdf.deriveKey(
-      secretKey: SecretKey(ikm),
-      nonce: ctxHash,
-      info: utf8.encode('fota-pair-v2-host-box'),
+      secretKey: SecretKey(transcriptHash),
+      nonce: utf8.encode('FOTA-SPAKE2-SALT-v1'),
+      info: utf8.encode('fota-spake2-box-host'),
     );
 
-    return _DerivedHandshakeKeys(
-      ctxBytes: ctxBytes,
+    return _Spake2DerivedKeys(
+      transcriptHash: transcriptHash,
       joinerConfirmKey: joinerConfirmKey,
+      hostConfirmKey: hostConfirmKey,
       joinerBoxKey: joinerBoxKey,
       hostBoxKey: hostBoxKey,
     );
@@ -405,13 +568,15 @@ class QuickPairingService {
     }
   }
 
-  /// Host handler for `POST /api/v1/pair/init`.
+  /// Host handler for `POST /api/v1/pair/init` (SPAKE2 Round 1: `pB -> pA`).
   Future<QuickPairingHttpResponse> handlePairInit(
     Map<String, dynamic> requestJson,
   ) async {
     final now = DateTime.now();
     final session = _activeSession;
-    if (session == null || !session.isValidAt(now, maxFailures: maxFailures)) {
+    if (_disposed ||
+        session == null ||
+        !session.isValidAt(now, maxFailures: maxFailures)) {
       return const QuickPairingHttpResponse(
         statusCode: HttpStatus.forbidden,
         body: {'status': 'no_active_code'},
@@ -425,30 +590,35 @@ class QuickPairingService {
       );
     }
 
-    final pkBRaw = requestJson['pkB'];
-    final nonceBRaw = requestJson['nonceB'];
-    if (pkBRaw is! String || nonceBRaw is! String) {
+    final pBRaw = requestJson['pB'];
+    if (pBRaw is! String) {
       return const QuickPairingHttpResponse(
         statusCode: HttpStatus.badRequest,
         body: {'status': 'invalid_request'},
       );
     }
 
-    final Uint8List pkBBytes;
-    final Uint8List nonceBBytes;
+    final Uint8List pBBytes;
     try {
-      pkBBytes = AppSettings.decodeBase64UrlUnpadded(pkBRaw);
-      nonceBBytes = AppSettings.decodeBase64UrlUnpadded(nonceBRaw);
+      pBBytes = AppSettings.decodeBase64UrlUnpadded(pBRaw);
     } catch (_) {
       return const QuickPairingHttpResponse(
         statusCode: HttpStatus.badRequest,
         body: {'status': 'invalid_encoding'},
       );
     }
-    if (pkBBytes.length != 32 || nonceBBytes.length != 16) {
+    if (pBBytes.length != Spake2Modp3072Group.elementByteLength) {
       return const QuickPairingHttpResponse(
         statusCode: HttpStatus.badRequest,
-        body: {'status': 'invalid_key_or_nonce'},
+        body: {'status': 'invalid_element_length'},
+      );
+    }
+
+    final pBElement = Spake2Modp3072Group.bytesToBigInt(pBBytes);
+    if (!Spake2Modp3072Group.isValidNonIdentitySubgroupElement(pBElement)) {
+      return const QuickPairingHttpResponse(
+        statusCode: HttpStatus.badRequest,
+        body: {'status': 'invalid_group_element'},
       );
     }
 
@@ -460,21 +630,40 @@ class QuickPairingService {
       );
     }
 
-    final hostKp = await _x25519.newKeyPair();
-    final hostPub = await hostKp.extractPublicKey();
-    final pkABytes = Uint8List.fromList(hostPub.bytes);
-    final nonceABytes = _randomBytes(16);
+    final (mGen, _) = await Spake2Modp3072Group.loadGenerators(_sha256);
+    final wScalar = await _derivePasswordScalar(session.code);
+
+    // Re-check session validity after async generator/scalar derivation:
+    final afterDeriveNow = DateTime.now();
+    if (_disposed ||
+        !identical(_activeSession, session) ||
+        !session.isValidAt(afterDeriveNow, maxFailures: maxFailures)) {
+      return const QuickPairingHttpResponse(
+        statusCode: HttpStatus.forbidden,
+        body: {'status': 'no_active_code'},
+      );
+    }
+
+    final xScalar = _sampleUniformScalar();
+    final pVal = Spake2Modp3072Group.p;
+    final gx = Spake2Modp3072Group.g.modPow(xScalar, pVal);
+    final mw = mGen.modPow(wScalar, pVal);
+    final pAElement = (gx * mw) % pVal;
+    final pABytes = Spake2Modp3072Group.bigIntToFixedBytes(
+      pAElement,
+      Spake2Modp3072Group.elementByteLength,
+    );
     final handshakeId = AppSettings.generateUuidV4();
 
-    _pendingHandshakes[handshakeId] = _PendingPairHandshake(
+    _pendingHandshakes[handshakeId] = _PendingSpake2Handshake(
       handshakeId: handshakeId,
-      codeSnapshot: session.code,
-      hostKeyPair: hostKp,
-      pkABytes: pkABytes,
-      pkBBytes: pkBBytes,
-      nonceABytes: nonceABytes,
-      nonceBBytes: nonceBBytes,
-      createdAt: now,
+      sessionRef: session,
+      xScalar: xScalar,
+      wScalar: wScalar,
+      pABytes: pABytes,
+      pBElement: pBElement,
+      pBBytes: pBBytes,
+      createdAt: afterDeriveNow,
     );
 
     return QuickPairingHttpResponse(
@@ -483,13 +672,12 @@ class QuickPairingService {
         'protocolVersion': ProtocolConstants.protocolVersion,
         'status': 'ok',
         'handshakeId': handshakeId,
-        'pkA': base64UrlEncode(pkABytes).replaceAll('=', ''),
-        'nonceA': base64UrlEncode(nonceABytes).replaceAll('=', ''),
+        'pA': base64UrlEncode(pABytes).replaceAll('=', ''),
       },
     );
   }
 
-  /// Host handler for `POST /api/v1/pair/finish`.
+  /// Host handler for `POST /api/v1/pair/finish` (SPAKE2 Round 2 confirmation & mutual Ed25519).
   Future<QuickPairingHttpResponse> handlePairFinish({
     required Map<String, dynamic> requestJson,
     required AppSettings Function() readHostSettings,
@@ -546,9 +734,10 @@ class QuickPairingService {
 
     final pending = _pendingHandshakes.remove(handshakeId);
     final session = _activeSession;
-    if (pending == null ||
+    if (_disposed ||
+        pending == null ||
         session == null ||
-        session.code != pending.codeSnapshot ||
+        !identical(pending.sessionRef, session) ||
         !session.isValidAt(now, maxFailures: maxFailures)) {
       return const QuickPairingHttpResponse(
         statusCode: HttpStatus.forbidden,
@@ -568,17 +757,19 @@ class QuickPairingService {
       );
     }
 
-    final _DerivedHandshakeKeys keys;
+    final _Spake2DerivedKeys keys;
     try {
-      keys = await _deriveKeys(
-        code: session.code,
+      final (_, nGen) = await Spake2Modp3072Group.loadGenerators(_sha256);
+      final pVal = Spake2Modp3072Group.p;
+      final nwInv = nGen.modPow(pending.wScalar, pVal).modInverse(pVal);
+      final unblindedB = (pending.pBElement * nwInv) % pVal;
+      final zElem = unblindedB.modPow(pending.xScalar, pVal);
+      keys = await _deriveSpake2Keys(
         handshakeId: handshakeId,
-        localKeyPair: pending.hostKeyPair,
-        remotePublicKeyBytes: pending.pkBBytes,
-        pkABytes: pending.pkABytes,
-        pkBBytes: pending.pkBBytes,
-        nonceABytes: pending.nonceABytes,
-        nonceBBytes: pending.nonceBBytes,
+        pABytes: pending.pABytes,
+        pBBytes: pending.pBBytes,
+        sharedElementZ: zElem,
+        wScalar: pending.wScalar,
       );
     } catch (_) {
       return const QuickPairingHttpResponse(
@@ -587,10 +778,20 @@ class QuickPairingService {
       );
     }
 
-    final expectedMac = await _hmacSha256.calculateMac(
+    // Re-check session before evaluating strike counter in case it was refreshed/expired:
+    if (_disposed ||
+        !identical(_activeSession, session) ||
+        !session.isValidAt(DateTime.now(), maxFailures: maxFailures)) {
+      return const QuickPairingHttpResponse(
+        statusCode: HttpStatus.forbidden,
+        body: {'status': 'session_invalidated'},
+      );
+    }
+
+    final expectedConfirmB = await _hmacSha256.calculateMac(
       encodeLengthPrefixed([
-        'FOTA-PAIR-CONFIRM-v2',
-        keys.ctxBytes,
+        'FOTA-SPAKE2-CONFIRM-B-v2',
+        keys.transcriptHash,
         joinerEnv.nonce,
         joinerEnv.ciphertext,
         joinerEnv.mac,
@@ -598,13 +799,13 @@ class QuickPairingService {
       secretKey: keys.joinerConfirmKey,
     );
 
-    if (!_constantTimeEquals(expectedMac.bytes, receivedConfirmBytes)) {
+    if (!_constantTimeEquals(expectedConfirmB.bytes, receivedConfirmBytes)) {
       session.failedAttempts++;
       if (session.failedAttempts >= maxFailures) {
-        session.burned = true;
-        _pendingHandshakes.clear();
+        _invalidateCurrentSession(notify: true);
+      } else {
+        onSessionChanged?.call();
       }
-      onSessionChanged?.call();
       return const QuickPairingHttpResponse(
         statusCode: HttpStatus.forbidden,
         body: {'status': 'invalid_code'},
@@ -616,15 +817,15 @@ class QuickPairingService {
       joinerData = await _openJson(
         envelope: joinerEnv,
         key: keys.joinerBoxKey,
-        aad: keys.ctxBytes,
+        aad: keys.transcriptHash,
       );
     } catch (_) {
       session.failedAttempts++;
       if (session.failedAttempts >= maxFailures) {
-        session.burned = true;
-        _pendingHandshakes.clear();
+        _invalidateCurrentSession(notify: true);
+      } else {
+        onSessionChanged?.call();
       }
-      onSessionChanged?.call();
       return const QuickPairingHttpResponse(
         statusCode: HttpStatus.forbidden,
         body: {'status': 'decrypt_failed'},
@@ -663,8 +864,8 @@ class QuickPairingService {
         publicKey: joinerPub,
         signature: joinerIdSig,
         message: encodeLengthPrefixed([
-          'FOTA-PAIR-JOINER-ID-v2',
-          keys.ctxBytes,
+          'FOTA-SPAKE2-JOINER-ID-v2',
+          keys.transcriptHash,
           joinerId,
           joinerPub,
           joinerName.trim(),
@@ -678,12 +879,10 @@ class QuickPairingService {
       );
     }
 
-    final keepExistingGroup = hostSettings.trustedPeers.isNotEmpty;
-    final targetRoomId =
-        keepExistingGroup ? hostSettings.roomId : AppSettings.generateRoomId();
-    final targetPairKey = keepExistingGroup
-        ? hostSettings.pairKey
-        : AppSettings.generatePairKey();
+    // Always generate fresh 256-bit pairwise credentials exclusively for the
+    // two mutually authenticated peers (never importing un-enrolled 3rd parties).
+    final targetRoomId = AppSettings.generateRoomId();
+    final targetPairKey = AppSettings.generatePairKey();
 
     final joinerPeer = TrustedPeer(
       deviceId: joinerId,
@@ -692,21 +891,14 @@ class QuickPairingService {
       platform: joinerPlatform,
     );
 
-    final existingGroupPeers = keepExistingGroup
-        ? hostSettings.trustedPeers.values
-            .where((p) => p.deviceId != joinerId)
-            .map((p) => p.toJson())
-            .toList(growable: false)
-        : const <Map<String, dynamic>>[];
-
     final hostPub =
         await cipher.derivePublicKey(hostSettings.deviceSigningSeed);
     final hostPlatform = PlatformAdapter.currentPlatform;
     final hostIdSig = await _signEd25519(
       hostSettings.deviceSigningSeed,
       encodeLengthPrefixed([
-        'FOTA-PAIR-HOST-ID-v2',
-        keys.ctxBytes,
+        'FOTA-SPAKE2-HOST-ID-v2',
+        keys.transcriptHash,
         targetRoomId,
         targetPairKey,
         hostSettings.deviceId,
@@ -716,9 +908,22 @@ class QuickPairingService {
       ]),
     );
 
+    // Revalidate active session identity & freshness right at the trust-commit
+    // boundary so refreshing/clearing/expiring the code mid-flight cancels commit!
+    final commitNow = DateTime.now();
+    if (_disposed ||
+        !identical(_activeSession, session) ||
+        !session.isValidAt(commitNow, maxFailures: maxFailures)) {
+      return const QuickPairingHttpResponse(
+        statusCode: HttpStatus.forbidden,
+        body: {'status': 'session_invalidated'},
+      );
+    }
+
     try {
       await onCommitHostPairing(
         HostPairingCommit(
+          sessionId: session.sessionId,
           roomId: targetRoomId,
           pairKey: targetPairKey,
           joinerPeer: joinerPeer,
@@ -728,14 +933,17 @@ class QuickPairingService {
       );
     } catch (_) {
       return const QuickPairingHttpResponse(
-        statusCode: HttpStatus.internalServerError,
-        body: {'status': 'storage_commit_failed'},
+        statusCode: HttpStatus.forbidden,
+        body: {'status': 'commit_rejected'},
       );
     }
 
-    session.burned = true;
-    _pendingHandshakes.clear();
-    onSessionChanged?.call();
+    // Consume single-use code after commit succeeds:
+    if (identical(_activeSession, session)) {
+      _invalidateCurrentSession(notify: true);
+    } else {
+      session.burned = true;
+    }
 
     final hostEnv = await _sealJson(
       payload: {
@@ -747,11 +955,20 @@ class QuickPairingService {
         'platform': hostPlatform.wireName,
         'httpPort': readHostHttpPort() ?? hostSettings.httpPort,
         'relayUrl': hostSettings.relayUrl,
-        'groupPeers': existingGroupPeers,
         'idSig': hostIdSig,
       },
       key: keys.hostBoxKey,
-      aad: keys.ctxBytes,
+      aad: keys.transcriptHash,
+    );
+    final confirmA = await _hmacSha256.calculateMac(
+      encodeLengthPrefixed([
+        'FOTA-SPAKE2-CONFIRM-A-v2',
+        keys.transcriptHash,
+        hostEnv.nonce,
+        hostEnv.ciphertext,
+        hostEnv.mac,
+      ]),
+      secretKey: keys.hostConfirmKey,
     );
 
     return QuickPairingHttpResponse(
@@ -759,12 +976,13 @@ class QuickPairingService {
       body: {
         'protocolVersion': ProtocolConstants.protocolVersion,
         'status': 'paired',
+        'confirmA': base64UrlEncode(confirmA.bytes).replaceAll('=', ''),
         'envelope': hostEnv.toJson(),
       },
     );
   }
 
-  /// Joiner entry point: executes the 2-round handshake against candidate LAN hosts.
+  /// Joiner entry point: executes the 2-round SPAKE2 handshake against candidate LAN hosts.
   Future<QuickPairingOutcome> executeJoinerHandshake({
     required String normalizedCode,
     required List<PairingRendezvousTarget> candidates,
@@ -780,11 +998,16 @@ class QuickPairingService {
       );
     }
 
+    final wScalar = await _derivePasswordScalar(normalizedCode);
+    final (mGen, nGen) = await Spake2Modp3072Group.loadGenerators(_sha256);
+
     FormatException? lastError;
     for (final candidate in filtered) {
       try {
         return await _executeAgainstSingleCandidate(
-          normalizedCode: normalizedCode,
+          wScalar: wScalar,
+          mGen: mGen,
+          nGen: nGen,
           candidate: candidate,
           joinerSettings: joinerSettings,
           joinerBoundHttpPort: joinerBoundHttpPort,
@@ -801,17 +1024,24 @@ class QuickPairingService {
   }
 
   Future<QuickPairingOutcome> _executeAgainstSingleCandidate({
-    required String normalizedCode,
+    required BigInt wScalar,
+    required BigInt mGen,
+    required BigInt nGen,
     required PairingRendezvousTarget candidate,
     required AppSettings joinerSettings,
     required int? joinerBoundHttpPort,
   }) async {
     final client = HttpClient()..connectionTimeout = httpTimeout;
     try {
-      final joinerKp = await _x25519.newKeyPair();
-      final joinerXPub = await joinerKp.extractPublicKey();
-      final pkBBytes = Uint8List.fromList(joinerXPub.bytes);
-      final nonceBBytes = _randomBytes(16);
+      final pVal = Spake2Modp3072Group.p;
+      final yScalar = _sampleUniformScalar();
+      final gy = Spake2Modp3072Group.g.modPow(yScalar, pVal);
+      final nw = nGen.modPow(wScalar, pVal);
+      final pBElement = (gy * nw) % pVal;
+      final pBBytes = Spake2Modp3072Group.bigIntToFixedBytes(
+        pBElement,
+        Spake2Modp3072Group.elementByteLength,
+      );
 
       final initResp = await _postJson(
         client: client,
@@ -820,8 +1050,7 @@ class QuickPairingService {
         path: '/api/v1/pair/init',
         payload: {
           'protocolVersion': ProtocolConstants.protocolVersion,
-          'pkB': base64UrlEncode(pkBBytes).replaceAll('=', ''),
-          'nonceB': base64UrlEncode(nonceBBytes).replaceAll('=', ''),
+          'pB': base64UrlEncode(pBBytes).replaceAll('=', ''),
         },
       );
 
@@ -831,27 +1060,30 @@ class QuickPairingService {
       }
 
       final handshakeId = initResp.body['handshakeId'];
-      final pkARaw = initResp.body['pkA'];
-      final nonceARaw = initResp.body['nonceA'];
-      if (handshakeId is! String || pkARaw is! String || nonceARaw is! String) {
+      final pARaw = initResp.body['pA'];
+      if (handshakeId is! String || pARaw is! String) {
         throw const FormatException('对端配对握手响应格式异常');
       }
 
-      final pkABytes = AppSettings.decodeBase64UrlUnpadded(pkARaw);
-      final nonceABytes = AppSettings.decodeBase64UrlUnpadded(nonceARaw);
-      if (pkABytes.length != 32 || nonceABytes.length != 16) {
-        throw const FormatException('对端密钥交换参数无效');
+      final pABytes = AppSettings.decodeBase64UrlUnpadded(pARaw);
+      if (pABytes.length != Spake2Modp3072Group.elementByteLength) {
+        throw const FormatException('对端密钥交换参数长度无效');
+      }
+      final pAElement = Spake2Modp3072Group.bytesToBigInt(pABytes);
+      if (!Spake2Modp3072Group.isValidNonIdentitySubgroupElement(pAElement)) {
+        throw const FormatException('对端密钥交换群元素不合法');
       }
 
-      final keys = await _deriveKeys(
-        code: normalizedCode,
+      final mwInv = mGen.modPow(wScalar, pVal).modInverse(pVal);
+      final unblindedA = (pAElement * mwInv) % pVal;
+      final zElem = unblindedA.modPow(yScalar, pVal);
+
+      final keys = await _deriveSpake2Keys(
         handshakeId: handshakeId,
-        localKeyPair: joinerKp,
-        remotePublicKeyBytes: pkABytes,
-        pkABytes: pkABytes,
-        pkBBytes: pkBBytes,
-        nonceABytes: nonceABytes,
-        nonceBBytes: nonceBBytes,
+        pABytes: pABytes,
+        pBBytes: pBBytes,
+        sharedElementZ: zElem,
+        wScalar: wScalar,
       );
 
       final joinerPub =
@@ -861,8 +1093,8 @@ class QuickPairingService {
       final joinerIdSig = await _signEd25519(
         joinerSettings.deviceSigningSeed,
         encodeLengthPrefixed([
-          'FOTA-PAIR-JOINER-ID-v2',
-          keys.ctxBytes,
+          'FOTA-SPAKE2-JOINER-ID-v2',
+          keys.transcriptHash,
           joinerSettings.deviceId,
           joinerPub,
           joinerName,
@@ -880,13 +1112,13 @@ class QuickPairingService {
           'idSig': joinerIdSig,
         },
         key: keys.joinerBoxKey,
-        aad: keys.ctxBytes,
+        aad: keys.transcriptHash,
       );
 
-      final confirmMac = await _hmacSha256.calculateMac(
+      final confirmB = await _hmacSha256.calculateMac(
         encodeLengthPrefixed([
-          'FOTA-PAIR-CONFIRM-v2',
-          keys.ctxBytes,
+          'FOTA-SPAKE2-CONFIRM-B-v2',
+          keys.transcriptHash,
           joinerEnv.nonce,
           joinerEnv.ciphertext,
           joinerEnv.mac,
@@ -902,7 +1134,7 @@ class QuickPairingService {
         payload: {
           'protocolVersion': ProtocolConstants.protocolVersion,
           'handshakeId': handshakeId,
-          'confirmB': base64UrlEncode(confirmMac.bytes).replaceAll('=', ''),
+          'confirmB': base64UrlEncode(confirmB.bytes).replaceAll('=', ''),
           'envelope': joinerEnv.toJson(),
         },
       );
@@ -912,15 +1144,32 @@ class QuickPairingService {
         throw const FormatException('配对验证未通过，请确认 8 位配对码输入无误');
       }
 
+      final confirmARaw = finishResp.body['confirmA'];
       final hostEnvRaw = finishResp.body['envelope'];
-      if (hostEnvRaw is! Map<String, dynamic>) {
+      if (confirmARaw is! String || hostEnvRaw is! Map<String, dynamic>) {
         throw const FormatException('对端配对确认数据缺失');
       }
 
+      final hostEnv = EncryptedEnvelope.fromJson(hostEnvRaw);
+      final receivedConfirmA = AppSettings.decodeBase64UrlUnpadded(confirmARaw);
+      final expectedConfirmA = await _hmacSha256.calculateMac(
+        encodeLengthPrefixed([
+          'FOTA-SPAKE2-CONFIRM-A-v2',
+          keys.transcriptHash,
+          hostEnv.nonce,
+          hostEnv.ciphertext,
+          hostEnv.mac,
+        ]),
+        secretKey: keys.hostConfirmKey,
+      );
+      if (!_constantTimeEquals(expectedConfirmA.bytes, receivedConfirmA)) {
+        throw const CipherAuthenticationException('Host SPAKE2 confirmA mismatch');
+      }
+
       final hostData = await _openJson(
-        envelope: EncryptedEnvelope.fromJson(hostEnvRaw),
+        envelope: hostEnv,
         key: keys.hostBoxKey,
-        aad: keys.ctxBytes,
+        aad: keys.transcriptHash,
       );
 
       final roomId = hostData['roomId'];
@@ -953,8 +1202,8 @@ class QuickPairingService {
         publicKey: hostPub,
         signature: hostIdSig,
         message: encodeLengthPrefixed([
-          'FOTA-PAIR-HOST-ID-v2',
-          keys.ctxBytes,
+          'FOTA-SPAKE2-HOST-ID-v2',
+          keys.transcriptHash,
           roomId,
           pairKey,
           hostId,
@@ -963,22 +1212,6 @@ class QuickPairingService {
           hostPlatform.wireName,
         ]),
       );
-
-      final groupPeers = <TrustedPeer>[];
-      final rawGroup = hostData['groupPeers'];
-      if (rawGroup is List) {
-        for (final item in rawGroup) {
-          if (item is Map<String, dynamic>) {
-            try {
-              final parsed = TrustedPeer.fromJson(item);
-              if (parsed.deviceId != joinerSettings.deviceId &&
-                  parsed.deviceId != hostId) {
-                groupPeers.add(parsed);
-              }
-            } catch (_) {}
-          }
-        }
-      }
 
       final safeRelay = (rawRelayUrl.isNotEmpty &&
               AppSettings.validateRelayUrl(rawRelayUrl).isValid)
@@ -998,7 +1231,6 @@ class QuickPairingService {
           displayName: hostName.trim(),
           platform: hostPlatform,
         ),
-        groupPeers: groupPeers,
         hostAddress: candidate.host,
         hostHttpPort: resolvedHostPort,
         relayUrl: safeRelay,

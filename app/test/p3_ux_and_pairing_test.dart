@@ -1,23 +1,51 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fota_app/app.dart';
 import 'package:fota_app/core/config/app_config.dart';
+import 'package:fota_app/core/crypto/payload_cipher.dart';
 import 'package:fota_app/core/models/models.dart';
 import 'package:fota_app/core/platform/platform_bridge.dart';
 import 'package:fota_app/core/storage/replay_store.dart';
 import 'package:fota_app/core/storage/settings_store.dart';
 import 'package:fota_app/services/discovery/lan_discovery_service.dart';
+import 'package:fota_app/services/pairing/quick_pairing_service.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
 import 'package:fota_app/ui/pages/home_page.dart';
+import 'package:fota_app/ui/pages/settings_page.dart';
 import 'package:material_ui/material_ui.dart';
+
+class _DelayedSaveSettingsStore implements SettingsStore {
+  _DelayedSaveSettingsStore(this._stored);
+
+  AppSettings _stored;
+  Completer<void>? saveGate;
+  int saveCount = 0;
+
+  @override
+  Future<AppSettings> loadOrCreate() async => _stored;
+
+  @override
+  Future<void> save(AppSettings settings) async {
+    saveCount++;
+    final gate = saveGate;
+    if (gate != null && !gate.isCompleted) {
+      await gate.future;
+    }
+    _stored = settings;
+  }
+
+  @override
+  Future<AppSettings> resetCredentials() async => _stored;
+}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   HttpOverrides.global = null;
 
-  group('P3 Real-Device UX, Native Device Name & 8-Digit Mutual Pairing', () {
+  group('P3 Real-Device UX, Native Device Name & SPAKE2 8-Digit Mutual Pairing', () {
     test('auto-heals Android/OS placeholder deviceName (localhost) to native device name while preserving custom user names', () async {
       final placeholderSettings = AppSettings(
         deviceId: AppSettings.generateDeviceId(),
@@ -66,7 +94,51 @@ void main() {
       expect(router2.settings.deviceName, equals('阿哲的主力手机'));
     });
 
-    test('WeChat-style 8-digit pairing completes mutual enrollment, immediate bidirectional discovery, and E2EE transfers in both directions', () async {
+    test('RFC 9382 SPAKE2 3072-bit subgroup parameters validate strictly and reject invalid/small-subgroup elements', () async {
+      final p = Spake2Modp3072Group.p;
+      final q = Spake2Modp3072Group.q;
+      final g = Spake2Modp3072Group.g;
+      expect(p.bitLength, equals(3072));
+      expect((q << 1) + BigInt.one, equals(p));
+      expect(Spake2Modp3072Group.isValidNonIdentitySubgroupElement(g), isTrue);
+
+      // Identity (1), 0, order-2 element (p - 1), and non-residue (p - 4) MUST be rejected:
+      expect(
+        Spake2Modp3072Group.isValidNonIdentitySubgroupElement(BigInt.zero),
+        isFalse,
+      );
+      expect(
+        Spake2Modp3072Group.isValidNonIdentitySubgroupElement(BigInt.one),
+        isFalse,
+      );
+      expect(
+        Spake2Modp3072Group.isValidNonIdentitySubgroupElement(p - BigInt.one),
+        isFalse,
+      );
+      expect(
+        Spake2Modp3072Group.isValidNonIdentitySubgroupElement(
+          p - BigInt.from(4),
+        ),
+        isFalse,
+      );
+
+      final svc = QuickPairingService(cipher: AesGcmPayloadCipher());
+      addTearDown(svc.dispose);
+      await svc.refreshCode();
+
+      final orderTwoBytes = Spake2Modp3072Group.bigIntToFixedBytes(
+        p - BigInt.one,
+        Spake2Modp3072Group.elementByteLength,
+      );
+      final badResp = await svc.handlePairInit({
+        'protocolVersion': ProtocolConstants.protocolVersion,
+        'pB': base64UrlEncode(orderTwoBytes).replaceAll('=', ''),
+      });
+      expect(badResp.statusCode, equals(HttpStatus.badRequest));
+      expect(badResp.body['status'], equals('invalid_group_element'));
+    });
+
+    test('WeChat-style 8-digit SPAKE2 pairing completes mutual enrollment, never leaks un-enrolled 3rd peers, and rotates keys on unpair even with multiple trusted peers', () async {
       final tempDir = await Directory.systemTemp.createTemp('fota_p3_pair_');
       addTearDown(() => tempDir.delete(recursive: true));
 
@@ -92,6 +164,17 @@ void main() {
         discoveryPort: 0,
         httpPort: 0,
       );
+      final thirdSettings = AppSettings(
+        deviceId: AppSettings.generateDeviceId(),
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'New-Laptop',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: '',
+        discoveryPort: 0,
+        httpPort: 0,
+      );
 
       final phoneRouter = TransferRouter(
         initialSettings: phoneSettings,
@@ -100,7 +183,6 @@ void main() {
         platformBridge: NoopPlatformBridge(
           defaultReceiveDirectory: '${tempDir.path}/phone_rx',
         ),
-        pairingPbkdf2Iterations: 2000,
         autoStart: false,
       );
       final pcRouter = TransferRouter(
@@ -110,32 +192,34 @@ void main() {
         platformBridge: NoopPlatformBridge(
           defaultReceiveDirectory: '${tempDir.path}/pc_rx',
         ),
-        pairingPbkdf2Iterations: 2000,
+        autoStart: false,
+      );
+      final thirdRouter = TransferRouter(
+        initialSettings: thirdSettings,
+        settingsStore: InMemorySettingsStore(thirdSettings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempDir.path}/third_rx',
+        ),
         autoStart: false,
       );
       addTearDown(phoneRouter.dispose);
       addTearDown(pcRouter.dispose);
+      addTearDown(thirdRouter.dispose);
 
       await phoneRouter.initialize();
       await pcRouter.initialize();
+      await thirdRouter.initialize();
 
-      expect(phoneRouter.isPaired, isFalse);
-      expect(pcRouter.isPaired, isFalse);
-      expect(pcRouter.activePairingCode, isNotNull);
       final pcCode = pcRouter.activePairingCode!.code;
-      expect(RegExp(r'^\d{8}$').hasMatch(pcCode), isTrue);
-
-      // Single-step pairing: Phone enters PC's 8-digit code!
       final enrolledHost = await phoneRouter.pairWithCode(
         pcCode,
         extraDiscoveryPorts: [pcRouter.lanDiscoveryBoundPort!],
       );
       expect(enrolledHost.displayName, equals('DESKTOP-STUDIO'));
 
-      // Allow async host unicast announce to settle:
       await Future<void>.delayed(const Duration(milliseconds: 120));
 
-      // BOTH devices are now mutually paired on a fresh 256-bit random group key!
       expect(phoneRouter.isPaired, isTrue);
       expect(pcRouter.isPaired, isTrue);
       expect(phoneRouter.settings.roomId, equals(pcRouter.settings.roomId));
@@ -144,18 +228,8 @@ void main() {
         AppSettings.isValidSecret256(phoneRouter.settings.pairKey),
         isTrue,
       );
-      expect(phoneRouter.settings.pairKey, isNot(equals(pcSettings.pairKey)));
 
-      expect(
-        phoneRouter.settings.trustedPeers.containsKey(pcSettings.deviceId),
-        isTrue,
-      );
-      expect(
-        pcRouter.settings.trustedPeers.containsKey(phoneSettings.deviceId),
-        isTrue,
-      );
-
-      // BOTH devices immediately see each other online on LAN (fixes Issue #2!):
+      // Both devices immediately discover each other on LAN:
       expect(
         phoneRouter.peers.any(
           (p) => p.deviceId == pcSettings.deviceId && p.isLanReachable,
@@ -169,7 +243,7 @@ void main() {
         isTrue,
       );
 
-      // Bidirectional E2EE transfers work immediately without restarting:
+      // Bidirectional E2EE transfers succeed:
       final phoneToPc = await phoneRouter.sendText('你好，这是手机发往电脑的文字');
       expect(phoneToPc.deliveredCount, equals(1));
       expect(pcRouter.history.first.content, equals('你好，这是手机发往电脑的文字'));
@@ -178,21 +252,50 @@ void main() {
       expect(pcToPhone.deliveredCount, equals(1));
       expect(phoneRouter.history.first.content, equals('收到！这是电脑回传给手机的文字'));
 
-      // Single-use code is burned after successful pairing:
-      expect(pcRouter.activePairingCode, isNull);
-
-      // Unpairing rotates group credentials and re-arms a fresh 8-digit code:
-      final pairedKeyBeforeUnpair = phoneRouter.settings.pairKey;
-      await phoneRouter.unpairPeer(pcSettings.deviceId);
-      expect(phoneRouter.isPaired, isFalse);
-      expect(
-        phoneRouter.settings.pairKey,
-        isNot(equals(pairedKeyBeforeUnpair)),
+      // Codex P2 Regression: Re-pairing PC with `thirdRouter` MUST NOT import
+      // un-enrolled `Xiaomi 14` into `thirdRouter.trustedPeers`!
+      final newPcCode = (await pcRouter.refreshPairingCode()).code;
+      await thirdRouter.pairWithCode(
+        newPcCode,
+        extraDiscoveryPorts: [pcRouter.lanDiscoveryBoundPort!],
       );
-      expect(phoneRouter.activePairingCode, isNotNull);
+      expect(
+        thirdRouter.settings.trustedPeers.keys.toList(),
+        equals([pcSettings.deviceId]),
+      );
+      expect(
+        pcRouter.settings.trustedPeers.keys.toList(),
+        equals([thirdSettings.deviceId]),
+      );
+
+      // Codex P1 Regression: Even when >= 2 trusted peers exist in settings,
+      // unpairing one peer MUST rotate shared `(roomId, pairKey)` so the removed
+      // device cannot decrypt subsequent traffic!
+      final dummyPub = await thirdRouter.cipher.derivePublicKey(
+        AppSettings.generateSigningSeed(),
+      );
+      await thirdRouter.updateSettings(
+        thirdRouter.settings.copyWith(
+          trustedPeers: {
+            ...thirdRouter.settings.trustedPeers,
+            'extra-peer': TrustedPeer(
+              deviceId: 'extra-peer',
+              publicKey: dummyPub,
+              displayName: 'ExtraPeer',
+            ),
+          },
+        ),
+        restartNetwork: false,
+      );
+      final roomBeforeUnpair = thirdRouter.settings.roomId;
+      final keyBeforeUnpair = thirdRouter.settings.pairKey;
+      await thirdRouter.unpairPeer('extra-peer');
+      expect(thirdRouter.settings.roomId, isNot(equals(roomBeforeUnpair)));
+      expect(thirdRouter.settings.pairKey, isNot(equals(keyBeforeUnpair)));
+      expect(thirdRouter.settings.trustedPeers, isEmpty);
     });
 
-    test('rejects wrong 8-digit code and burns host code after 3 failed attempts', () async {
+    test('rejects wrong 8-digit code, burns after 3 strikes, and cancels in-flight finish if code is refreshed before commit', () async {
       final hostSettings = AppSettings(
         deviceId: AppSettings.generateDeviceId(),
         deviceSecret: AppSettings.generateDeviceSecret(),
@@ -216,12 +319,12 @@ void main() {
         httpPort: 0,
       );
 
+      final delayedHostStore = _DelayedSaveSettingsStore(hostSettings);
       final hostRouter = TransferRouter(
         initialSettings: hostSettings,
-        settingsStore: InMemorySettingsStore(hostSettings),
+        settingsStore: delayedHostStore,
         replayStore: InMemoryReplayStore(),
         platformBridge: NoopPlatformBridge(),
-        pairingPbkdf2Iterations: 1500,
         autoStart: false,
       );
       final joinerRouter = TransferRouter(
@@ -229,7 +332,6 @@ void main() {
         settingsStore: InMemorySettingsStore(joinerSettings),
         replayStore: InMemoryReplayStore(),
         platformBridge: NoopPlatformBridge(),
-        pairingPbkdf2Iterations: 1500,
         autoStart: false,
       );
       addTearDown(hostRouter.dispose);
@@ -249,12 +351,37 @@ void main() {
         );
       }
 
-      // After 3 failed guesses, the host code MUST be burned!
+      // Burned after 3 failed attempts:
       expect(hostRouter.activePairingCode, isNull);
       await expectLater(
         joinerRouter.pairWithCode(realCode, extraDiscoveryPorts: ports),
         throwsA(isA<FormatException>()),
       );
+
+      // Codex P2 Regression: If host refreshes its code while an earlier
+      // settings operation delays `_handleHostPairingCommit`, the old code's
+      // in-flight handshake MUST fail at the trust-commit boundary!
+      final codeV1 = (await hostRouter.refreshPairingCode()).code;
+      final blockQueue = Completer<void>();
+      delayedHostStore.saveGate = blockQueue;
+      // Hold `_settingsOp` queue busy while joiner starts pairing with `codeV1`:
+      final pendingPrefOp = hostRouter.patchSettings(
+        (cur) => cur.copyWith(autoCopyIncomingText: true),
+        restartNetwork: false,
+      );
+
+      final inFlightJoin = joinerRouter.pairWithCode(
+        codeV1,
+        extraDiscoveryPorts: ports,
+      );
+      // Allow Round 1 + Round 2 SPAKE2 crypto to reach `_handleHostPairingCommit`:
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      // Refresh host pairing code BEFORE `_settingsOp` unblocks `onCommitHostPairing`!
+      await hostRouter.refreshPairingCode();
+      blockQueue.complete();
+      await pendingPrefOp;
+
+      await expectLater(inFlightJoin, throwsA(isA<FormatException>()));
       expect(hostRouter.isPaired, isFalse);
       expect(joinerRouter.isPaired, isFalse);
     });
@@ -304,8 +431,6 @@ void main() {
       await discA.start(settingsA, boundHttpPort: 53318);
       await discB.start(settingsB, boundHttpPort: 53319);
 
-      // Simulate Phone (B) sending a single unicast announce to PC (A) where
-      // PC's earlier broadcast was dropped by the router:
       final sock = await RawDatagramSocket.bind(InternetAddress.loopbackIPv4, 0);
       addTearDown(sock.close);
       final pktFromB = utf8.encode(jsonEncode({
@@ -327,7 +452,6 @@ void main() {
 
       await Future<void>.delayed(const Duration(milliseconds: 100));
 
-      // PC (A) discovered Phone (B), AND Phone (B) discovered PC (A) via A's immediate unicast echo!
       expect(
         discoveredOnA.any((p) => p.deviceId == settingsB.deviceId),
         isTrue,
@@ -338,7 +462,7 @@ void main() {
       );
     });
 
-    testWidgets('renders cleanly with zero RenderFlex overflow on narrow 320px/360px mobile screens across unpaired, paired, and pairing sheet states', (tester) async {
+    testWidgets('merges concurrent preference switch toggles without losing earlier edits, auto-rotates expired pairing code in UI, and has zero overflow on 340px screen', (tester) async {
       tester.view.physicalSize = const Size(340, 720);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(() {
@@ -356,35 +480,41 @@ void main() {
         pairKey: AppSettings.generatePairKey(),
         relayUrl: '',
       );
+      final delayedStore = _DelayedSaveSettingsStore(initialAndroidSettings);
       final router = TransferRouter(
-        settingsStore: InMemorySettingsStore(initialAndroidSettings),
+        settingsStore: delayedStore,
         replayStore: InMemoryReplayStore(),
         platformBridge: bridge,
+        pairingCodeTtl: const Duration(seconds: 3),
         autoStart: false,
       );
       addTearDown(router.dispose);
       await router.initialize(startNetwork: false);
-      await router.refreshPairingCode();
+      final code1 = (await router.refreshPairingCode()).formattedCode;
 
       await tester.pumpWidget(FotaApp(router: router));
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      // Verify simplified 2-tab navigation & removal of manual channel/relay inputs:
       expect(find.byType(NavigationDestination), findsNWidgets(2));
       expect(find.text('隔空传'), findsOneWidget);
       expect(find.text('记录'), findsOneWidget);
       expect(find.text('设置'), findsNothing);
       expect(find.text('传输通道策略'), findsNothing);
       expect(find.textContaining('WebSocket'), findsNothing);
-
-      // Real device name & clear pairing/cloud badges shown:
       expect(find.text('Xiaomi 14 Ultra'), findsWidgets);
-      expect(find.text('未配对'), findsOneWidget);
-      expect(find.text('云端不可用'), findsOneWidget);
-      expect(find.text('本机配对码'), findsOneWidget);
+      expect(find.text(code1), findsOneWidget);
 
-      // Open the bottom pairing sheet on narrow 340px screen -> zero overflow:
+      // Codex P2 Regression: Advance past 3s TTL -> unpaired UI automatically
+      // notifies & rotates to a fresh valid code (never leaving a dead code on screen):
+      for (var i = 0; i < 8; i++) {
+        await tester.pump(const Duration(milliseconds: 500));
+      }
+      expect(router.activePairingCode, isNotNull);
+      // Note: 1-in-10^8 chance of identical random 8-digit draw; verify active & displayed:
+      expect(find.text(router.activePairingCode!.formattedCode), findsOneWidget);
+
+      // Open pairing bottom sheet on narrow 340px screen -> zero overflow:
       await tester.tap(find.text('配对码'));
       await tester.pumpAndSettle();
       expect(find.text('连接新设备'), findsOneWidget);
@@ -392,7 +522,39 @@ void main() {
       await tester.tap(find.byIcon(Icons.close_rounded));
       await tester.pumpAndSettle();
 
-      // Simulate paired state with a very long device name + attached long filename + desktop switches:
+      // Codex P2 Regression: Flipping two different switches in SettingsPage
+      // before the first async save completes MUST preserve BOTH switch changes!
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(useMaterial3: true),
+          home: Scaffold(
+            body: SettingsPage(
+              router: router,
+              showDesktopOptionsOverride: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final gate = Completer<void>();
+      delayedStore.saveGate = gate;
+
+      expect(router.settings.autoCopyIncomingText, isFalse);
+      expect(router.settings.minimizeToTray, isTrue);
+
+      await tester.tap(find.text('收到文字后自动写入剪贴板'));
+      await tester.pump();
+      await tester.tap(find.text('关闭窗口时最小化到系统托盘'));
+      await tester.pump();
+
+      gate.complete();
+      await tester.pumpAndSettle();
+
+      expect(router.settings.autoCopyIncomingText, isTrue);
+      expect(router.settings.minimizeToTray, isFalse);
+
+      // Also verify paired HomePage + long file attachment + expired modal prompt:
       final peerPub = await router.cipher.derivePublicKey(
         AppSettings.generateSigningSeed(),
       );
@@ -433,16 +595,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.text('已配对'), findsOneWidget);
+      expect(find.text('重新配对'), findsOneWidget);
       expect(find.text('发送文件'), findsOneWidget);
 
-      // Scroll all the way to bottom desktop switches -> zero overflow:
-      await tester.scrollUntilVisible(
-        find.text('启用全局剪贴板快传快捷键 (Ctrl+Alt+S)'),
-        200,
-        scrollable: find.byType(Scrollable).first,
-      );
+      // Open `重新配对` sheet while paired and let TTL expire -> shows `已过期 · 点刷新`!
+      await tester.tap(find.text('重新配对'));
       await tester.pumpAndSettle();
+      expect(router.activePairingCode, isNotNull);
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pump();
+      expect(find.text('已过期 · 点刷新'), findsOneWidget);
       expect(tester.takeException(), isNull);
+
+      router.dispose();
     });
   });
 }

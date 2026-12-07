@@ -35,7 +35,7 @@ class TransferRouter extends ChangeNotifier {
     int cloudMaxSendAttempts = ProtocolConstants.cloudMaxSendAttempts,
     Duration lanRequestTimeout = ProtocolConstants.lanRequestTimeout,
     Duration lanFileChunkTimeout = ProtocolConstants.lanFileChunkTimeout,
-    int pairingPbkdf2Iterations = 60000,
+    Duration pairingCodeTtl = ProtocolConstants.pairingCodeTtl,
     bool autoStart = true,
   })  : _settingsStore = settingsStore ?? SecureSettingsStore(),
         _replayStore = replayStore ?? PrefsReplayStore(),
@@ -81,7 +81,9 @@ class TransferRouter extends ChangeNotifier {
     );
     _quickPairing = QuickPairingService(
       cipher: _cipher,
-      pbkdf2Iterations: pairingPbkdf2Iterations,
+      codeTtl: pairingCodeTtl,
+      shouldAutoRefreshOnExpiry: () =>
+          !_disposed && _storageError == null && _settings.trustedPeers.isEmpty,
       onSessionChanged: () {
         if (!_disposed) {
           notifyListeners();
@@ -501,6 +503,18 @@ class TransferRouter extends ChangeNotifier {
   }) =>
       _runSettingsOp(() => _updateSettingsUnlocked(updated, restartNetwork));
 
+  /// Atomically computes and saves a delta against the latest committed
+  /// [settings] inside the serialized settings queue, preventing lost updates
+  /// when multiple UI preference toggles are flipped in rapid succession.
+  Future<void> patchSettings(
+    AppSettings Function(AppSettings current) updater, {
+    bool restartNetwork = true,
+  }) =>
+      _runSettingsOp(() async {
+        final updated = updater(_settings);
+        await _updateSettingsUnlocked(updated, restartNetwork);
+      });
+
   Future<void> _updateSettingsUnlocked(
     AppSettings updated,
     bool restartNetwork,
@@ -602,7 +616,7 @@ class TransferRouter extends ChangeNotifier {
   }
 
   /// Connects to a peer displaying [rawCode] (8 digits) and completes mutual
-  /// bidirectional pairing in a single step.
+  /// bidirectional SPAKE2 + Ed25519 pairing in a single step.
   Future<TrustedPeer> pairWithCode(
     String rawCode, {
     Iterable<int>? extraDiscoveryPorts,
@@ -633,11 +647,8 @@ class TransferRouter extends ChangeNotifier {
       if (_storageError != null) {
         throw _storageError!;
       }
-      final sameExistingGroup = outcome.roomId == _settings.roomId &&
-          outcome.pairKey == _settings.pairKey;
+      // Enroll ONLY the mutually authenticated host peer on the fresh 256-bit pairKey:
       final updatedPeers = <String, TrustedPeer>{
-        if (sameExistingGroup) ..._settings.trustedPeers,
-        for (final gp in outcome.groupPeers) gp.deviceId: gp,
         outcome.hostPeer.deviceId: outcome.hostPeer,
       };
       final updated = _settings.copyWith(
@@ -650,6 +661,7 @@ class TransferRouter extends ChangeNotifier {
         trustedPeers: Map.unmodifiable(updatedPeers),
       );
 
+      _lanDiscovery.clearAddressHints();
       _lanDiscovery.registerPeerAddressHint(outcome.hostAddress);
       _quickPairing.clearSession();
       await _updateSettingsUnlocked(updated, true);
@@ -671,14 +683,21 @@ class TransferRouter extends ChangeNotifier {
 
   Future<void> _handleHostPairingCommit(HostPairingCommit commit) {
     return _runSettingsOp(() async {
+      if (_disposed) {
+        throw StateError('Router disposed');
+      }
       if (_storageError != null) {
         throw _storageError!;
       }
+      final currentSession = _quickPairing.activeSession;
+      if (currentSession == null ||
+          currentSession.sessionId != commit.sessionId ||
+          !currentSession.isValidAt(DateTime.now())) {
+        throw StateError('Active pairing session was refreshed or expired');
+      }
+
       final prev = _settings;
-      final sameGroup =
-          commit.roomId == prev.roomId && commit.pairKey == prev.pairKey;
       final updatedPeers = <String, TrustedPeer>{
-        if (sameGroup) ...prev.trustedPeers,
         commit.joinerPeer.deviceId: commit.joinerPeer,
       };
       final updated = prev.copyWith(
@@ -690,19 +709,13 @@ class TransferRouter extends ChangeNotifier {
 
       await _settingsStore.save(updated);
 
-      final pairingChanged =
-          prev.roomId != updated.roomId || prev.pairKey != updated.pairKey;
       _settings = updated;
-      if (pairingChanged) {
-        _pairingGeneration++;
-        _peers.clear();
-        _lanTransfer.abortActiveOutboundTransfers();
-        _cloudRelay.abortActiveOutboundTransfers();
-        await _inboundFileCoordinator.abortAllSessions();
-      } else {
-        _lanTransfer.abortActiveOutboundTransfers();
-        _cloudRelay.abortActiveOutboundTransfers();
-      }
+      _pairingGeneration++;
+      _peers.clear();
+      _lanDiscovery.clearAddressHints();
+      _lanTransfer.abortActiveOutboundTransfers();
+      _cloudRelay.abortActiveOutboundTransfers();
+      await _inboundFileCoordinator.abortAllSessions();
 
       // Update HTTP server settings in place so the open `/api/v1/pair/finish`
       // response flushes cleanly without closing the listening socket.
@@ -730,24 +743,22 @@ class TransferRouter extends ChangeNotifier {
     });
   }
 
-  /// Removes a paired device; if no paired devices remain, rotates the group key
-  /// and prepares a fresh 8-digit pairing code.
+  /// Revokes pairing and unconditionally rotates the shared `(roomId, pairKey)`
+  /// encryption credentials so any removed peer cannot decrypt future transfers.
   Future<void> unpairPeer(String deviceId) => _runSettingsOp(() async {
         if (_storageError != null) {
           throw _storageError!;
         }
-        final nextPeers = Map<String, TrustedPeer>.of(_settings.trustedPeers)
-          ..remove(deviceId);
-        _peers.remove(deviceId);
-        final allRemoved = nextPeers.isEmpty;
-        if (allRemoved) {
-          _lanDiscovery.clearAddressHints();
+        if (!_settings.trustedPeers.containsKey(deviceId) &&
+            _settings.trustedPeers.isEmpty) {
+          return;
         }
+        _peers.clear();
+        _lanDiscovery.clearAddressHints();
         final updated = _settings.copyWith(
-          roomId: allRemoved ? AppSettings.generateRoomId() : _settings.roomId,
-          pairKey:
-              allRemoved ? AppSettings.generatePairKey() : _settings.pairKey,
-          trustedPeers: Map.unmodifiable(nextPeers),
+          roomId: AppSettings.generateRoomId(),
+          pairKey: AppSettings.generatePairKey(),
+          trustedPeers: const <String, TrustedPeer>{},
         );
         await _updateSettingsUnlocked(updated, true);
       });
@@ -1383,8 +1394,10 @@ class TransferRouter extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     _pairingGeneration++;
+    _quickPairing.dispose();
     unawaited(_sharedTextSub?.cancel());
     unawaited(_sharedFileSub?.cancel());
     unawaited(_quickSendHotkeySub?.cancel());

@@ -21,9 +21,12 @@ class PreferencesSection extends StatelessWidget {
   final TransferRouter router;
   final bool? showDesktopOptionsOverride;
 
-  Future<void> _applyUpdate(BuildContext context, AppSettings updated) async {
+  Future<void> _applyPatch(
+    BuildContext context,
+    AppSettings Function(AppSettings current) updater,
+  ) async {
     try {
-      await router.updateSettings(updated);
+      await router.patchSettings(updater);
     } on SettingsStorageException catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
@@ -84,7 +87,10 @@ class PreferencesSection extends StatelessWidget {
       return;
     }
     if (newName == router.settings.deviceName) return;
-    await _applyUpdate(context, router.settings.copyWith(deviceName: newName));
+    await _applyPatch(
+      context,
+      (current) => current.copyWith(deviceName: newName),
+    );
   }
 
   @override
@@ -182,9 +188,10 @@ class PreferencesSection extends StatelessWidget {
                     value: s.autoCopyIncomingText,
                     onChanged: hasStorageErr
                         ? null
-                        : (v) => _applyUpdate(
+                        : (v) => _applyPatch(
                               context,
-                              s.copyWith(autoCopyIncomingText: v),
+                              (current) =>
+                                  current.copyWith(autoCopyIncomingText: v),
                             ),
                   ),
                   if (showDesktop) ...[
@@ -203,9 +210,9 @@ class PreferencesSection extends StatelessWidget {
                       value: s.minimizeToTray,
                       onChanged: hasStorageErr
                           ? null
-                          : (v) => _applyUpdate(
+                          : (v) => _applyPatch(
                                 context,
-                                s.copyWith(minimizeToTray: v),
+                                (current) => current.copyWith(minimizeToTray: v),
                               ),
                     ),
                     const Divider(height: 1, color: FotaPalette.borderSubtle),
@@ -223,9 +230,10 @@ class PreferencesSection extends StatelessWidget {
                       value: s.enableGlobalHotkey,
                       onChanged: hasStorageErr
                           ? null
-                          : (v) => _applyUpdate(
+                          : (v) => _applyPatch(
                                 context,
-                                s.copyWith(enableGlobalHotkey: v),
+                                (current) =>
+                                    current.copyWith(enableGlobalHotkey: v),
                               ),
                     ),
                   ],
