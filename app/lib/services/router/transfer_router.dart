@@ -53,9 +53,12 @@ class TransferRouter extends ChangeNotifier {
                 : InMemoryClipboardSyncStore()),
         _clipboardReader = clipboardReader ?? _readSystemClipboardText,
         _clipboardWriter = clipboardWriter ?? _writeSystemClipboardText,
-        _primeClipboardOnStart =
-            primeClipboardOnStart ??
-                (PlatformAdapter.currentPlatform == DevicePlatform.windows),
+        _primeClipboardOnStart = primeClipboardOnStart ??
+            (PlatformAdapter.currentPlatform == DevicePlatform.windows &&
+                (clipboardReader != null ||
+                    (!Platform.environment.containsKey('FLUTTER_TEST') &&
+                        platformBridge == null &&
+                        settingsStore == null))),
         _replayStore = replayStore ?? PrefsReplayStore(),
         _ownsPlatformBridge = platformBridge == null,
         _platformBridge = platformBridge ?? MethodChannelPlatformBridge(),
@@ -154,7 +157,9 @@ class TransferRouter extends ChangeNotifier {
           _settings.routePreference != TransferRoutePreference.lanOnly,
     );
 
-    if (_hasExplicitSettings && !_settingsReady.isCompleted) {
+    if (_hasExplicitSettings &&
+        !_primeClipboardOnStart &&
+        !_settingsReady.isCompleted) {
       _settingsReady.complete();
     }
     if (autoStart) {
@@ -493,9 +498,10 @@ class TransferRouter extends ChangeNotifier {
   }
 
   Future<void> _syncClipboardIfChanged() async {
+    if (_disposed) return;
+    await _settingsReady.future;
     if (_disposed ||
         _storageError != null ||
-        !_settingsReady.isCompleted ||
         !_settings.clipboardSync ||
         _settings.trustedPeers.isEmpty) {
       return;
@@ -505,7 +511,10 @@ class TransferRouter extends ChangeNotifier {
     if (text.length > ProtocolConstants.maxSharedTextChars) return;
     await _ensureClipboardDigestLoaded();
     final digest = await _clipboardDigestOf(text);
-    if (digest == _lastClipboardDigest) return;
+    if (digest == _lastClipboardDigest) {
+      _clipboardRetryGen = null;
+      return;
+    }
     final gen = _pairingGeneration;
     if (!_hasReachableTrustedPeer) {
       await _reviveTrustedPeersViaProbe();
@@ -518,6 +527,7 @@ class TransferRouter extends ChangeNotifier {
     final result = await sendText(text);
     if (_disposed) return;
     if (result.deliveredCount > 0) {
+      _clipboardRetryGen = null;
       // Commit the synced digest only after a confirmed delivery so transient
       // failures never suppress later automatic retries of the same text.
       await _rememberClipboardDigest(text);
@@ -687,10 +697,10 @@ class TransferRouter extends ChangeNotifier {
             // Keep healed in-memory settings even if preference write is transient.
           }
         }
-        if (!_settingsReady.isCompleted) _settingsReady.complete();
         if (_primeClipboardOnStart) {
           await _primeClipboardBaseline();
         }
+        if (!_settingsReady.isCompleted) _settingsReady.complete();
         notifyListeners();
 
         await _platformBridge.configureDesktopIntegration(

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -13,6 +14,27 @@ import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
 import 'package:fota_app/services/lan_transfer/lan_transfer_service.dart';
 import 'package:fota_app/services/router/inbound_guard.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
+
+class _DelayedLoadSettingsStore implements SettingsStore {
+  _DelayedLoadSettingsStore(this._stored, this.loadGate);
+
+  AppSettings _stored;
+  final Completer<void> loadGate;
+
+  @override
+  Future<AppSettings> loadOrCreate() async {
+    await loadGate.future;
+    return _stored;
+  }
+
+  @override
+  Future<void> save(AppSettings settings) async {
+    _stored = settings;
+  }
+
+  @override
+  Future<AppSettings> resetCredentials() async => _stored;
+}
 
 AppSettings _settings(String name) => AppSettings(
       deviceId: AppSettings.generateDeviceId(),
@@ -523,6 +545,102 @@ void main() {
       expect(failed, isFalse);
       final reason = sender.takeFailureReason('tx-p4-reject-2');
       expect(reason, contains('receiver storage error'));
+    });
+
+    test('early cold-start focus event before settings finish loading is '
+        'deferred (not dropped) on Android and still respects primed baseline '
+        'on desktop', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_p4_cold_');
+      addTearDown(() => tempDir.delete(recursive: true));
+      final pair = await _createPairedRouters(tempDir);
+      final phoneSaved = pair.phone.settings;
+      pair.phone.dispose();
+      addTearDown(pair.pc.dispose);
+
+      // 1. Android cold start: onWindowFocused fires BEFORE loadOrCreate() finishes.
+      final loadGate = Completer<void>();
+      final coldBridge = NoopPlatformBridge(
+        defaultReceiveDirectory: '${tempDir.path}/cold_phone_rx',
+      );
+      String? coldClip = '冷启动前刚复制的文字';
+      final coldPhone = TransferRouter(
+        settingsStore: _DelayedLoadSettingsStore(phoneSaved, loadGate),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: coldBridge,
+        clipboardSyncStore: InMemoryClipboardSyncStore(),
+        clipboardReader: () async => coldClip,
+        clipboardWriter: (_) async {},
+        primeClipboardOnStart: false,
+        autoStart: false,
+      );
+      addTearDown(coldPhone.dispose);
+
+      final initFuture = coldPhone.initialize();
+      // Window focus arrives while loadOrCreate() is still pending:
+      coldBridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      expect(
+        pair.pc.history.any((r) => r.content == '冷启动前刚复制的文字'),
+        isFalse,
+      );
+
+      // Unblock settings load; peer discovery then triggers delivery without
+      // needing a second window-focus event:
+      loadGate.complete();
+      await initFuture;
+      coldPhone.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: pair.pc.settings.deviceId,
+          deviceName: pair.pc.settings.deviceName,
+          platform: DevicePlatform.windows,
+          lanAddress: '127.0.0.1',
+          lanPort: pair.pc.lanBoundPort,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      await _waitUntil(
+        () => pair.pc.history.any((r) => r.content == '冷启动前刚复制的文字'),
+      );
+
+      // 2. Desktop cold start with primeClipboardOnStart: true: an early
+      //    clipboard event queued before initialize() primes the baseline must
+      //    NOT send pre-existing clipboard text.
+      final desktopGate = Completer<void>();
+      final desktopBridge = NoopPlatformBridge(
+        defaultReceiveDirectory: '${tempDir.path}/cold_desk_rx',
+      );
+      const preExisting = '桌面启动前已有的剪贴板内容';
+      final coldDesktop = TransferRouter(
+        settingsStore: _DelayedLoadSettingsStore(phoneSaved, desktopGate),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: desktopBridge,
+        clipboardSyncStore: InMemoryClipboardSyncStore(),
+        clipboardReader: () async => preExisting,
+        clipboardWriter: (_) async {},
+        primeClipboardOnStart: true,
+        autoStart: false,
+      );
+      addTearDown(coldDesktop.dispose);
+      final deskInit = coldDesktop.initialize(startNetwork: false);
+      desktopBridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      desktopGate.complete();
+      await deskInit;
+      coldDesktop.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: pair.pc.settings.deviceId,
+          deviceName: pair.pc.settings.deviceName,
+          platform: DevicePlatform.windows,
+          lanAddress: '127.0.0.1',
+          lanPort: pair.pc.lanBoundPort,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(
+        pair.pc.history.any((r) => r.content == preExisting),
+        isFalse,
+      );
     });
   });
 }
