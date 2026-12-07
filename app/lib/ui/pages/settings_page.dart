@@ -178,20 +178,28 @@ class PreferencesSection extends StatelessWidget {
                     contentPadding: EdgeInsets.zero,
                     dense: true,
                     title: const Text(
-                      '收到文字后自动写入剪贴板',
+                      '剪贴板自动同步',
                       style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w500,
                         color: FotaPalette.textPrimary,
                       ),
                     ),
-                    value: s.autoCopyIncomingText,
+                    subtitle: Text(
+                      showDesktop
+                          ? '复制文字后自动发送到已配对设备'
+                          : '复制后切回 FOTA 即自动发送（系统限制）',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: FotaPalette.textSecondary,
+                      ),
+                    ),
+                    value: s.clipboardSync,
                     onChanged: hasStorageErr
                         ? null
                         : (v) => _applyPatch(
                               context,
-                              (current) =>
-                                  current.copyWith(autoCopyIncomingText: v),
+                              (current) => current.copyWith(clipboardSync: v),
                             ),
                   ),
                   if (showDesktop) ...[

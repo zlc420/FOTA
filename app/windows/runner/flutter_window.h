@@ -15,6 +15,8 @@
 // - System tray icon (`Shell_NotifyIconW`) & minimize-to-tray on close
 // - Global clipboard quick-send hotkey (`Ctrl+Alt+S`)
 // - Native file picker (`GetOpenFileNameW`) & Downloads directory resolution
+// - Clipboard change notifications (`AddClipboardFormatListener`) and
+//   single-instance activation of the existing window
 class FlutterWindow : public Win32Window {
  public:
   explicit FlutterWindow(const flutter::DartProject& project);
@@ -47,6 +49,8 @@ class FlutterWindow : public Win32Window {
   std::shared_ptr<BridgeSharedState> bridge_state_;
 
   UINT taskbar_created_message_ = 0;
+  UINT activate_instance_message_ = 0;
+  bool clipboard_listener_added_ = false;
   bool tray_added_ = false;
   bool hotkey_registered_ = false;
   bool minimize_to_tray_ = true;

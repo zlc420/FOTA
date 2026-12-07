@@ -12,6 +12,7 @@ import '../models/models.dart';
 /// - Android `Intent.ACTION_SEND` (`text/*` & `content://` image/file streams) intake
 /// - Native file picker (`ACTION_OPEN_DOCUMENT` on Android, `GetOpenFileNameW` on Windows)
 /// - Windows desktop system tray (`Shell_NotifyIconW`), close-to-tray, and global hotkey (`Ctrl+Alt+S`)
+/// - Clipboard sync triggers (`WM_CLIPBOARDUPDATE` on Windows, window focus on Android)
 abstract class PlatformBridge {
   Future<String?> getNativeDeviceName();
   Future<void> acquireMulticastLock();
@@ -38,6 +39,11 @@ abstract class PlatformBridge {
   });
   Stream<void> get quickSendHotkeyStream;
   Stream<void> get trayQuickSendStream;
+
+  /// Fires when the local clipboard may contain newly copied text: on Windows
+  /// for every `WM_CLIPBOARDUPDATE`, on Android whenever FOTA's window gains
+  /// focus (Android 10+ forbids background clipboard reads).
+  Stream<void> get clipboardCheckStream;
 
   void dispose();
 }
@@ -148,6 +154,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       StreamController<void>.broadcast();
   final StreamController<void> _trayQuickSendController =
       StreamController<void>.broadcast();
+  final StreamController<void> _clipboardCheckController =
+      StreamController<void>.broadcast();
 
   bool _disposed = false;
   Future<String?>? _inFlightTextPoll;
@@ -165,6 +173,9 @@ class MethodChannelPlatformBridge implements PlatformBridge {
 
   @override
   Stream<void> get trayQuickSendStream => _trayQuickSendController.stream;
+
+  @override
+  Stream<void> get clipboardCheckStream => _clipboardCheckController.stream;
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (_disposed) return null;
@@ -188,6 +199,12 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       case 'onTrayQuickSend':
         if (!_trayQuickSendController.isClosed) {
           _trayQuickSendController.add(null);
+        }
+        break;
+      case 'onClipboardChanged':
+      case 'onWindowFocused':
+        if (!_clipboardCheckController.isClosed) {
+          _clipboardCheckController.add(null);
         }
         break;
     }
@@ -485,6 +502,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
     unawaited(_sharedFileController.close());
     unawaited(_quickSendHotkeyController.close());
     unawaited(_trayQuickSendController.close());
+    unawaited(_clipboardCheckController.close());
   }
 }
 
@@ -508,6 +526,8 @@ class NoopPlatformBridge implements PlatformBridge {
   final StreamController<void> _hotkeyController =
       StreamController<void>.broadcast();
   final StreamController<void> _trayQuickSendController =
+      StreamController<void>.broadcast();
+  final StreamController<void> _clipboardCheckController =
       StreamController<void>.broadcast();
 
   int multicastAcquireCount = 0;
@@ -544,6 +564,12 @@ class NoopPlatformBridge implements PlatformBridge {
   void triggerTrayQuickSendForTest() {
     if (!_trayQuickSendController.isClosed) {
       _trayQuickSendController.add(null);
+    }
+  }
+
+  void triggerClipboardCheckForTest() {
+    if (!_clipboardCheckController.isClosed) {
+      _clipboardCheckController.add(null);
     }
   }
 
@@ -664,10 +690,14 @@ class NoopPlatformBridge implements PlatformBridge {
   Stream<void> get trayQuickSendStream => _trayQuickSendController.stream;
 
   @override
+  Stream<void> get clipboardCheckStream => _clipboardCheckController.stream;
+
+  @override
   void dispose() {
     unawaited(_textController.close());
     unawaited(_fileController.close());
     unawaited(_hotkeyController.close());
     unawaited(_trayQuickSendController.close());
+    unawaited(_clipboardCheckController.close());
   }
 }

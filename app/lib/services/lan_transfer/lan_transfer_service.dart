@@ -20,6 +20,20 @@ class _PayloadTooLargeException implements Exception {
   const _PayloadTooLargeException();
 }
 
+/// Outcome of a single LAN file-chunk attempt.
+class _ChunkAttemptResult {
+  const _ChunkAttemptResult.ok()
+      : ok = true,
+        retryable = false,
+        reason = null;
+  const _ChunkAttemptResult.failed(this.reason, {required this.retryable})
+      : ok = false;
+
+  final bool ok;
+  final bool retryable;
+  final String? reason;
+}
+
 /// Local HTTP server and client for authenticated, size- and deadline-bounded LAN transfers.
 class LanTransferService {
   LanTransferService({
@@ -35,6 +49,9 @@ class LanTransferService {
     this.maxConcurrentRequests = ProtocolConstants.maxLanConcurrentRequests,
     this.requestTimeout = ProtocolConstants.lanRequestTimeout,
     this.fileChunkTimeout = ProtocolConstants.lanFileChunkTimeout,
+    this.maxFileChunkAttempts = ProtocolConstants.lanFileChunkMaxAttempts,
+    this.fileChunkRetryDelay = const Duration(milliseconds: 400),
+    this.onInboundFileRejected,
   });
 
   final PayloadCipher cipher;
@@ -50,6 +67,15 @@ class LanTransferService {
   final Duration requestTimeout;
   final Duration fileChunkTimeout;
 
+  /// Attempts per file chunk (the receiver handles retried chunks
+  /// idempotently), so one dropped Wi-Fi frame no longer fails a whole file.
+  final int maxFileChunkAttempts;
+  final Duration fileChunkRetryDelay;
+
+  /// Notified with the receiver-side rejection reason of an inbound file chunk
+  /// so the receiving UI can show why a transfer failed.
+  final void Function(String reason)? onInboundFileRejected;
+
   HttpServer? _server;
   AppSettings? _settings;
   int? _configuredPort;
@@ -57,6 +83,19 @@ class LanTransferService {
   int _inFlightRequests = 0;
   bool _stopped = false;
   final Set<HttpClient> _activeOutboundClients = <HttpClient>{};
+  final Map<String, String> _lastFailureReasons = <String, String>{};
+
+  /// Returns (and forgets) the most recent diagnostic failure reason recorded
+  /// for an outbound [transferId], e.g. the receiver's rejection reason.
+  String? takeFailureReason(String transferId) =>
+      _lastFailureReasons.remove(transferId);
+
+  void _recordFailureReason(String transferId, String reason) {
+    _lastFailureReasons[transferId] = reason;
+    while (_lastFailureReasons.length > 64) {
+      _lastFailureReasons.remove(_lastFailureReasons.keys.first);
+    }
+  }
 
   bool get isRunning => _server != null;
   int? get boundPort => _server?.port;
@@ -266,7 +305,10 @@ class LanTransferService {
             request.response
               ..statusCode = HttpStatus.forbidden
               ..headers.contentType = ContentType.json
-              ..write(jsonEncode({'status': 'rejected'}));
+              ..write(jsonEncode({
+                'status': 'rejected',
+                if (decision.reason != null) 'reason': decision.reason,
+              }));
             await request.response.close();
             return;
         }
@@ -361,10 +403,12 @@ class LanTransferService {
             return;
 
           case InboundFileChunkStatus.rejected:
+            final reason = decision.reason ?? 'rejected';
+            onInboundFileRejected?.call(reason);
             request.response
               ..statusCode = HttpStatus.forbidden
               ..headers.contentType = ContentType.json
-              ..write(jsonEncode({'status': 'rejected'}));
+              ..write(jsonEncode({'status': 'rejected', 'reason': reason}));
             await request.response.close();
             return;
         }
@@ -454,11 +498,14 @@ class LanTransferService {
         ..headers.contentType = ContentType.json
         ..write(jsonEncode({'status': 'request_timeout'}));
       await request.response.close();
-    } catch (_) {
+    } catch (e) {
       request.response
         ..statusCode = HttpStatus.badRequest
         ..headers.contentType = ContentType.json
-        ..write(jsonEncode({'status': 'invalid_request'}));
+        ..write(jsonEncode({
+          'status': 'invalid_request',
+          'reason': e.runtimeType.toString(),
+        }));
       await request.response.close();
     } finally {
       _inFlightRequests--;
@@ -534,6 +581,51 @@ class LanTransferService {
     };
   }
 
+  /// Lightweight reachability probe of a previously seen peer address via the
+  /// unauthenticated `/api/v1/ping` endpoint. Only used to keep presence
+  /// accurate when UDP announcements are dropped; every actual transfer is
+  /// still end-to-end authenticated.
+  Future<bool> probePeer({
+    required String address,
+    required int port,
+    required String expectedDeviceId,
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    if (_stopped || port <= 0 || port > 65535) return false;
+    final client = HttpClient()..connectionTimeout = timeout;
+    _activeOutboundClients.add(client);
+    try {
+      return await () async {
+        final req = await client.getUrl(
+          Uri(scheme: 'http', host: address, port: port, path: '/api/v1/ping'),
+        );
+        req.followRedirects = false;
+        final resp = await req.close();
+        if (resp.statusCode != HttpStatus.ok) {
+          await resp.drain<void>();
+          return false;
+        }
+        final text = await _readBoundedBody(
+          resp,
+          contentLength: resp.contentLength,
+          maxBytes: maxAckBytes,
+          timeout: timeout,
+        );
+        final decoded = jsonDecode(text);
+        return decoded is Map<String, dynamic> &&
+            decoded['status'] == 'ok' &&
+            decoded['deviceId'] == expectedDeviceId &&
+            decoded['protocolVersion'] == ProtocolConstants.protocolVersion;
+      }()
+          .timeout(timeout);
+    } catch (_) {
+      return false;
+    } finally {
+      _activeOutboundClients.remove(client);
+      client.close(force: true);
+    }
+  }
+
   Future<bool> sendTextDirect({
     required AppSettings settings,
     required PeerDevice peer,
@@ -606,18 +698,64 @@ class LanTransferService {
         )) {
           return false;
         }
-        final chunkOk = await _executeBoundedFileChunkSend(
-          client: client,
-          settings: settings,
-          peer: peer,
-          trustedPeer: trustedPeer,
-          transferId: transferId,
-          preparedFile: preparedFile,
-          chunkIndex: chunkIndex,
-          clearBytes: clearBytes,
-          expectedGeneration: expectedGeneration,
-          shouldContinue: shouldContinue,
-        ).timeout(fileChunkTimeout);
+        // The final chunk also covers whole-file SHA-256 verification and the
+        // atomic publish on the receiver, so it gets a longer deadline.
+        final isFinalChunk = chunkIndex == preparedFile.totalChunks - 1;
+        final deadline = isFinalChunk ? fileChunkTimeout * 3 : fileChunkTimeout;
+        var chunkOk = false;
+        for (var attempt = 1; attempt <= maxFileChunkAttempts; attempt++) {
+          if (attempt > 1) {
+            await Future<void>.delayed(fileChunkRetryDelay * (attempt - 1));
+            if (!_isOutboundAllowed(
+              settings,
+              expectedGeneration: expectedGeneration,
+              shouldContinue: shouldContinue,
+            )) {
+              return false;
+            }
+          }
+          _ChunkAttemptResult result;
+          try {
+            result = await _executeBoundedFileChunkSend(
+              client: client,
+              settings: settings,
+              peer: peer,
+              trustedPeer: trustedPeer,
+              transferId: transferId,
+              preparedFile: preparedFile,
+              chunkIndex: chunkIndex,
+              clearBytes: clearBytes,
+              deadline: deadline,
+              expectedGeneration: expectedGeneration,
+              shouldContinue: shouldContinue,
+            ).timeout(deadline);
+          } on TimeoutException {
+            result = const _ChunkAttemptResult.failed(
+              'network timeout',
+              retryable: true,
+            );
+          } on CipherAuthenticationException {
+            result = const _ChunkAttemptResult.failed(
+              'invalid receiver acknowledgement',
+              retryable: false,
+            );
+          } catch (e) {
+            result = _ChunkAttemptResult.failed(
+              'network error (${e.runtimeType})',
+              retryable: true,
+            );
+          }
+          if (result.ok) {
+            chunkOk = true;
+            break;
+          }
+          _recordFailureReason(
+            transferId,
+            'chunk ${chunkIndex + 1}/${preparedFile.totalChunks}: '
+            '${result.reason ?? 'failed'}',
+          );
+          if (!result.retryable) break;
+        }
         if (!chunkOk ||
             !_isOutboundAllowed(
               settings,
@@ -628,6 +766,7 @@ class LanTransferService {
         }
         onProgress?.call(chunkIndex + 1, preparedFile.totalChunks);
       }
+      _lastFailureReasons.remove(transferId);
       return true;
     } catch (_) {
       return false;
@@ -637,7 +776,17 @@ class LanTransferService {
     }
   }
 
-  Future<bool> _executeBoundedFileChunkSend({
+  /// Receiver rejection reasons that indicate a transient condition worth
+  /// retrying (the receiver keeps chunk state idempotent across retries).
+  static bool _isRetryableRejection(String? reason) {
+    if (reason == null) return false;
+    return reason.startsWith('failed to publish') ||
+        reason.startsWith('receiver storage error') ||
+        reason.startsWith('too many concurrent') ||
+        reason.startsWith('file finalization error');
+  }
+
+  Future<_ChunkAttemptResult> _executeBoundedFileChunkSend({
     required HttpClient client,
     required AppSettings settings,
     required PeerDevice peer,
@@ -646,12 +795,13 @@ class LanTransferService {
     required PreparedOutboundFile preparedFile,
     required int chunkIndex,
     required List<int> clearBytes,
+    required Duration deadline,
     int? expectedGeneration,
     bool Function()? shouldContinue,
   }) async {
     final watch = Stopwatch()..start();
     Duration remaining() {
-      final left = fileChunkTimeout - watch.elapsed;
+      final left = deadline - watch.elapsed;
       if (left <= Duration.zero) {
         throw TimeoutException('LAN file chunk deadline exceeded');
       }
@@ -691,7 +841,7 @@ class LanTransferService {
       expectedGeneration: expectedGeneration,
       shouldContinue: shouldContinue,
     )) {
-      return false;
+      return const _ChunkAttemptResult.failed('cancelled', retryable: false);
     }
 
     final uri = Uri(
@@ -727,8 +877,14 @@ class LanTransferService {
 
     final resp = await req.close().timeout(remaining());
     if (resp.statusCode != HttpStatus.ok) {
-      await resp.drain<void>().timeout(remaining());
-      return false;
+      final reason = await _readErrorReason(resp, remaining());
+      final statusCode = resp.statusCode;
+      final retryable = statusCode != HttpStatus.forbidden ||
+          _isRetryableRejection(reason);
+      return _ChunkAttemptResult.failed(
+        'receiver HTTP $statusCode${reason != null ? ' $reason' : ''}',
+        retryable: retryable,
+      );
     }
 
     final respText = await _readBoundedBody(
@@ -739,7 +895,12 @@ class LanTransferService {
     ).timeout(remaining());
 
     final ack = jsonDecode(respText);
-    if (ack is! Map<String, dynamic>) return false;
+    if (ack is! Map<String, dynamic>) {
+      return const _ChunkAttemptResult.failed(
+        'malformed receiver acknowledgement',
+        retryable: true,
+      );
+    }
 
     final version = ack['protocolVersion'];
     final status = ack['status'];
@@ -766,14 +927,20 @@ class LanTransferService {
         ackAtMs is! int ||
         signature is! String ||
         signature.isEmpty) {
-      return false;
+      return const _ChunkAttemptResult.failed(
+        'unexpected receiver acknowledgement',
+        retryable: false,
+      );
     }
 
     final nowUtc = DateTime.now().toUtc();
     final ackTime = DateTime.fromMillisecondsSinceEpoch(ackAtMs, isUtc: true);
     if (nowUtc.difference(ackTime).abs() >
         ProtocolConstants.messageFreshnessWindow) {
-      return false;
+      return const _ChunkAttemptResult.failed(
+        'device clocks differ by more than 5 minutes',
+        retryable: false,
+      );
     }
 
     await cipher.verifyLanFileChunkAckSignature(
@@ -792,7 +959,37 @@ class LanTransferService {
         ackAtMs: ackAtMs,
       ),
     );
-    return true;
+    return const _ChunkAttemptResult.ok();
+  }
+
+  /// Best-effort read of the receiver's JSON `reason` from an error response.
+  Future<String?> _readErrorReason(
+    HttpClientResponse resp,
+    Duration timeout,
+  ) async {
+    try {
+      final text = await _readBoundedBody(
+        resp,
+        contentLength: resp.contentLength,
+        maxBytes: maxAckBytes,
+        timeout: timeout,
+      ).timeout(timeout);
+      final decoded = jsonDecode(text);
+      if (decoded is Map<String, dynamic>) {
+        final reason = decoded['reason'];
+        final status = decoded['status'];
+        final raw = reason is String
+            ? reason
+            : (status is String ? status : null);
+        if (raw == null) return null;
+        return raw.length > 160 ? raw.substring(0, 160) : raw;
+      }
+    } catch (_) {
+      try {
+        await resp.drain<void>().timeout(timeout);
+      } catch (_) {}
+    }
+    return null;
   }
 
   Future<bool> _executeBoundedSend({
@@ -869,7 +1066,11 @@ class LanTransferService {
 
     final resp = await req.close().timeout(remaining());
     if (resp.statusCode != HttpStatus.ok) {
-      await resp.drain<void>().timeout(remaining());
+      final reason = await _readErrorReason(resp, remaining());
+      _recordFailureReason(
+        transferId,
+        'receiver HTTP ${resp.statusCode}${reason != null ? ' $reason' : ''}',
+      );
       return false;
     }
 

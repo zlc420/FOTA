@@ -14,6 +14,30 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     CreateAndAttachConsole();
   }
 
+  // Single-instance guard: launching FOTA again (for example from the desktop
+  // shortcut while the first instance is hidden in the tray) must not start a
+  // second process that competes for the LAN HTTP/UDP ports and splits
+  // inbound transfers. Instead, ask the running instance to show its window.
+  HANDLE single_instance_mutex = ::CreateMutexW(
+      nullptr, TRUE, L"Local\\FOTA_ClipboardSync_SingleInstance_v1");
+  if (single_instance_mutex != nullptr &&
+      ::GetLastError() == ERROR_ALREADY_EXISTS) {
+    const UINT activate_message =
+        ::RegisterWindowMessageW(L"FOTA_ACTIVATE_EXISTING_INSTANCE_v1");
+    HWND existing =
+        ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"FOTA 隔空传送");
+    if (existing != nullptr && activate_message != 0) {
+      DWORD existing_pid = 0;
+      ::GetWindowThreadProcessId(existing, &existing_pid);
+      if (existing_pid != 0) {
+        ::AllowSetForegroundWindow(existing_pid);
+      }
+      ::PostMessageW(existing, activate_message, 0, 0);
+    }
+    ::CloseHandle(single_instance_mutex);
+    return EXIT_SUCCESS;
+  }
+
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -100,5 +124,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   ::CoUninitialize();
+  if (single_instance_mutex != nullptr) {
+    ::CloseHandle(single_instance_mutex);
+  }
   return EXIT_SUCCESS;
 }

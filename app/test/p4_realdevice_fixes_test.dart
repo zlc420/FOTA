@@ -1,0 +1,411 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fota_app/core/config/app_config.dart';
+import 'package:fota_app/core/crypto/payload_cipher.dart';
+import 'package:fota_app/core/models/models.dart';
+import 'package:fota_app/core/platform/platform_bridge.dart';
+import 'package:fota_app/core/storage/clipboard_sync_store.dart';
+import 'package:fota_app/core/storage/replay_store.dart';
+import 'package:fota_app/core/storage/settings_store.dart';
+import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
+import 'package:fota_app/services/lan_transfer/lan_transfer_service.dart';
+import 'package:fota_app/services/router/inbound_guard.dart';
+import 'package:fota_app/services/router/transfer_router.dart';
+
+AppSettings _settings(String name) => AppSettings(
+      deviceId: AppSettings.generateDeviceId(),
+      deviceSecret: AppSettings.generateDeviceSecret(),
+      deviceSigningSeed: AppSettings.generateSigningSeed(),
+      deviceName: name,
+      roomId: AppSettings.generateRoomId(),
+      pairKey: AppSettings.generatePairKey(),
+      relayUrl: '',
+      discoveryPort: 0,
+      httpPort: 0,
+    );
+
+class _Pair {
+  _Pair({
+    required this.phone,
+    required this.pc,
+    required this.phoneBridge,
+    required this.pcBridge,
+    required this.phoneClipboardWrites,
+    required this.pcClipboardWrites,
+  });
+
+  final TransferRouter phone;
+  final TransferRouter pc;
+  final NoopPlatformBridge phoneBridge;
+  final NoopPlatformBridge pcBridge;
+  final List<String> phoneClipboardWrites;
+  final List<String> pcClipboardWrites;
+  String? phoneClipboard;
+  String? pcClipboard;
+}
+
+Future<_Pair> _createPairedRouters(Directory tempDir) async {
+  final phoneSettings = _settings('Honor 7');
+  final pcSettings = _settings('DESKTOP-FH0ELJI');
+  final phoneBridge = NoopPlatformBridge(
+    defaultReceiveDirectory: '${tempDir.path}/phone_rx',
+  );
+  final pcBridge = NoopPlatformBridge(
+    defaultReceiveDirectory: '${tempDir.path}/pc_rx',
+  );
+  final phoneWrites = <String>[];
+  final pcWrites = <String>[];
+  late final _Pair pair;
+  final phone = TransferRouter(
+    initialSettings: phoneSettings,
+    settingsStore: InMemorySettingsStore(phoneSettings),
+    replayStore: InMemoryReplayStore(),
+    platformBridge: phoneBridge,
+    clipboardSyncStore: InMemoryClipboardSyncStore(),
+    clipboardReader: () async => pair.phoneClipboard,
+    clipboardWriter: (text) async {
+      phoneWrites.add(text);
+      pair.phoneClipboard = text;
+    },
+    primeClipboardOnStart: false,
+    sharedAutoSendPeerWait: const Duration(seconds: 3),
+    autoStart: false,
+  );
+  final pc = TransferRouter(
+    initialSettings: pcSettings,
+    settingsStore: InMemorySettingsStore(pcSettings),
+    replayStore: InMemoryReplayStore(),
+    platformBridge: pcBridge,
+    clipboardSyncStore: InMemoryClipboardSyncStore(),
+    clipboardReader: () async => pair.pcClipboard,
+    clipboardWriter: (text) async {
+      pcWrites.add(text);
+      pair.pcClipboard = text;
+    },
+    primeClipboardOnStart: false,
+    sharedAutoSendPeerWait: const Duration(seconds: 3),
+    autoStart: false,
+  );
+  pair = _Pair(
+    phone: phone,
+    pc: pc,
+    phoneBridge: phoneBridge,
+    pcBridge: pcBridge,
+    phoneClipboardWrites: phoneWrites,
+    pcClipboardWrites: pcWrites,
+  );
+  await phone.initialize();
+  await pc.initialize();
+  final code = pc.activePairingCode!.code;
+  await phone.pairWithCode(
+    code,
+    extraDiscoveryPorts: [pc.lanDiscoveryBoundPort!],
+  );
+  await Future<void>.delayed(const Duration(milliseconds: 150));
+  expect(phone.isPaired, isTrue);
+  expect(pc.isPaired, isTrue);
+  return pair;
+}
+
+Future<void> _waitUntil(
+  bool Function() condition, {
+  Duration timeout = const Duration(seconds: 8),
+}) async {
+  final deadline = DateTime.now().add(timeout);
+  while (!condition()) {
+    if (DateTime.now().isAfter(deadline)) {
+      fail('condition not met within $timeout');
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  HttpOverrides.global = null;
+
+  group('P4 real-device fixes', () {
+    test('paired share intake auto-sends files and text without a tap; '
+        'unpaired intake keeps the draft', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_p4_share_');
+      addTearDown(() => tempDir.delete(recursive: true));
+      final pair = await _createPairedRouters(tempDir);
+      addTearDown(pair.phone.dispose);
+      addTearDown(pair.pc.dispose);
+
+      final notices = <String>[];
+      final sub = pair.phone.notices.listen(notices.add);
+      addTearDown(sub.cancel);
+
+      // Shared photo (multi-chunk) from the gallery:
+      final photo = File('${tempDir.path}/IMG_2024.jpg');
+      final bytes = List<int>.generate(700 * 1024, (i) => (i * 31) & 0xff);
+      await photo.writeAsBytes(bytes);
+      pair.phoneBridge.pushSharedFileForTest(
+        SharedFileAttachment(
+          path: photo.path,
+          fileName: 'IMG_2024.jpg',
+          mimeType: 'image/jpeg',
+          sizeBytes: bytes.length,
+        ),
+      );
+
+      await _waitUntil(
+        () => pair.pc.history.any(
+          (r) => r.kind == TransferKind.file && r.fileName == 'IMG_2024.jpg',
+        ),
+        timeout: const Duration(seconds: 20),
+      );
+      await _waitUntil(() => !pair.phone.isAutoSending);
+      expect(pair.phone.pendingSharedFileDraft, isNull);
+      expect(notices.any((n) => n.startsWith('已自动发送')), isTrue);
+      final received = pair.pc.history.firstWhere(
+        (r) => r.fileName == 'IMG_2024.jpg',
+      );
+      expect(await File(received.savedPath!).readAsBytes(), equals(bytes));
+
+      // Shared text:
+      pair.phoneBridge.pushSharedTextForTest('分享过来的文字');
+      await _waitUntil(
+        () => pair.pc.history.any((r) => r.content == '分享过来的文字'),
+      );
+      await _waitUntil(() => !pair.phone.isAutoSending);
+      expect(pair.phone.pendingSharedDraft, isNull);
+
+      // An unpaired router keeps the draft for manual handling:
+      final loneBridge = NoopPlatformBridge(
+        defaultReceiveDirectory: '${tempDir.path}/lone_rx',
+      );
+      final loneSettings = _settings('Lonely');
+      final lone = TransferRouter(
+        initialSettings: loneSettings,
+        settingsStore: InMemorySettingsStore(loneSettings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: loneBridge,
+        clipboardSyncStore: InMemoryClipboardSyncStore(),
+        clipboardReader: () async => null,
+        clipboardWriter: (_) async {},
+        primeClipboardOnStart: false,
+        autoStart: false,
+      );
+      addTearDown(lone.dispose);
+      await lone.initialize(startNetwork: false);
+      loneBridge.pushSharedTextForTest('未配对时保留');
+      await _waitUntil(() => lone.pendingSharedDraft != null);
+      expect(lone.consumeSharedDraft(), equals('未配对时保留'));
+    });
+
+    test('clipboard auto-sync sends newly copied text once, never echoes '
+        'received text back, and primes a startup baseline', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_p4_clip_');
+      addTearDown(() => tempDir.delete(recursive: true));
+      final pair = await _createPairedRouters(tempDir);
+      addTearDown(pair.phone.dispose);
+      addTearDown(pair.pc.dispose);
+
+      // Copy on PC -> event-driven check sends it to the phone.
+      pair.pcClipboard = '电脑上复制的文字';
+      pair.pcBridge.triggerClipboardCheckForTest();
+      await _waitUntil(
+        () => pair.phone.history.any((r) => r.content == '电脑上复制的文字'),
+      );
+      // Phone writes the received text into its clipboard automatically.
+      await _waitUntil(
+        () => pair.phoneClipboardWrites.contains('电脑上复制的文字'),
+      );
+
+      // Same clipboard content again -> no duplicate send.
+      pair.pcBridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(
+        pair.phone.history.where((r) => r.content == '电脑上复制的文字').length,
+        equals(1),
+      );
+
+      // Phone regains focus with the received text on its clipboard -> it must
+      // NOT bounce the text back to the PC.
+      final pcHistoryBefore = pair.pc.history.length;
+      pair.phoneBridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(pair.pc.history.length, equals(pcHistoryBefore));
+
+      // A new copy on the phone is sent on the next focus check.
+      pair.phoneClipboard = '手机上复制的新文字';
+      pair.phoneBridge.triggerClipboardCheckForTest();
+      await _waitUntil(
+        () => pair.pc.history.any((r) => r.content == '手机上复制的新文字'),
+      );
+
+      // Disabled sync -> nothing is sent.
+      await pair.pc.updateSettings(
+        pair.pc.settings.copyWith(clipboardSync: false),
+        restartNetwork: false,
+      );
+      pair.pcClipboard = '关闭同步后复制';
+      pair.pcBridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      expect(
+        pair.phone.history.any((r) => r.content == '关闭同步后复制'),
+        isFalse,
+      );
+
+      // Desktop startup baseline: text already on the clipboard before launch
+      // is recorded as synced (never pushed), and a new copy made while no
+      // paired device is reachable is kept pending (digest untouched).
+      final baseSettings = pair.pc.settings.copyWith(clipboardSync: true);
+      String? clip = '启动前就在剪贴板里的文字';
+      final primedStore = InMemoryClipboardSyncStore();
+      final primed = TransferRouter(
+        initialSettings: baseSettings.copyWith(
+          deviceId: AppSettings.generateDeviceId(),
+        ),
+        settingsStore: InMemorySettingsStore(baseSettings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempDir.path}/primed_rx',
+        ),
+        clipboardSyncStore: primedStore,
+        clipboardReader: () async => clip,
+        clipboardWriter: (_) async {},
+        primeClipboardOnStart: true,
+        autoStart: false,
+      );
+      addTearDown(primed.dispose);
+      await primed.initialize(startNetwork: false);
+      final baseline = await primedStore.readDigest();
+      expect(baseline, isNotNull);
+      clip = '启动后新复制';
+      primed.requestClipboardSync();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+      expect(await primedStore.readDigest(), equals(baseline));
+    });
+
+    test('LAN file send retries a dropped chunk and surfaces the receiver '
+        'rejection reason', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_p4_retry_');
+      addTearDown(() => tempDir.delete(recursive: true));
+      final pair = await _createPairedRouters(tempDir);
+      final phoneSettings = pair.phone.settings;
+      final pcSettings = pair.pc.settings;
+      pair.phone.dispose();
+      pair.pc.dispose();
+
+      final cipher = AesGcmPayloadCipher();
+      final received = <TransferRecord>[];
+      final rejections = <String>[];
+      final receiver = LanTransferService(
+        cipher: cipher,
+        inboundGuard: InboundTransferGuard(
+          cipher: cipher,
+          replayStore: InMemoryReplayStore(),
+        ),
+        inboundFileCoordinator: InboundFileCoordinator(
+          cipher: cipher,
+          replayStore: InMemoryReplayStore(),
+          receiveDirectoryProvider: () async => '${tempDir.path}/rx',
+        ),
+        onIncomingTransfer: (r, _) => received.add(r),
+        onInboundFileRejected: rejections.add,
+      );
+      await receiver.start(pcSettings.copyWith(httpPort: 0));
+      addTearDown(receiver.stop);
+
+      // Flaky proxy: drops the 2nd file chunk once (simulating a lost Wi-Fi
+      // frame), forwards everything else to the real receiver.
+      var fileChunkRequests = 0;
+      var alwaysReject = false;
+      final proxy = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => proxy.close(force: true));
+      final forwardClient = HttpClient();
+      addTearDown(() => forwardClient.close(force: true));
+      proxy.listen((req) async {
+        final body = await req.fold<List<int>>(<int>[], (a, b) => a..addAll(b));
+        if (req.uri.path == '/api/v1/file-chunk') {
+          fileChunkRequests++;
+          if (alwaysReject) {
+            req.response
+              ..statusCode = HttpStatus.forbidden
+              ..headers.contentType = ContentType.json
+              ..write(jsonEncode({
+                'status': 'rejected',
+                'reason': 'receiver storage error (os error 32)',
+              }));
+            await req.response.close();
+            return;
+          }
+          if (fileChunkRequests == 2) {
+            req.response.statusCode = HttpStatus.serviceUnavailable;
+            await req.response.close();
+            return;
+          }
+        }
+        final out = await forwardClient.openUrl(
+          req.method,
+          Uri.parse('http://127.0.0.1:${receiver.boundPort}${req.uri}'),
+        );
+        out.headers.contentType = req.headers.contentType;
+        out.add(body);
+        final resp = await out.close();
+        req.response.statusCode = resp.statusCode;
+        req.response.headers.contentType = resp.headers.contentType;
+        await req.response.addStream(resp);
+        await req.response.close();
+      });
+
+      final sender = LanTransferService(
+        cipher: cipher,
+        inboundGuard: InboundTransferGuard(
+          cipher: cipher,
+          replayStore: InMemoryReplayStore(),
+        ),
+        onIncomingTransfer: (_, _) {},
+        fileChunkRetryDelay: const Duration(milliseconds: 20),
+      );
+      final peer = PeerDevice(
+        deviceId: pcSettings.deviceId,
+        deviceName: pcSettings.deviceName,
+        platform: DevicePlatform.windows,
+        lanAddress: '127.0.0.1',
+        lanPort: proxy.port,
+        lanLastSeen: DateTime.now(),
+      );
+
+      final file = File('${tempDir.path}/big.bin');
+      final bytes = List<int>.generate(600 * 1024, (i) => (i * 7) & 0xff);
+      await file.writeAsBytes(bytes);
+      final prepared = await PreparedOutboundFile.prepare(
+        file: file,
+        cipher: cipher,
+      );
+      expect(prepared.totalChunks, greaterThan(2));
+
+      final ok = await sender.sendFileDirect(
+        settings: phoneSettings,
+        peer: peer,
+        transferId: 'tx-p4-retry-1',
+        preparedFile: prepared,
+      );
+      expect(ok, isTrue);
+      expect(fileChunkRequests, equals(prepared.totalChunks + 1));
+      expect(received.single.fileName, equals('big.bin'));
+      expect(
+        await File(received.single.savedPath!).readAsBytes(),
+        equals(bytes),
+      );
+
+      // Persistent receiver-side failure: the reason reaches the sender.
+      alwaysReject = true;
+      final failed = await sender.sendFileDirect(
+        settings: phoneSettings,
+        peer: peer,
+        transferId: 'tx-p4-reject-2',
+        preparedFile: prepared,
+      );
+      expect(failed, isFalse);
+      final reason = sender.takeFailureReason('tx-p4-reject-2');
+      expect(reason, contains('receiver storage error'));
+    });
+  });
+}

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import 'services/router/transfer_router.dart';
@@ -19,6 +21,9 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
   late final TransferRouter _router;
   late final bool _ownsRouter;
   int _selectedIndex = 0;
+  final GlobalKey<ScaffoldMessengerState> _messengerKey =
+      GlobalKey<ScaffoldMessengerState>();
+  StreamSubscription<String>? _noticeSub;
 
   @override
   void initState() {
@@ -27,6 +32,21 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
     _ownsRouter = widget.router == null;
     _router = widget.router ?? TransferRouter();
     _router.addListener(_onRouterChanged);
+    _noticeSub = _router.notices.listen(_showNotice);
+  }
+
+  void _showNotice(String message) {
+    final messenger = _messengerKey.currentState;
+    if (messenger == null || !mounted) return;
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          behavior: SnackBarBehavior.floating,
+          duration: const Duration(seconds: 3),
+        ),
+      );
   }
 
   void _onRouterChanged() {
@@ -50,6 +70,7 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _router.removeListener(_onRouterChanged);
+    _noticeSub?.cancel();
     if (_ownsRouter) {
       _router.dispose();
     }
@@ -61,6 +82,7 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
     return MaterialApp(
       title: 'FOTA 隔空传送',
       debugShowCheckedModeBanner: false,
+      scaffoldMessengerKey: _messengerKey,
       theme: FotaTheme.light(),
       home: AnimatedBuilder(
         animation: _router,

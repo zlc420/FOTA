@@ -133,7 +133,13 @@ bool FlutterWindow::OnCreate() {
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   taskbar_created_message_ = ::RegisterWindowMessageW(L"TaskbarCreated");
+  activate_instance_message_ =
+      ::RegisterWindowMessageW(L"FOTA_ACTIVATE_EXISTING_INSTANCE_v1");
   AddTrayIcon();
+  // Event-driven clipboard monitoring (WM_CLIPBOARDUPDATE) so copied text can
+  // be synchronized to paired devices without polling.
+  clipboard_listener_added_ =
+      ::AddClipboardFormatListener(GetHandle()) != FALSE;
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
@@ -448,6 +454,13 @@ void FlutterWindow::OnDestroy() {
   }
   UpdateGlobalHotkey(false);
   RemoveTrayIcon();
+  if (clipboard_listener_added_) {
+    HWND hwnd = GetHandle();
+    if (hwnd != nullptr) {
+      ::RemoveClipboardFormatListener(hwnd);
+    }
+    clipboard_listener_added_ = false;
+  }
   if (platform_channel_) {
     platform_channel_->SetMethodCallHandler(nullptr);
     platform_channel_.reset();
@@ -490,6 +503,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (platform_channel_) {
       platform_channel_->InvokeMethod(
           "onQuickSendHotkey", std::make_unique<flutter::EncodableValue>());
+    }
+    return 0;
+  }
+
+  if (activate_instance_message_ != 0 &&
+      message == activate_instance_message_) {
+    RestoreMainWindow();
+    return 0;
+  }
+
+  if (message == WM_CLIPBOARDUPDATE) {
+    if (platform_channel_) {
+      platform_channel_->InvokeMethod(
+          "onClipboardChanged", std::make_unique<flutter::EncodableValue>());
     }
     return 0;
   }

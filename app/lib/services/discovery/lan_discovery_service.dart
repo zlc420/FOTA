@@ -85,6 +85,14 @@ class LanDiscoveryService {
     _lastUnicastEchoAt.clear();
   }
 
+  /// Refreshes the expiry clock of [deviceId] after its presence was confirmed
+  /// out-of-band (e.g. an HTTP reachability probe), so expiry fires again
+  /// later if the peer really disappears.
+  void markPeerSeen(String deviceId) {
+    if (_listenerSocket == null) return;
+    _lastSeen[deviceId] = DateTime.now();
+  }
+
   Future<void> triggerImmediateAnnounce() async {
     await _broadcastAnnounce(_runGen);
   }
@@ -214,9 +222,25 @@ class LanDiscoveryService {
   void _handleSocketEvent(RawSocketEvent event) {
     if (event != RawSocketEvent.read) return;
     final mainSocket = _listenerSocket;
-    final datagram = mainSocket?.receive();
-    final settings = _settings;
-    if (mainSocket == null || datagram == null || settings == null) return;
+    if (mainSocket == null) return;
+    // Drain every queued datagram: a single read event can cover several
+    // packets (multi-NIC broadcasts, unicast echoes, pair_seek probes), and
+    // leaving them unread lets peer announcements go stale so paired devices
+    // flap between online and offline.
+    for (var drained = 0; drained < 256; drained++) {
+      final datagram = mainSocket.receive();
+      if (datagram == null) break;
+      final settings = _settings;
+      if (settings == null || !identical(_listenerSocket, mainSocket)) break;
+      _processDatagram(mainSocket, datagram, settings);
+    }
+  }
+
+  void _processDatagram(
+    RawDatagramSocket mainSocket,
+    Datagram datagram,
+    AppSettings settings,
+  ) {
     if (datagram.data.length > 4096) return;
 
     try {

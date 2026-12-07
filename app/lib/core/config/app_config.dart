@@ -31,13 +31,16 @@ class ProtocolConstants {
   static const int cloudMaxSendAttempts = 2;
   static const Duration lanRequestTimeout = Duration(seconds: 5);
   static const Duration lanFileChunkTimeout = Duration(seconds: 8);
+  static const int lanFileChunkMaxAttempts = 3;
   static const Duration cloudAckTimeout = Duration(seconds: 3);
   static const Duration cloudFileChunkAckTimeout = Duration(seconds: 6);
   static const Duration inboundFileSessionTtl = Duration(minutes: 3);
   static const Duration reconnectMinDelay = Duration(seconds: 1);
   static const Duration reconnectMaxDelay = Duration(seconds: 60);
   static const Duration announceInterval = Duration(seconds: 5);
-  static const Duration peerExpiry = Duration(seconds: 15);
+  // Phones in Wi-Fi power-save mode routinely drop broadcast frames, so a
+  // peer is only treated as gone after ~6 missed announcements.
+  static const Duration peerExpiry = Duration(seconds: 30);
   static const Duration messageFreshnessWindow = Duration(minutes: 5);
   static const Duration dedupRetentionWindow = Duration(minutes: 10);
   static const Duration pairingCodeTtl = Duration(minutes: 5);
@@ -218,6 +221,7 @@ class AppSettings {
     this.trustedPeers = const <String, TrustedPeer>{},
     this.routePreference = TransferRoutePreference.auto,
     this.autoCopyIncomingText = false,
+    this.clipboardSync = true,
     this.minimizeToTray = true,
     this.enableGlobalHotkey = true,
     this.discoveryPort = ProtocolConstants.defaultDiscoveryPort,
@@ -234,6 +238,10 @@ class AppSettings {
   final Map<String, TrustedPeer> trustedPeers;
   final TransferRoutePreference routePreference;
   final bool autoCopyIncomingText;
+
+  /// Automatically sends newly copied local text to paired devices and writes
+  /// received text into the local clipboard (enabled by default).
+  final bool clipboardSync;
   final bool minimizeToTray;
   final bool enableGlobalHotkey;
   final int discoveryPort;
@@ -394,6 +402,7 @@ class AppSettings {
     Map<String, TrustedPeer>? trustedPeers,
     TransferRoutePreference? routePreference,
     bool? autoCopyIncomingText,
+    bool? clipboardSync,
     bool? minimizeToTray,
     bool? enableGlobalHotkey,
     int? discoveryPort,
@@ -410,6 +419,7 @@ class AppSettings {
       trustedPeers: trustedPeers ?? this.trustedPeers,
       routePreference: routePreference ?? this.routePreference,
       autoCopyIncomingText: autoCopyIncomingText ?? this.autoCopyIncomingText,
+      clipboardSync: clipboardSync ?? this.clipboardSync,
       minimizeToTray: minimizeToTray ?? this.minimizeToTray,
       enableGlobalHotkey: enableGlobalHotkey ?? this.enableGlobalHotkey,
       discoveryPort: discoveryPort ?? this.discoveryPort,

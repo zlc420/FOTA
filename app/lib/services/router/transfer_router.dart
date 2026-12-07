@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,7 @@ import '../../core/crypto/payload_cipher.dart';
 import '../../core/models/models.dart';
 import '../../core/platform/platform_adapter.dart';
 import '../../core/platform/platform_bridge.dart';
+import '../../core/storage/clipboard_sync_store.dart';
 import '../../core/storage/replay_store.dart';
 import '../../core/storage/settings_store.dart';
 import '../cloud_relay/cloud_relay_service.dart';
@@ -38,8 +40,22 @@ class TransferRouter extends ChangeNotifier {
     Duration pairingCodeTtl = ProtocolConstants.pairingCodeTtl,
     this.pairingSeekTimeout = const Duration(milliseconds: 650),
     String? officialRelayUrl,
+    ClipboardSyncStore? clipboardSyncStore,
+    Future<String?> Function()? clipboardReader,
+    Future<void> Function(String text)? clipboardWriter,
+    bool? primeClipboardOnStart,
+    this.sharedAutoSendPeerWait = const Duration(seconds: 8),
     bool autoStart = true,
   })  : _settingsStore = settingsStore ?? SecureSettingsStore(),
+        _clipboardSyncStore = clipboardSyncStore ??
+            (settingsStore == null
+                ? PrefsClipboardSyncStore()
+                : InMemoryClipboardSyncStore()),
+        _clipboardReader = clipboardReader ?? _readSystemClipboardText,
+        _clipboardWriter = clipboardWriter ?? _writeSystemClipboardText,
+        _primeClipboardOnStart =
+            primeClipboardOnStart ??
+                (PlatformAdapter.currentPlatform == DevicePlatform.windows),
         _replayStore = replayStore ?? PrefsReplayStore(),
         _ownsPlatformBridge = platformBridge == null,
         _platformBridge = platformBridge ?? MethodChannelPlatformBridge(),
@@ -61,13 +77,14 @@ class TransferRouter extends ChangeNotifier {
         _cipher = cipher ?? AesGcmPayloadCipher() {
     _sharedTextSub = _platformBridge.sharedTextStream.listen((sharedText) {
       if (_disposed) return;
-      _pendingSharedDraft = sharedText;
-      notifyListeners();
+      unawaited(_handleSharedTextIntake(sharedText));
     });
     _sharedFileSub = _platformBridge.sharedFileStream.listen((sharedFile) {
       if (_disposed) return;
-      _pendingSharedFileDraft = sharedFile;
-      notifyListeners();
+      unawaited(_handleSharedFileIntake(sharedFile));
+    });
+    _clipboardCheckSub = _platformBridge.clipboardCheckStream.listen((_) {
+      requestClipboardSync();
     });
     _quickSendHotkeySub = _platformBridge.quickSendHotkeyStream.listen((_) {
       unawaited(_handleQuickSendHotkey());
@@ -111,6 +128,7 @@ class TransferRouter extends ChangeNotifier {
       quickPairingService: _quickPairing,
       onCommitHostPairing: _handleHostPairingCommit,
       onIncomingTransfer: _handleIncomingTransfer,
+      onInboundFileRejected: _handleInboundFileRejected,
       requestTimeout: lanRequestTimeout,
       fileChunkTimeout: lanFileChunkTimeout,
       isGenerationValid: (capturedGen) =>
@@ -136,10 +154,21 @@ class TransferRouter extends ChangeNotifier {
           _settings.routePreference != TransferRoutePreference.lanOnly,
     );
 
+    if (_hasExplicitSettings && !_settingsReady.isCompleted) {
+      _settingsReady.complete();
+    }
     if (autoStart) {
       unawaited(initialize());
     }
   }
+
+  static Future<String?> _readSystemClipboardText() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    return data?.text;
+  }
+
+  static Future<void> _writeSystemClipboardText(String text) =>
+      Clipboard.setData(ClipboardData(text: text));
 
   final SettingsStore _settingsStore;
   final ReplayStore _replayStore;
@@ -149,6 +178,15 @@ class TransferRouter extends ChangeNotifier {
   final Duration pairingSeekTimeout;
   final String _officialRelayUrl;
   final PayloadCipher _cipher;
+  final ClipboardSyncStore _clipboardSyncStore;
+  final Future<String?> Function() _clipboardReader;
+  final Future<void> Function(String text) _clipboardWriter;
+  final bool _primeClipboardOnStart;
+
+  /// How long a share-sheet intake waits for a paired device to come online
+  /// (e.g. right after a cold start while LAN discovery runs) before giving up
+  /// and leaving the item as a draft for manual sending.
+  final Duration sharedAutoSendPeerWait;
   late final InboundTransferGuard _inboundGuard;
   late final InboundFileCoordinator _inboundFileCoordinator;
   late final QuickPairingService _quickPairing;
@@ -159,6 +197,17 @@ class TransferRouter extends ChangeNotifier {
   StreamSubscription<SharedFileAttachment>? _sharedFileSub;
   StreamSubscription<void>? _quickSendHotkeySub;
   StreamSubscription<void>? _trayQuickSendSub;
+  StreamSubscription<void>? _clipboardCheckSub;
+  final Completer<void> _settingsReady = Completer<void>();
+  final StreamController<String> _noticeController =
+      StreamController<String>.broadcast();
+  final Map<String, (String, int)> _lastKnownLan = {};
+  final Set<String> _probingPeers = <String>{};
+  String? _lastClipboardDigest;
+  bool _clipboardDigestLoaded = false;
+  Future<void> _clipboardOp = Future<void>.value();
+  int _autoSendInFlight = 0;
+  String? _lastSendFailureReason;
 
   AppSettings _settings;
   SettingsStorageException? _storageError;
@@ -205,6 +254,254 @@ class TransferRouter extends ChangeNotifier {
   String? get statusMessage => _storageError?.message ?? _statusMessage;
   String? get pendingSharedDraft => _pendingSharedDraft;
   SharedFileAttachment? get pendingSharedFileDraft => _pendingSharedFileDraft;
+
+  /// Short user-facing notices (auto-send results, clipboard sync, receive
+  /// errors) that the UI surfaces as snackbars.
+  Stream<String> get notices => _noticeController.stream;
+
+  /// True while a share-sheet item is being sent automatically.
+  bool get isAutoSending => _autoSendInFlight > 0;
+
+  void _emitNotice(String message) {
+    if (_disposed || _noticeController.isClosed) return;
+    _noticeController.add(message);
+  }
+
+  bool get _hasReachableTrustedPeer => _peers.values.any(
+        (p) =>
+            _settings.trustedPeers.containsKey(p.deviceId) &&
+            (p.isLanReachable || p.cloudOnline),
+      );
+
+  Future<void> _handleSharedTextIntake(String sharedText) async {
+    await _settingsReady.future;
+    if (_disposed) return;
+    if (_storageError != null || _settings.trustedPeers.isEmpty) {
+      _pendingSharedDraft = sharedText;
+      notifyListeners();
+      return;
+    }
+    _autoSendInFlight++;
+    notifyListeners();
+    try {
+      await _waitForReachableTrustedPeer();
+      if (_disposed) return;
+      final result = await sendText(sharedText);
+      if (_disposed) return;
+      if (result.deliveredCount > 0) {
+        await _rememberClipboardDigest(sharedText);
+        _emitNotice('已自动发送：${result.message}');
+      } else {
+        _pendingSharedDraft = sharedText;
+        _emitNotice('${result.message}（文字已保留，可稍后点击发送）');
+      }
+    } finally {
+      _autoSendInFlight--;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> _handleSharedFileIntake(SharedFileAttachment sharedFile) async {
+    await _settingsReady.future;
+    if (_disposed) return;
+    if (_storageError != null || _settings.trustedPeers.isEmpty) {
+      _pendingSharedFileDraft = sharedFile;
+      notifyListeners();
+      return;
+    }
+    _autoSendInFlight++;
+    notifyListeners();
+    _emitNotice('正在发送「${sharedFile.fileName}」…');
+    try {
+      await _waitForReachableTrustedPeer();
+      if (_disposed) return;
+      final result = await sendFile(
+        File(sharedFile.path),
+        preferredFileName: sharedFile.fileName,
+        mimeHint: sharedFile.mimeType,
+      );
+      if (_disposed) return;
+      if (result.deliveredCount > 0 && result.failedCount == 0) {
+        _emitNotice('已自动发送：${result.message}');
+      } else {
+        _pendingSharedFileDraft = sharedFile;
+        _emitNotice('${result.message}（文件已保留，可稍后点击发送）');
+      }
+    } finally {
+      _autoSendInFlight--;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  /// Waits (bounded) until at least one paired device is reachable, probing
+  /// last-known LAN addresses so a just-launched app can send immediately.
+  Future<void> _waitForReachableTrustedPeer() async {
+    if (_hasReachableTrustedPeer) return;
+    await _reviveTrustedPeersViaProbe();
+    final deadline = DateTime.now().add(sharedAutoSendPeerWait);
+    while (!_disposed &&
+        !_hasReachableTrustedPeer &&
+        DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+    }
+  }
+
+  /// Probes the last-known LAN address of every paired device that is not
+  /// currently marked reachable and restores it when it answers.
+  Future<void> _reviveTrustedPeersViaProbe() async {
+    final gen = _pairingGeneration;
+    final candidates = <String, (String, int)>{};
+    for (final id in _settings.trustedPeers.keys) {
+      final live = _peers[id];
+      if (live != null && (live.isLanReachable || live.cloudOnline)) continue;
+      final known = _lastKnownLan[id];
+      if (known != null) candidates[id] = known;
+    }
+    if (candidates.isEmpty || !_lanTransfer.isRunning) return;
+    await Future.wait(candidates.entries.map((entry) async {
+      final ok = await _lanTransfer.probePeer(
+        address: entry.value.$1,
+        port: entry.value.$2,
+        expectedDeviceId: entry.key,
+      );
+      if (!ok || _disposed || gen != _pairingGeneration) return;
+      final trusted = _settings.trustedPeers[entry.key];
+      if (trusted == null) return;
+      final existing = _peers[entry.key];
+      final now = DateTime.now();
+      _peers[entry.key] = existing != null
+          ? existing.copyWith(
+              lanAddress: entry.value.$1,
+              lanPort: entry.value.$2,
+              lanLastSeen: now,
+            )
+          : PeerDevice(
+              deviceId: entry.key,
+              deviceName: trusted.displayName,
+              platform: trusted.platform,
+              lanAddress: entry.value.$1,
+              lanPort: entry.value.$2,
+              lanLastSeen: now,
+            );
+      _lanDiscovery.registerPeerAddressHint(entry.value.$1);
+      _lanDiscovery.markPeerSeen(entry.key);
+    }));
+    if (!_disposed) notifyListeners();
+  }
+
+  void _handleInboundFileRejected(String reason) {
+    if (_disposed) return;
+    final friendly = _friendlyFailureReason(reason);
+    _statusMessage = '接收文件失败：$friendly';
+    _emitNotice('接收文件失败：$friendly（$reason）');
+    notifyListeners();
+  }
+
+  /// Maps low-level transfer diagnostics to an actionable Chinese hint.
+  static String _friendlyFailureReason(String raw) {
+    final lower = raw.toLowerCase();
+    if (lower.contains('publish') ||
+        lower.contains('storage error') ||
+        lower.contains('finalization')) {
+      return '接收端无法保存文件（可能被杀毒软件或同步盘占用）';
+    }
+    if (lower.contains('not paired') ||
+        lower.contains('authentication') ||
+        lower.contains('room mismatch') ||
+        lower.contains('recipient mismatch') ||
+        lower.contains('stale')) {
+      return '配对信息不一致，请重新配对';
+    }
+    if (lower.contains('clock')) {
+      return '两台设备系统时间相差过大，请校准时间';
+    }
+    if (lower.contains('timeout') || lower.contains('network')) {
+      return '网络连接中断或超时';
+    }
+    if (lower.contains('too many')) {
+      return '接收端正忙，请稍后重试';
+    }
+    return '对方未确认接收';
+  }
+
+  /// Requests a (serialized) check of the local clipboard: newly copied text is
+  /// sent to paired devices automatically when clipboard sync is enabled.
+  void requestClipboardSync() {
+    if (_disposed) return;
+    _clipboardOp = _clipboardOp.then((_) async {
+      try {
+        await _syncClipboardIfChanged();
+      } catch (e) {
+        // Never break the serialized chain: later copies must still sync.
+        debugPrint('FOTA clipboard sync failed: $e');
+      }
+    });
+  }
+
+  Future<String> _clipboardDigestOf(String text) =>
+      _cipher.computeStreamSha256(
+        Stream<List<int>>.value(utf8.encode('fota-clipboard:$text')),
+      );
+
+  Future<void> _ensureClipboardDigestLoaded() async {
+    if (_clipboardDigestLoaded) return;
+    _clipboardDigestLoaded = true;
+    final stored = await _clipboardSyncStore.readDigest();
+    _lastClipboardDigest ??= stored;
+  }
+
+  Future<void> _rememberClipboardDigest(String text) async {
+    final digest = await _clipboardDigestOf(text);
+    _lastClipboardDigest = digest;
+    _clipboardDigestLoaded = true;
+    await _clipboardSyncStore.writeDigest(digest);
+  }
+
+  Future<String?> _readClipboardSafely() async {
+    try {
+      return await _clipboardReader();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Records the current clipboard as already synced without sending it, so
+  /// text copied before the desktop app started is not pushed unexpectedly.
+  Future<void> _primeClipboardBaseline() async {
+    final text = await _readClipboardSafely();
+    if (text == null || text.trim().isEmpty) return;
+    await _rememberClipboardDigest(text);
+  }
+
+  Future<void> _syncClipboardIfChanged() async {
+    if (_disposed ||
+        _storageError != null ||
+        !_settingsReady.isCompleted ||
+        !_settings.clipboardSync ||
+        _settings.trustedPeers.isEmpty) {
+      return;
+    }
+    final text = await _readClipboardSafely();
+    if (_disposed || text == null || text.trim().isEmpty) return;
+    if (text.length > ProtocolConstants.maxSharedTextChars) return;
+    await _ensureClipboardDigestLoaded();
+    final digest = await _clipboardDigestOf(text);
+    if (digest == _lastClipboardDigest) return;
+    if (!_hasReachableTrustedPeer) {
+      await _reviveTrustedPeersViaProbe();
+      // Leave the digest untouched so the text is sent on a later trigger.
+      if (!_hasReachableTrustedPeer) return;
+    }
+    _lastClipboardDigest = digest;
+    await _clipboardSyncStore.writeDigest(digest);
+    final result = await sendText(text);
+    if (_disposed) return;
+    if (result.deliveredCount > 0) {
+      _emitNotice('剪贴板已同步：${result.message}');
+    } else {
+      _emitNotice('剪贴板同步失败：${result.message}');
+    }
+  }
 
   /// Atomically consumes any text shared into FOTA via Android's system Share Sheet.
   String? consumeSharedDraft() {
@@ -306,6 +603,7 @@ class TransferRouter extends ChangeNotifier {
             _storageError = null;
           } on SettingsStorageException catch (e) {
             _storageError = e;
+            if (!_settingsReady.isCompleted) _settingsReady.complete();
             notifyListeners();
             return;
           }
@@ -342,6 +640,10 @@ class TransferRouter extends ChangeNotifier {
           } catch (_) {
             // Keep healed in-memory settings even if preference write is transient.
           }
+        }
+        if (!_settingsReady.isCompleted) _settingsReady.complete();
+        if (_primeClipboardOnStart) {
+          await _primeClipboardBaseline();
         }
         notifyListeners();
 
@@ -387,6 +689,12 @@ class TransferRouter extends ChangeNotifier {
       }
 
       if (_disposed || _pairingGeneration != snapshotGen) return;
+      if (snapshot.routePreference != TransferRoutePreference.cloudOnly) {
+        // Re-announce right away so peers see this device again immediately
+        // after it returns from background instead of after the next tick.
+        unawaited(_lanDiscovery.triggerImmediateAnnounce());
+        unawaited(_reviveTrustedPeersViaProbe());
+      }
 
       if (snapshot.routePreference != TransferRoutePreference.lanOnly) {
         await _cloudRelay.reconnectIfNeeded();
@@ -692,6 +1000,10 @@ class TransferRouter extends ChangeNotifier {
       await _updateSettingsUnlocked(updated, true);
 
       final now = DateTime.now();
+      _lastKnownLan
+        ..clear()
+        ..[outcome.hostPeer.deviceId] =
+            (outcome.hostAddress, outcome.hostHttpPort);
       _peers[outcome.hostPeer.deviceId] = PeerDevice(
         deviceId: outcome.hostPeer.deviceId,
         deviceName: outcome.hostPeer.displayName,
@@ -737,6 +1049,7 @@ class TransferRouter extends ChangeNotifier {
       _settings = updated;
       _pairingGeneration++;
       _peers.clear();
+      _lastKnownLan.clear();
       _lanDiscovery.clearAddressHints();
       _lanTransfer.abortActiveOutboundTransfers();
       _cloudRelay.abortActiveOutboundTransfers();
@@ -752,6 +1065,8 @@ class TransferRouter extends ChangeNotifier {
       if (commit.remoteAddress != null) {
         _lanDiscovery.registerPeerAddressHint(commit.remoteAddress);
         if (commit.remoteHttpPort != null && commit.remoteHttpPort! > 0) {
+          _lastKnownLan[commit.joinerPeer.deviceId] =
+              (commit.remoteAddress!, commit.remoteHttpPort!);
           _peers[commit.joinerPeer.deviceId] = PeerDevice(
             deviceId: commit.joinerPeer.deviceId,
             deviceName: commit.joinerPeer.displayName,
@@ -779,6 +1094,7 @@ class TransferRouter extends ChangeNotifier {
           return;
         }
         _peers.clear();
+        _lastKnownLan.clear();
         _lanDiscovery.clearAddressHints();
         final updated = _settings.copyWith(
           roomId: AppSettings.generateRoomId(),
@@ -850,6 +1166,11 @@ class TransferRouter extends ChangeNotifier {
   void _handleLanPeerDiscovered(PeerDevice lanPeer) {
     final trusted = _settings.trustedPeers[lanPeer.deviceId];
     final resolvedName = trusted?.displayName ?? lanPeer.deviceName;
+    if (trusted != null &&
+        lanPeer.lanAddress != null &&
+        lanPeer.lanPort != null) {
+      _lastKnownLan[lanPeer.deviceId] = (lanPeer.lanAddress!, lanPeer.lanPort!);
+    }
     final existing = _peers[lanPeer.deviceId];
     if (existing == null) {
       _peers[lanPeer.deviceId] = lanPeer.copyWith(deviceName: resolvedName);
@@ -866,6 +1187,53 @@ class TransferRouter extends ChangeNotifier {
   }
 
   void _handleLanPeerExpired(String deviceId) {
+    final existing = _peers[deviceId];
+    if (existing == null) return;
+    final known = _lastKnownLan[deviceId];
+    if (known != null &&
+        _settings.trustedPeers.containsKey(deviceId) &&
+        _lanTransfer.isRunning &&
+        _probingPeers.add(deviceId)) {
+      // UDP announcements are often dropped by phone Wi-Fi power saving;
+      // confirm with a direct HTTP probe before declaring a paired device gone.
+      unawaited(_confirmExpiryViaProbe(deviceId, known, _pairingGeneration));
+      return;
+    }
+    _dropLanPresence(deviceId);
+  }
+
+  Future<void> _confirmExpiryViaProbe(
+    String deviceId,
+    (String, int) known,
+    int gen,
+  ) async {
+    try {
+      final ok = await _lanTransfer.probePeer(
+        address: known.$1,
+        port: known.$2,
+        expectedDeviceId: deviceId,
+      );
+      if (_disposed || gen != _pairingGeneration) return;
+      final existing = _peers[deviceId];
+      if (existing == null) return;
+      if (ok) {
+        _peers[deviceId] = existing.copyWith(
+          lanAddress: known.$1,
+          lanPort: known.$2,
+          lanLastSeen: DateTime.now(),
+        );
+        _lanDiscovery.registerPeerAddressHint(known.$1);
+        _lanDiscovery.markPeerSeen(deviceId);
+        notifyListeners();
+      } else {
+        _dropLanPresence(deviceId);
+      }
+    } finally {
+      _probingPeers.remove(deviceId);
+    }
+  }
+
+  void _dropLanPresence(String deviceId) {
     final existing = _peers[deviceId];
     if (existing == null) return;
     if (existing.cloudOnline) {
@@ -929,9 +1297,14 @@ class TransferRouter extends ChangeNotifier {
         _receivedFiles = files;
       }
     }
-    if (_settings.autoCopyIncomingText && record.kind == TransferKind.text) {
+    if ((_settings.clipboardSync || _settings.autoCopyIncomingText) &&
+        record.kind == TransferKind.text &&
+        record.direction == TransferDirection.received) {
       try {
-        await Clipboard.setData(ClipboardData(text: record.content));
+        // Remember the digest first so the resulting local clipboard change is
+        // never echoed back to the sender.
+        await _rememberClipboardDigest(record.content);
+        await _clipboardWriter(record.content);
       } catch (_) {
         // Ignore clipboard errors in headless/test environments.
       }
@@ -1015,6 +1388,13 @@ class TransferRouter extends ChangeNotifier {
       );
     }
 
+    final reason = _lastSendFailureReason;
+    if (reason != null) {
+      return SendResult(
+        message: '发送失败：${_friendlyFailureReason(reason)}（$reason）',
+        failedCount: failed,
+      );
+    }
     return SendResult(
       message: '发送失败（$failed 台设备均未确认接收），请检查网络状态',
       failedCount: failed,
@@ -1043,6 +1423,7 @@ class TransferRouter extends ChangeNotifier {
           message: '设备「${target.deviceName}」尚未配对，请先输入 8 位配对码连接',
         );
       }
+      _lastSendFailureReason = null;
       final outcome = await _deliverToSinglePeer(
         snapshotSettings: snapshotSettings,
         sendGen: sendGen,
@@ -1057,12 +1438,22 @@ class TransferRouter extends ChangeNotifier {
           deliveredCount: 1,
         );
       }
+      final reason = _lastSendFailureReason;
       return SendResult(
-        message: '发送给 ${trusted.displayName} 失败（未收到对端确认），请检查网络连接',
+        message: reason != null
+            ? '发送给 ${trusted.displayName} 失败：${_friendlyFailureReason(reason)}（$reason）'
+            : '发送给 ${trusted.displayName} 失败（未收到对端确认），请检查网络连接',
         failedCount: 1,
       );
     }
 
+    _lastSendFailureReason = null;
+    if (!_hasReachableTrustedPeer && snapshotSettings.trustedPeers.isNotEmpty) {
+      await _reviveTrustedPeersViaProbe();
+      if (_pairingGeneration != sendGen) {
+        return const SendResult(message: '发送已取消（配对组已变更）');
+      }
+    }
     final peerSnapshot = _peers.values
         .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
         .toList(growable: false);
@@ -1120,6 +1511,14 @@ class TransferRouter extends ChangeNotifier {
         );
       }
     } else {
+      _lastSendFailureReason = null;
+      if (!_hasReachableTrustedPeer &&
+          snapshotSettings.trustedPeers.isNotEmpty) {
+        await _reviveTrustedPeersViaProbe();
+        if (_pairingGeneration != sendGen) {
+          return const SendResult(message: '发送已取消（配对组已变更）');
+        }
+      }
       broadcastPeerSnapshot = _peers.values
           .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
           .toList(growable: false);
@@ -1155,6 +1554,7 @@ class TransferRouter extends ChangeNotifier {
 
     if (target != null) {
       final trusted = singleTrustedTarget!;
+      _lastSendFailureReason = null;
       if (!_settings.trustedPeers.containsKey(target.deviceId)) {
         return const SendResult(
           message: '发送已取消（目标设备信任状态已变更）',
@@ -1176,8 +1576,11 @@ class TransferRouter extends ChangeNotifier {
           deliveredCount: 1,
         );
       }
+      final reason = _lastSendFailureReason;
       return SendResult(
-        message: '发送文件给 ${trusted.displayName} 失败，请检查网络连接',
+        message: reason != null
+            ? '发送文件给 ${trusted.displayName} 失败：${_friendlyFailureReason(reason)}（$reason）'
+            : '发送文件给 ${trusted.displayName} 失败，请检查网络连接',
         failedCount: 1,
       );
     }
@@ -1245,6 +1648,7 @@ class TransferRouter extends ChangeNotifier {
         shouldContinue: () => _canContinueLanSend(sendGen, peer.deviceId),
       );
       if (lanOk) {
+        _lanTransfer.takeFailureReason(transferId);
         _updateRecordStatus(
           transferId,
           channel: TransportChannel.lan,
@@ -1252,6 +1656,8 @@ class TransferRouter extends ChangeNotifier {
         );
         return (DeliveryStatus.delivered, TransportChannel.lan);
       }
+      _lastSendFailureReason =
+          _lanTransfer.takeFailureReason(transferId) ?? _lastSendFailureReason;
     }
 
     if (!_disposed &&
@@ -1346,6 +1752,7 @@ class TransferRouter extends ChangeNotifier {
         },
       );
       if (lanOk) {
+        _lanTransfer.takeFailureReason(transferId);
         _updateRecordStatus(
           transferId,
           channel: TransportChannel.lan,
@@ -1355,6 +1762,8 @@ class TransferRouter extends ChangeNotifier {
         );
         return (DeliveryStatus.delivered, TransportChannel.lan);
       }
+      _lastSendFailureReason =
+          _lanTransfer.takeFailureReason(transferId) ?? _lastSendFailureReason;
     }
 
     if (!_disposed &&
@@ -1409,12 +1818,15 @@ class TransferRouter extends ChangeNotifier {
   }
 
   Future<SendResult> sendClipboard({PeerDevice? target}) async {
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = data?.text ?? '';
+    final text = await _readClipboardSafely() ?? '';
     if (text.trim().isEmpty) {
       return const SendResult(message: '当前剪贴板为空');
     }
-    return sendText(text, target: target);
+    final result = await sendText(text, target: target);
+    if (result.deliveredCount > 0) {
+      await _rememberClipboardDigest(text);
+    }
+    return result;
   }
 
   @override
@@ -1427,6 +1839,9 @@ class TransferRouter extends ChangeNotifier {
     unawaited(_sharedFileSub?.cancel());
     unawaited(_quickSendHotkeySub?.cancel());
     unawaited(_trayQuickSendSub?.cancel());
+    unawaited(_clipboardCheckSub?.cancel());
+    unawaited(_noticeController.close());
+    if (!_settingsReady.isCompleted) _settingsReady.complete();
     if (_ownsPlatformBridge) {
       _platformBridge.dispose();
     }

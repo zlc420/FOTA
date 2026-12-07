@@ -23,11 +23,11 @@ void main() {
     expect(find.text('云端不可用'), findsOneWidget);
 
     await tester.scrollUntilVisible(
-      find.text('收到文字后自动写入剪贴板'),
+      find.text('剪贴板自动同步'),
       200,
       scrollable: find.byType(Scrollable).first,
     );
-    expect(find.text('收到文字后自动写入剪贴板'), findsOneWidget);
+    expect(find.text('剪贴板自动同步'), findsOneWidget);
 
     await tester.tap(find.text('记录'));
     await tester.pumpAndSettle();

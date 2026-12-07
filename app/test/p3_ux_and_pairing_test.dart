@@ -595,6 +595,8 @@ void main() {
         replayStore: InMemoryReplayStore(),
         platformBridge: bridge,
         pairingCodeTtl: const Duration(seconds: 3),
+        // Paired-but-offline share intake falls back to a draft immediately.
+        sharedAutoSendPeerWait: Duration.zero,
         autoStart: false,
       );
       addTearDown(router.dispose);
@@ -649,10 +651,10 @@ void main() {
       final gate = Completer<void>();
       delayedStore.saveGate = gate;
 
-      expect(router.settings.autoCopyIncomingText, isFalse);
+      expect(router.settings.clipboardSync, isTrue);
       expect(router.settings.minimizeToTray, isTrue);
 
-      await tester.tap(find.text('收到文字后自动写入剪贴板'));
+      await tester.tap(find.text('剪贴板自动同步'));
       await tester.pump();
       await tester.tap(find.text('关闭窗口时最小化到系统托盘'));
       await tester.pump();
@@ -660,7 +662,7 @@ void main() {
       gate.complete();
       await tester.pumpAndSettle();
 
-      expect(router.settings.autoCopyIncomingText, isTrue);
+      expect(router.settings.clipboardSync, isFalse);
       expect(router.settings.minimizeToTray, isFalse);
 
       // Also verify paired HomePage + long file attachment + expired modal prompt:

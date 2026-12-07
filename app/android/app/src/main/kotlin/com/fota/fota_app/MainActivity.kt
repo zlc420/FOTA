@@ -42,13 +42,31 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        captureSendIntent(intent, notifyFlutter = false)
+        // Share intents are now auto-sent, so never replay one when the activity
+        // is merely recreated (config/process restore) or relaunched from Recents.
+        val launchedFromHistory =
+            ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (savedInstanceState == null && !launchedFromHistory) {
+            captureSendIntent(intent, notifyFlutter = false)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         captureSendIntent(intent, notifyFlutter = true)
+    }
+
+    /**
+     * Android 10+ only lets the focused foreground app read the clipboard, so
+     * Flutter is notified whenever FOTA's window gains focus to check for newly
+     * copied text and synchronize it to paired devices.
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            methodChannel?.invokeMethod("onWindowFocused", null)
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
