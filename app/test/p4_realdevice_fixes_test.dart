@@ -2,7 +2,9 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:fota_app/app.dart';
 import 'package:fota_app/core/config/app_config.dart';
 import 'package:fota_app/core/crypto/payload_cipher.dart';
 import 'package:fota_app/core/models/models.dart';
@@ -14,6 +16,52 @@ import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
 import 'package:fota_app/services/lan_transfer/lan_transfer_service.dart';
 import 'package:fota_app/services/router/inbound_guard.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
+import 'package:material_ui/material_ui.dart';
+
+class _RecordingQuickRouter extends TransferRouter {
+  _RecordingQuickRouter({
+    required AppSettings initialSettings,
+    required NoopPlatformBridge bridge,
+  }) : super(
+          initialSettings: initialSettings,
+          settingsStore: InMemorySettingsStore(initialSettings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: bridge,
+          clipboardSyncStore: InMemoryClipboardSyncStore(),
+          clipboardReader: () async => '剪贴板快传文字',
+          clipboardWriter: (_) async {},
+          primeClipboardOnStart: false,
+          sharedAutoSendPeerWait: Duration.zero,
+          autoStart: false,
+        );
+
+  final List<(String fileName, String? targetId)> sentFiles = [];
+  final List<(String text, String? targetId)> sentTexts = [];
+
+  @override
+  Future<SendResult> sendFile(
+    File file, {
+    String? preferredFileName,
+    String? mimeHint,
+    PeerDevice? target,
+  }) async {
+    final name = preferredFileName ?? file.uri.pathSegments.last;
+    sentFiles.add((name, target?.deviceId));
+    return SendResult(
+      message: '已送达 ${target?.deviceName ?? "全部在线设备"}',
+      deliveredCount: target != null ? 1 : onlineTrustedPeers.length,
+    );
+  }
+
+  @override
+  Future<SendResult> sendText(String text, {PeerDevice? target}) async {
+    sentTexts.add((text, target?.deviceId));
+    return SendResult(
+      message: '已送达 ${target?.deviceName ?? "全部在线设备"}',
+      deliveredCount: target != null ? 1 : onlineTrustedPeers.length,
+    );
+  }
+}
 
 class _DelayedLoadSettingsStore implements SettingsStore {
   _DelayedLoadSettingsStore(this._stored, this.loadGate);
@@ -92,6 +140,7 @@ Future<_Pair> _createPairedRouters(Directory tempDir) async {
       pair.phoneClipboard = text;
     },
     primeClipboardOnStart: false,
+    pairingSeekTimeout: const Duration(milliseconds: 1200),
     sharedAutoSendPeerWait: const Duration(seconds: 3),
     autoStart: false,
   );
@@ -107,6 +156,7 @@ Future<_Pair> _createPairedRouters(Directory tempDir) async {
       pair.pcClipboard = text;
     },
     primeClipboardOnStart: false,
+    pairingSeekTimeout: const Duration(milliseconds: 1200),
     sharedAutoSendPeerWait: const Duration(seconds: 3),
     autoStart: false,
   );
@@ -815,6 +865,260 @@ void main() {
       expect(winCpp, contains(r'\u6253\u5F00 FOTA \u4E3B\u754C\u9762'));
       expect(winCpp, contains(r'\u4E00\u952E\u53D1\u9001\u526A\u8D34\u677F'));
       expect(winCpp, contains(r'\u9000\u51FA FOTA'));
+      expect(winCpp, contains(r'FOTA \u9694\u7A7A\u4F20\u9001.lnk'));
+    });
+
+    test('universal multi-file batch share (Android ACTION_SEND_MULTIPLE & '
+        'Windows SendTo / WM_DROPFILES) auto-sends all file types directly '
+        'when 1 client is online and pauses for selection when >= 2 clients '
+        'are online', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_p4_batch_');
+      addTearDown(() => tempDir.delete(recursive: true));
+
+      // 1. Verify Windows MethodChannelPlatformBridge drains `consumeSharedFiles`
+      //    batches and formats oversized file rejections:
+      const winCh = MethodChannel('com.fota.test/win_batch_intake');
+      var pendingWinBatch = <Map<String, Object>>[
+        <String, Object>{
+          'path': '${tempDir.path}/contract.pdf',
+          'name': 'contract.pdf',
+          'size': 4096,
+        },
+        <String, Object>{
+          'path': '${tempDir.path}/release.zip',
+          'name': 'release.zip',
+          'size': 8192,
+        },
+      ];
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(winCh, (call) async {
+        if (call.method == 'consumeSharedFiles') {
+          final out = pendingWinBatch;
+          pendingWinBatch = <Map<String, Object>>[];
+          return out;
+        }
+        return true;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(winCh, null);
+      });
+
+      final winBridge = MethodChannelPlatformBridge(
+        channel: winCh,
+        isAndroidOverride: false,
+        isWindowsOverride: true,
+      );
+      addTearDown(winBridge.dispose);
+      final receivedBatches = <List<SharedFileAttachment>>[];
+      final rejections = <String>[];
+      final bSub = winBridge.sharedFilesBatchStream.listen(receivedBatches.add);
+      final rSub = winBridge.shareIntakeRejectionStream.listen(rejections.add);
+      addTearDown(bSub.cancel);
+      addTearDown(rSub.cancel);
+
+      await winBridge.pollSharedFile();
+      await Future<void>.delayed(Duration.zero);
+      expect(receivedBatches, hasLength(1));
+      expect(
+        receivedBatches.single.map((f) => f.fileName).toList(),
+        equals(['contract.pdf', 'release.zip']),
+      );
+
+      const codec = StandardMethodCodec();
+      await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .handlePlatformMessage(
+        winCh.name,
+        codec.encodeMethodCall(
+          const MethodCall('onShareIntakeRejected', 'FILE_TOO_LARGE:2'),
+        ),
+        (_) {},
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(rejections, contains('2 个文件超过 20 MB 上限，无法发送'));
+
+      // 2. End-to-end LAN multi-file mixed-type batch auto-send with 1 online peer:
+      final pair = await _createPairedRouters(tempDir);
+      addTearDown(pair.phone.dispose);
+      addTearDown(pair.pc.dispose);
+
+      final f1 = File('${tempDir.path}/photo.jpg')
+        ..writeAsBytesSync(List<int>.generate(12000, (i) => (i * 3) & 0xff));
+      final f2 = File('${tempDir.path}/spec.pdf')
+        ..writeAsBytesSync(List<int>.generate(25000, (i) => (i * 11) & 0xff));
+      final f3 = File('${tempDir.path}/bundle.zip')
+        ..writeAsBytesSync(List<int>.generate(18000, (i) => (i * 17) & 0xff));
+
+      pair.pcBridge.pushSharedFilesForTest([
+        SharedFileAttachment(
+          path: f1.path,
+          fileName: 'photo.jpg',
+          sizeBytes: f1.lengthSync(),
+          mimeType: 'image/jpeg',
+        ),
+        SharedFileAttachment(
+          path: f2.path,
+          fileName: 'spec.pdf',
+          sizeBytes: f2.lengthSync(),
+          mimeType: 'application/pdf',
+        ),
+        SharedFileAttachment(
+          path: f3.path,
+          fileName: 'bundle.zip',
+          sizeBytes: f3.lengthSync(),
+          mimeType: 'application/zip',
+        ),
+      ]);
+
+      await _waitUntil(
+        () =>
+            pair.phone.history.any((r) => r.fileName == 'photo.jpg') &&
+            pair.phone.history.any((r) => r.fileName == 'spec.pdf') &&
+            pair.phone.history.any((r) => r.fileName == 'bundle.zip'),
+        timeout: const Duration(seconds: 20),
+      );
+      expect(pair.pc.activeTargetSelection, isNull);
+      expect(pair.pc.pendingSharedFileDraft, isNull);
+    });
+
+    testWidgets('1 online client sends picked/shared files immediately without '
+        'a second tap; >= 2 online clients present TargetDevicePickerSheet and '
+        'deliver to the chosen client, all clients, or draft on cancel',
+        (tester) async {
+      final cipher = AesGcmPayloadCipher();
+      final pub1 =
+          await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      final pub2 =
+          await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      const peer1Id = 'peer-office-pc';
+      const peer2Id = 'peer-living-tablet';
+
+      final baseSettings = _settings('My-Phone').copyWith(
+        trustedPeers: {
+          peer1Id: TrustedPeer(
+            deviceId: peer1Id,
+            publicKey: pub1,
+            displayName: '办公室电脑',
+            platform: DevicePlatform.windows,
+          ),
+          peer2Id: TrustedPeer(
+            deviceId: peer2Id,
+            publicKey: pub2,
+            displayName: '客厅平板',
+            platform: DevicePlatform.android,
+          ),
+        },
+      );
+      final bridge = NoopPlatformBridge();
+      final router = _RecordingQuickRouter(
+        initialSettings: baseSettings,
+        bridge: bridge,
+      );
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: false);
+
+      // Start with ONLY 1 client online (`办公室电脑`):
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: peer1Id,
+          deviceName: '办公室电脑',
+          platform: DevicePlatform.windows,
+          lanAddress: '192.168.1.10',
+          lanPort: 45820,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      expect(router.onlineTrustedPeers.length, equals(1));
+
+      await tester.pumpWidget(FotaApp(router: router));
+      await tester.pumpAndSettle();
+
+      // 1. Tapping `选择文件` when 1 client is online sends IMMEDIATELY (no
+      //    `发送文件` confirmation button needed!):
+      bridge.nextPickedFile = const SharedFileAttachment(
+        path: '/tmp/slides.pptx',
+        fileName: 'slides.pptx',
+        sizeBytes: 65536,
+        mimeType:
+            'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      );
+      await tester.tap(find.text('选择文件'));
+      await tester.pumpAndSettle();
+      expect(router.sentFiles, equals([('slides.pptx', peer1Id)]));
+      expect(find.text('发送文件'), findsNothing);
+      expect(find.text('选择接收设备'), findsNothing);
+
+      // 2. Now a 2nd paired client (`客厅平板`) comes online simultaneously:
+      router.debugInjectLanPeer(
+        PeerDevice(
+          deviceId: peer2Id,
+          deviceName: '客厅平板',
+          platform: DevicePlatform.android,
+          lanAddress: '192.168.1.11',
+          lanPort: 45820,
+          lanLastSeen: DateTime.now(),
+        ),
+      );
+      expect(router.onlineTrustedPeers.length, equals(2));
+
+      // Sharing a batch of 2 files pops up `选择接收设备` instead of auto-sending:
+      bridge.pushSharedFilesForTest(const [
+        SharedFileAttachment(
+          path: '/tmp/invoice.pdf',
+          fileName: 'invoice.pdf',
+          sizeBytes: 12000,
+          mimeType: 'application/pdf',
+        ),
+        SharedFileAttachment(
+          path: '/tmp/scan.png',
+          fileName: 'scan.png',
+          sizeBytes: 18000,
+          mimeType: 'image/png',
+        ),
+      ]);
+      await tester.pumpAndSettle();
+
+      expect(find.text('选择接收设备'), findsOneWidget);
+      expect(router.sentFiles.length, equals(1)); // Nothing new sent yet!
+
+      // User picks `客厅平板` -> both files are sent ONLY to `客厅平板`:
+      await tester.tap(find.byKey(const ValueKey('target_peer_$peer2Id')));
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsNothing);
+      expect(
+        router.sentFiles,
+        equals([
+          ('slides.pptx', peer1Id),
+          ('invoice.pdf', peer2Id),
+          ('scan.png', peer2Id),
+        ]),
+      );
+
+      // 3. Sharing text with 2 clients online -> tap `全部发送 (2 台设备)`:
+      bridge.pushSharedTextForTest('发给所有在线设备的通知');
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('target_peer_send_all')));
+      await tester.pumpAndSettle();
+      expect(
+        router.sentTexts,
+        equals([('发给所有在线设备的通知', null)]),
+      );
+
+      // 4. Picking a file with 2 clients online -> tap `暂不发送（保留在待发区）`:
+      bridge.nextPickedFile = const SharedFileAttachment(
+        path: '/tmp/draft_archive.7z',
+        fileName: 'draft_archive.7z',
+        sizeBytes: 99999,
+        mimeType: 'application/x-7z-compressed',
+      );
+      await tester.tap(find.text('选择文件'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
+      await tester.pumpAndSettle();
+      expect(find.text('draft_archive.7z'), findsOneWidget);
+      expect(find.text('发送文件'), findsOneWidget);
     });
   });
 }

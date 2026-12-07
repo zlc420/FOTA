@@ -22,6 +22,8 @@ abstract class PlatformBridge {
 
   Future<SharedFileAttachment?> pollSharedFile();
   Stream<SharedFileAttachment> get sharedFileStream;
+  Stream<List<SharedFileAttachment>> get sharedFilesBatchStream;
+  Stream<String> get shareIntakeRejectionStream;
 
   Future<SharedFileAttachment?> pickFile();
   Future<String> getDefaultReceiveDirectory();
@@ -37,6 +39,7 @@ abstract class PlatformBridge {
     required bool minimizeToTray,
     required bool enableGlobalHotkey,
   });
+  Future<void> showMainWindow();
   Stream<void> get quickSendHotkeyStream;
   Stream<void> get trayQuickSendStream;
 
@@ -150,6 +153,11 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       StreamController<String>.broadcast();
   final StreamController<SharedFileAttachment> _sharedFileController =
       StreamController<SharedFileAttachment>.broadcast();
+  final StreamController<List<SharedFileAttachment>>
+      _sharedFilesBatchController =
+      StreamController<List<SharedFileAttachment>>.broadcast();
+  final StreamController<String> _shareRejectionController =
+      StreamController<String>.broadcast();
   final StreamController<void> _quickSendHotkeyController =
       StreamController<void>.broadcast();
   final StreamController<void> _trayQuickSendController =
@@ -160,6 +168,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   bool _disposed = false;
   Future<String?>? _inFlightTextPoll;
   Future<SharedFileAttachment?>? _inFlightFilePoll;
+  bool _filePollDirty = false;
 
   @override
   Stream<String> get sharedTextStream => _sharedTextController.stream;
@@ -169,6 +178,14 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       _sharedFileController.stream;
 
   @override
+  Stream<List<SharedFileAttachment>> get sharedFilesBatchStream =>
+      _sharedFilesBatchController.stream;
+
+  @override
+  Stream<String> get shareIntakeRejectionStream =>
+      _shareRejectionController.stream;
+
+  @override
   Stream<void> get quickSendHotkeyStream => _quickSendHotkeyController.stream;
 
   @override
@@ -176,6 +193,21 @@ class MethodChannelPlatformBridge implements PlatformBridge {
 
   @override
   Stream<void> get clipboardCheckStream => _clipboardCheckController.stream;
+
+  void _emitShareRejection(String rawReason) {
+    final trimmed = rawReason.trim();
+    if (trimmed.isEmpty || _shareRejectionController.isClosed) return;
+    if (trimmed.startsWith('FILE_TOO_LARGE:')) {
+      final count = int.tryParse(trimmed.substring('FILE_TOO_LARGE:'.length));
+      _shareRejectionController.add(
+        count != null && count > 1
+            ? '$count 个文件超过 20 MB 上限，无法发送'
+            : '文件超过 20 MB 上限，无法发送',
+      );
+      return;
+    }
+    _shareRejectionController.add(trimmed);
+  }
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (_disposed) return null;
@@ -190,6 +222,11 @@ class MethodChannelPlatformBridge implements PlatformBridge {
         break;
       case 'onSharedFileAvailable':
         await pollSharedFile();
+        break;
+      case 'onShareIntakeRejected':
+        if (call.arguments is String) {
+          _emitShareRejection(call.arguments as String);
+        }
         break;
       case 'onQuickSendHotkey':
         if (!_quickSendHotkeyController.isClosed) {
@@ -355,26 +392,67 @@ class MethodChannelPlatformBridge implements PlatformBridge {
 
   @override
   Future<SharedFileAttachment?> pollSharedFile() {
-    if (!_isAndroid || _disposed) {
+    if ((!_isAndroid && !_isWindows) || _disposed) {
       return Future<SharedFileAttachment?>.value(null);
     }
-    _inFlightFilePoll ??= _doPollSharedFile().whenComplete(() {
+    if (_inFlightFilePoll != null) {
+      _filePollDirty = true;
+      return _inFlightFilePoll!;
+    }
+    _inFlightFilePoll = _drainSharedFilesLoop().whenComplete(() {
       _inFlightFilePoll = null;
     });
     return _inFlightFilePoll!;
   }
 
-  Future<SharedFileAttachment?> _doPollSharedFile() async {
+  Future<SharedFileAttachment?> _drainSharedFilesLoop() async {
+    SharedFileAttachment? firstAttachment;
+    do {
+      _filePollDirty = false;
+      final batch = await _pollSharedFileBatchOnce();
+      if (batch.isNotEmpty) {
+        firstAttachment ??= batch.first;
+        for (final item in batch) {
+          if (!_sharedFileController.isClosed) {
+            _sharedFileController.add(item);
+          }
+        }
+        if (!_sharedFilesBatchController.isClosed) {
+          _sharedFilesBatchController.add(
+            List<SharedFileAttachment>.unmodifiable(batch),
+          );
+        }
+      }
+    } while (_filePollDirty && !_disposed);
+    return firstAttachment;
+  }
+
+  Future<List<SharedFileAttachment>> _pollSharedFileBatchOnce() async {
+    try {
+      final rawList =
+          await _channel.invokeMethod<List<Object?>>('consumeSharedFiles');
+      if (rawList != null) {
+        final parsed = <SharedFileAttachment>[];
+        for (final entry in rawList) {
+          if (entry is Map) {
+            final att = _parseFileAttachment(entry);
+            if (att != null) parsed.add(att);
+          }
+        }
+        return parsed;
+      }
+    } catch (_) {
+      // Fall back to single-file `consumeSharedFile` for older mocks.
+    }
     try {
       final raw =
           await _channel.invokeMethod<Map<Object?, Object?>>('consumeSharedFile');
       final attachment = _parseFileAttachment(raw);
-      if (attachment != null && !_sharedFileController.isClosed) {
-        _sharedFileController.add(attachment);
-      }
-      return attachment;
+      return attachment != null
+          ? <SharedFileAttachment>[attachment]
+          : const <SharedFileAttachment>[];
     } catch (_) {
-      return null;
+      return const <SharedFileAttachment>[];
     }
   }
 
@@ -385,6 +463,11 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       final raw =
           await _channel.invokeMethod<Map<Object?, Object?>>('pickFile');
       return _parseFileAttachment(raw);
+    } on PlatformException catch (e) {
+      if (e.code == 'FILE_TOO_LARGE') {
+        _emitShareRejection('所选文件超过 20 MB 上限，无法发送');
+      }
+      return null;
     } catch (_) {
       return null;
     }
@@ -493,6 +576,14 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<void> showMainWindow() async {
+    if (!_isWindows || _disposed) return;
+    try {
+      await _channel.invokeMethod<bool>('showMainWindow');
+    } catch (_) {}
+  }
+
+  @override
   void dispose() {
     _disposed = true;
     if (_isAndroid || _isWindows) {
@@ -500,6 +591,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
     }
     unawaited(_sharedTextController.close());
     unawaited(_sharedFileController.close());
+    unawaited(_sharedFilesBatchController.close());
+    unawaited(_shareRejectionController.close());
     unawaited(_quickSendHotkeyController.close());
     unawaited(_trayQuickSendController.close());
     unawaited(_clipboardCheckController.close());
@@ -523,6 +616,10 @@ class NoopPlatformBridge implements PlatformBridge {
       StreamController<String>.broadcast();
   final StreamController<SharedFileAttachment> _fileController =
       StreamController<SharedFileAttachment>.broadcast();
+  final StreamController<List<SharedFileAttachment>> _filesBatchController =
+      StreamController<List<SharedFileAttachment>>.broadcast();
+  final StreamController<String> _shareRejectionController =
+      StreamController<String>.broadcast();
   final StreamController<void> _hotkeyController =
       StreamController<void>.broadcast();
   final StreamController<void> _trayQuickSendController =
@@ -535,10 +632,12 @@ class NoopPlatformBridge implements PlatformBridge {
   bool? lastMinimizeToTray;
   bool? lastEnableGlobalHotkey;
   int desktopConfigCallCount = 0;
+  int showMainWindowCallCount = 0;
   String? lastExportedSourcePath;
   String? lastDeletedSourcePath;
   String? pendingSharedText;
   SharedFileAttachment? pendingSharedFile;
+  List<SharedFileAttachment>? pendingSharedFiles;
   SharedFileAttachment? nextPickedFile;
 
   void pushSharedTextForTest(String text) {
@@ -549,9 +648,28 @@ class NoopPlatformBridge implements PlatformBridge {
   }
 
   void pushSharedFileForTest(SharedFileAttachment attachment) {
+    pushSharedFilesForTest(<SharedFileAttachment>[attachment]);
+  }
+
+  void pushSharedFilesForTest(List<SharedFileAttachment> attachments) {
     pendingSharedFile = null;
+    pendingSharedFiles = null;
+    if (attachments.isEmpty) return;
     if (!_fileController.isClosed) {
-      _fileController.add(attachment);
+      for (final item in attachments) {
+        _fileController.add(item);
+      }
+    }
+    if (!_filesBatchController.isClosed) {
+      _filesBatchController.add(
+        List<SharedFileAttachment>.unmodifiable(attachments),
+      );
+    }
+  }
+
+  void pushShareRejectionForTest(String reason) {
+    if (!_shareRejectionController.isClosed) {
+      _shareRejectionController.add(reason);
     }
   }
 
@@ -603,16 +721,36 @@ class NoopPlatformBridge implements PlatformBridge {
 
   @override
   Future<SharedFileAttachment?> pollSharedFile() async {
-    final file = pendingSharedFile;
+    final batch = pendingSharedFiles ??
+        (pendingSharedFile != null
+            ? <SharedFileAttachment>[pendingSharedFile!]
+            : null);
     pendingSharedFile = null;
-    if (file != null && !_fileController.isClosed) {
-      _fileController.add(file);
+    pendingSharedFiles = null;
+    if (batch != null && batch.isNotEmpty) {
+      if (!_fileController.isClosed) {
+        for (final f in batch) {
+          _fileController.add(f);
+        }
+      }
+      if (!_filesBatchController.isClosed) {
+        _filesBatchController.add(List<SharedFileAttachment>.unmodifiable(batch));
+      }
+      return batch.first;
     }
-    return file;
+    return null;
   }
 
   @override
   Stream<SharedFileAttachment> get sharedFileStream => _fileController.stream;
+
+  @override
+  Stream<List<SharedFileAttachment>> get sharedFilesBatchStream =>
+      _filesBatchController.stream;
+
+  @override
+  Stream<String> get shareIntakeRejectionStream =>
+      _shareRejectionController.stream;
 
   @override
   Future<SharedFileAttachment?> pickFile() async {
@@ -684,6 +822,11 @@ class NoopPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<void> showMainWindow() async {
+    showMainWindowCallCount++;
+  }
+
+  @override
   Stream<void> get quickSendHotkeyStream => _hotkeyController.stream;
 
   @override
@@ -696,6 +839,8 @@ class NoopPlatformBridge implements PlatformBridge {
   void dispose() {
     unawaited(_textController.close());
     unawaited(_fileController.close());
+    unawaited(_filesBatchController.close());
+    unawaited(_shareRejectionController.close());
     unawaited(_hotkeyController.close());
     unawaited(_trayQuickSendController.close());
     unawaited(_clipboardCheckController.close());

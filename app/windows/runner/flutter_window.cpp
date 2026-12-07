@@ -3,8 +3,10 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <objbase.h>
+#include <objidl.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 
 #include <flutter/standard_method_codec.h>
 
@@ -27,6 +29,8 @@ constexpr int kQuickSendHotkeyId = 1001;
 constexpr UINT_PTR kMenuOpenId = 2001;
 constexpr UINT_PTR kMenuQuickSendId = 2002;
 constexpr UINT_PTR kMenuQuitId = 2003;
+constexpr ULONG_PTR kCopyDataShareFilesMagic = 0x464F5441;  // 'FOTA'
+constexpr size_t kMaxBatchFiles = 20;
 constexpr int64_t kMaxFileBytes = 20LL * 1024LL * 1024LL;  // 20 MiB
 
 std::wstring Utf16FromUtf8(const std::string& utf8) {
@@ -84,6 +88,43 @@ std::wstring ExtractBaseFileName(const std::wstring& full_path) {
   return full_path.substr(pos + 1);
 }
 
+bool BuildSharedFileMapFromWidePath(const std::wstring& wide_path,
+                                    flutter::EncodableMap* out_map,
+                                    bool* out_too_large) {
+  if (out_too_large != nullptr) {
+    *out_too_large = false;
+  }
+  if (wide_path.empty() || out_map == nullptr) {
+    return false;
+  }
+  WIN32_FILE_ATTRIBUTE_DATA attr = {};
+  if (!::GetFileAttributesExW(wide_path.c_str(), GetFileExInfoStandard,
+                              &attr) ||
+      (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return false;
+  }
+  ULARGE_INTEGER ul = {};
+  ul.HighPart = attr.nFileSizeHigh;
+  ul.LowPart = attr.nFileSizeLow;
+  int64_t byte_size = static_cast<int64_t>(ul.QuadPart);
+  if (byte_size < 0 || byte_size > kMaxFileBytes) {
+    if (out_too_large != nullptr && byte_size > kMaxFileBytes) {
+      *out_too_large = true;
+    }
+    return false;
+  }
+  std::wstring base_name = ExtractBaseFileName(wide_path);
+  flutter::EncodableMap file_map;
+  file_map[flutter::EncodableValue("path")] =
+      flutter::EncodableValue(Utf8FromUtf16(wide_path.c_str()));
+  file_map[flutter::EncodableValue("name")] =
+      flutter::EncodableValue(Utf8FromUtf16(base_name.c_str()));
+  file_map[flutter::EncodableValue("size")] =
+      flutter::EncodableValue(byte_size);
+  *out_map = std::move(file_map);
+  return true;
+}
+
 std::string ResolveNativeComputerNameUtf8() {
   DWORD size = 0;
   ::GetComputerNameExW(ComputerNamePhysicalDnsHostname, nullptr, &size);
@@ -111,6 +152,11 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project)
 
 FlutterWindow::~FlutterWindow() {}
 
+void FlutterWindow::EnqueueInitialSharedFiles(
+    std::vector<std::string> utf8_paths) {
+  EnqueueSharedFilePathsUtf8(utf8_paths, /*notify_flutter=*/false);
+}
+
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
@@ -136,6 +182,9 @@ bool FlutterWindow::OnCreate() {
   activate_instance_message_ =
       ::RegisterWindowMessageW(L"FOTA_ACTIVATE_EXISTING_INSTANCE_v1");
   AddTrayIcon();
+  EnsureSendToShortcut();
+  ::DragAcceptFiles(GetHandle(), TRUE);
+  drag_accept_enabled_ = true;
   // Event-driven clipboard monitoring (WM_CLIPBOARDUPDATE) so copied text can
   // be synchronized to paired devices without polling.
   clipboard_listener_added_ =
@@ -330,8 +379,141 @@ void FlutterWindow::SetupPlatformChannel() {
           return;
         }
 
+        if (method == "consumeSharedFiles") {
+          flutter::EncodableList list;
+          size_t too_large_count = 0;
+          for (const auto& path : pending_shared_file_paths_) {
+            flutter::EncodableMap file_map;
+            bool too_large = false;
+            if (BuildSharedFileMapFromWidePath(Utf16FromUtf8(path), &file_map,
+                                               &too_large)) {
+              list.emplace_back(std::move(file_map));
+            } else if (too_large) {
+              ++too_large_count;
+            }
+          }
+          pending_shared_file_paths_.clear();
+          if (too_large_count > 0 && platform_channel_) {
+            std::string code =
+                "FILE_TOO_LARGE:" + std::to_string(too_large_count);
+            platform_channel_->InvokeMethod(
+                "onShareIntakeRejected",
+                std::make_unique<flutter::EncodableValue>(code));
+          }
+          result->Success(flutter::EncodableValue(list));
+          return;
+        }
+
+        if (method == "consumeSharedFile") {
+          while (!pending_shared_file_paths_.empty()) {
+            std::string path = std::move(pending_shared_file_paths_.front());
+            pending_shared_file_paths_.erase(
+                pending_shared_file_paths_.begin());
+            flutter::EncodableMap file_map;
+            bool too_large = false;
+            if (BuildSharedFileMapFromWidePath(Utf16FromUtf8(path), &file_map,
+                                               &too_large)) {
+              result->Success(flutter::EncodableValue(file_map));
+              return;
+            }
+            if (too_large && platform_channel_) {
+              platform_channel_->InvokeMethod(
+                  "onShareIntakeRejected",
+                  std::make_unique<flutter::EncodableValue>(
+                      std::string("FILE_TOO_LARGE:1")));
+            }
+          }
+          result->Success(flutter::EncodableValue());
+          return;
+        }
+
+        if (method == "showMainWindow") {
+          RestoreMainWindow();
+          result->Success(flutter::EncodableValue(true));
+          return;
+        }
+
         result->NotImplemented();
       });
+
+  if (!pending_shared_file_paths_.empty()) {
+    platform_channel_->InvokeMethod(
+        "onSharedFileAvailable", std::make_unique<flutter::EncodableValue>());
+  }
+}
+
+void FlutterWindow::EnqueueSharedFilePathsUtf8(
+    const std::vector<std::string>& utf8_paths, bool notify_flutter) {
+  bool added_any = false;
+  for (const auto& utf8_path : utf8_paths) {
+    if (utf8_path.empty()) {
+      continue;
+    }
+    std::wstring wide_path = Utf16FromUtf8(utf8_path);
+    if (wide_path.empty()) {
+      continue;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA attr = {};
+    if (!::GetFileAttributesExW(wide_path.c_str(), GetFileExInfoStandard,
+                                &attr) ||
+        (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      continue;
+    }
+    if (pending_shared_file_paths_.size() >= kMaxBatchFiles) {
+      pending_shared_file_paths_.erase(pending_shared_file_paths_.begin());
+    }
+    pending_shared_file_paths_.push_back(utf8_path);
+    added_any = true;
+  }
+  if (added_any && notify_flutter && platform_channel_) {
+    platform_channel_->InvokeMethod(
+        "onSharedFileAvailable", std::make_unique<flutter::EncodableValue>());
+  }
+}
+
+void FlutterWindow::EnsureSendToShortcut() {
+  wchar_t exe_path[MAX_PATH] = {};
+  DWORD exe_len = ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+  if (exe_len == 0 || exe_len >= MAX_PATH) {
+    return;
+  }
+  wchar_t sendto_dir[MAX_PATH] = {};
+  if (FAILED(::SHGetFolderPathW(nullptr, CSIDL_SENDTO, nullptr,
+                                SHGFP_TYPE_CURRENT, sendto_dir)) ||
+      sendto_dir[0] == L'\0') {
+    return;
+  }
+  std::wstring lnk_path(sendto_dir);
+  // "\FOTA 隔空传送.lnk"
+  lnk_path += L"\\FOTA \u9694\u7A7A\u4F20\u9001.lnk";
+
+  IShellLinkW* shell_link = nullptr;
+  HRESULT hr = ::CoCreateInstance(
+      __uuidof(ShellLink), nullptr, CLSCTX_INPROC_SERVER,
+      __uuidof(IShellLinkW), reinterpret_cast<void**>(&shell_link));
+  if (FAILED(hr) || shell_link == nullptr) {
+    return;
+  }
+  shell_link->SetPath(exe_path);
+  std::wstring exe_wstr(exe_path);
+  size_t slash = exe_wstr.find_last_of(L"\\/");
+  if (slash != std::wstring::npos) {
+    std::wstring work_dir = exe_wstr.substr(0, slash);
+    shell_link->SetWorkingDirectory(work_dir.c_str());
+  }
+  // "通过 FOTA 隔空传送直接发送文件"
+  shell_link->SetDescription(
+      L"\u901A\u8FC7 FOTA \u9694\u7A7A\u4F20\u9001\u76F4\u63A5\u53D1\u9001\u6587\u4EF6");
+  shell_link->SetIconLocation(exe_path, 0);
+
+  IPersistFile* persist_file = nullptr;
+  hr = shell_link->QueryInterface(
+      __uuidof(IPersistFile), reinterpret_cast<void**>(&persist_file));
+  if (SUCCEEDED(hr) && persist_file != nullptr) {
+    persist_file->Save(lnk_path.c_str(), TRUE);
+    persist_file->Release();
+  }
+  shell_link->Release();
 }
 
 void FlutterWindow::AddTrayIcon() {
@@ -461,8 +643,14 @@ void FlutterWindow::OnDestroy() {
   }
   UpdateGlobalHotkey(false);
   RemoveTrayIcon();
+  HWND hwnd = GetHandle();
+  if (drag_accept_enabled_) {
+    if (hwnd != nullptr) {
+      ::DragAcceptFiles(hwnd, FALSE);
+    }
+    drag_accept_enabled_ = false;
+  }
   if (clipboard_listener_added_) {
-    HWND hwnd = GetHandle();
     if (hwnd != nullptr) {
       ::RemoveClipboardFormatListener(hwnd);
     }
@@ -512,6 +700,64 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
           "onQuickSendHotkey", std::make_unique<flutter::EncodableValue>());
     }
     return 0;
+  }
+
+  if (message == WM_DROPFILES) {
+    HDROP hdrop = reinterpret_cast<HDROP>(wparam);
+    UINT count = ::DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+    if (count > static_cast<UINT>(kMaxBatchFiles)) {
+      count = static_cast<UINT>(kMaxBatchFiles);
+    }
+    std::vector<std::string> dropped;
+    dropped.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+      UINT len = ::DragQueryFileW(hdrop, i, nullptr, 0);
+      if (len == 0) {
+        continue;
+      }
+      std::wstring wpath(static_cast<size_t>(len) + 1, L'\0');
+      UINT copied = ::DragQueryFileW(hdrop, i, wpath.data(), len + 1);
+      if (copied > 0) {
+        wpath.resize(copied);
+        std::string utf8 = Utf8FromUtf16(wpath.c_str());
+        if (!utf8.empty()) {
+          dropped.push_back(std::move(utf8));
+        }
+      }
+    }
+    ::DragFinish(hdrop);
+    if (!dropped.empty()) {
+      EnqueueSharedFilePathsUtf8(dropped, /*notify_flutter=*/true);
+    }
+    return 0;
+  }
+
+  if (message == WM_COPYDATA) {
+    const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+    if (cds != nullptr && cds->dwData == kCopyDataShareFilesMagic &&
+        cds->lpData != nullptr && cds->cbData > 0 &&
+        cds->cbData <= 64 * 1024) {
+      std::string payload(static_cast<const char*>(cds->lpData),
+                          static_cast<size_t>(cds->cbData));
+      std::vector<std::string> forwarded;
+      size_t start = 0;
+      while (start < payload.size() && forwarded.size() < kMaxBatchFiles) {
+        size_t nl = payload.find('\n', start);
+        size_t end = (nl == std::string::npos) ? payload.size() : nl;
+        if (end > start) {
+          forwarded.push_back(payload.substr(start, end - start));
+        }
+        if (nl == std::string::npos) {
+          break;
+        }
+        start = nl + 1;
+      }
+      if (!forwarded.empty()) {
+        RestoreMainWindow();
+        EnqueueSharedFilePathsUtf8(forwarded, /*notify_flutter=*/true);
+      }
+      return TRUE;
+    }
   }
 
   if (activate_instance_message_ != 0 &&

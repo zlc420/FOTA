@@ -128,6 +128,7 @@ jobs:
           $hex = [System.BitConverter]::ToString($exeBytes).Replace("-", "")
           $expected = @(
             ("FOTA " + [char]0x9694 + [char]0x7A7A + [char]0x4F20 + [char]0x9001),
+            ("FOTA " + [char]0x9694 + [char]0x7A7A + [char]0x4F20 + [char]0x9001 + ".lnk"),
             ("" + [char]0x6253 + [char]0x5F00 + " FOTA " + [char]0x4E3B + [char]0x754C + [char]0x9762),
             ("" + [char]0x4E00 + [char]0x952E + [char]0x53D1 + [char]0x9001 + [char]0x526A + [char]0x8D34 + [char]0x677F),
             ("" + [char]0x9000 + [char]0x51FA + " FOTA")

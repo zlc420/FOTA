@@ -7,6 +7,7 @@ import 'ui/pages/history_page.dart';
 import 'ui/pages/home_page.dart';
 import 'ui/theme/fota_theme.dart';
 import 'ui/widgets/pairing_sheet.dart';
+import 'ui/widgets/target_device_picker_sheet.dart';
 
 class FotaApp extends StatefulWidget {
   const FotaApp({super.key, this.router});
@@ -21,6 +22,8 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
   late final TransferRouter _router;
   late final bool _ownsRouter;
   int _selectedIndex = 0;
+  int? _showingTargetSelectionId;
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final GlobalKey<ScaffoldMessengerState> _messengerKey =
       GlobalKey<ScaffoldMessengerState>();
   StreamSubscription<String>? _noticeSub;
@@ -33,6 +36,9 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
     _router = widget.router ?? TransferRouter();
     _router.addListener(_onRouterChanged);
     _noticeSub = _router.notices.listen(_showNotice);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _presentTargetPickerIfNeeded();
+    });
   }
 
   void _showNotice(String message) {
@@ -51,12 +57,40 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
 
   void _onRouterChanged() {
     final hasSharedDraft = _router.pendingSharedDraft != null ||
-        _router.pendingSharedFileDraft != null;
+        _router.pendingSharedFileDraft != null ||
+        _router.activeTargetSelection != null;
     if (hasSharedDraft && _selectedIndex != 0 && mounted) {
       setState(() {
         _selectedIndex = 0;
       });
     }
+    _presentTargetPickerIfNeeded();
+  }
+
+  void _presentTargetPickerIfNeeded() {
+    if (!mounted) return;
+    final pending = _router.activeTargetSelection;
+    if (pending == null || _showingTargetSelectionId == pending.id) {
+      return;
+    }
+    _showingTargetSelectionId = pending.id;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final navCtx = _navigatorKey.currentContext;
+      final current = _router.activeTargetSelection;
+      if (navCtx == null || current == null || current.id != pending.id) {
+        _showingTargetSelectionId = null;
+        return;
+      }
+      try {
+        await showTargetDevicePickerSheet(navCtx, _router, current);
+      } finally {
+        _showingTargetSelectionId = null;
+        if (mounted && _router.activeTargetSelection != null) {
+          _presentTargetPickerIfNeeded();
+        }
+      }
+    });
   }
 
   @override
@@ -82,6 +116,7 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
     return MaterialApp(
       title: 'FOTA 隔空传送',
       debugShowCheckedModeBanner: false,
+      navigatorKey: _navigatorKey,
       scaffoldMessengerKey: _messengerKey,
       theme: FotaTheme.light(),
       home: AnimatedBuilder(

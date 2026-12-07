@@ -8,6 +8,8 @@
 
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
 
 #include "win32_window.h"
 
@@ -16,11 +18,14 @@
 // - Global clipboard quick-send hotkey (`Ctrl+Alt+S`)
 // - Native file picker (`GetOpenFileNameW`) & Downloads directory resolution
 // - Clipboard change notifications (`AddClipboardFormatListener`) and
-//   single-instance activation of the existing window
+//   single-instance activation / `WM_COPYDATA` file forwarding
+// - Explorer drag-and-drop (`WM_DROPFILES`) and `SendTo` shortcut registration
 class FlutterWindow : public Win32Window {
  public:
   explicit FlutterWindow(const flutter::DartProject& project);
   virtual ~FlutterWindow();
+
+  void EnqueueInitialSharedFiles(std::vector<std::string> utf8_paths);
 
  protected:
   bool OnCreate() override;
@@ -36,6 +41,9 @@ class FlutterWindow : public Win32Window {
   };
 
   void SetupPlatformChannel();
+  void EnqueueSharedFilePathsUtf8(const std::vector<std::string>& utf8_paths,
+                                  bool notify_flutter);
+  void EnsureSendToShortcut();
   void AddTrayIcon();
   void RemoveTrayIcon();
   void RestoreMainWindow();
@@ -47,10 +55,12 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       platform_channel_;
   std::shared_ptr<BridgeSharedState> bridge_state_;
+  std::vector<std::string> pending_shared_file_paths_;
 
   UINT taskbar_created_message_ = 0;
   UINT activate_instance_message_ = 0;
   bool clipboard_listener_added_ = false;
+  bool drag_accept_enabled_ = false;
   bool tray_added_ = false;
   bool hotkey_registered_ = false;
   bool minimize_to_tray_ = true;

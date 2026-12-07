@@ -26,6 +26,7 @@ class MainActivity : FlutterActivity() {
         private const val MULTICAST_TAG = "fota_lan_discovery"
         private const val MAX_SHARED_TEXT_CHARS = 65536
         private const val MAX_FILE_BYTES = 20L * 1024L * 1024L // 20 MiB
+        private const val MAX_BATCH_FILES = 20
         private const val REQ_PICK_FILE = 49201
         private const val REQ_EXPORT_FILE = 49202
     }
@@ -34,11 +35,11 @@ class MainActivity : FlutterActivity() {
     private var methodChannel: MethodChannel? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pendingSharedText: String? = null
-    private var pendingSharedFile: Map<String, Any>? = null
+    private val pendingSharedFiles = ArrayDeque<Map<String, Any>>()
+    private var pendingShareRejectionReason: String? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingExportResult: MethodChannel.Result? = null
     private var pendingExportSourceFile: File? = null
-    private var shareGeneration: Long = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -92,9 +93,16 @@ class MainActivity : FlutterActivity() {
                     result.success(text)
                 }
                 "consumeSharedFile" -> {
-                    val fileMap = pendingSharedFile
-                    pendingSharedFile = null
-                    result.success(fileMap)
+                    val next = if (pendingSharedFiles.isEmpty()) null else pendingSharedFiles.removeFirst()
+                    result.success(next)
+                }
+                "consumeSharedFiles" -> {
+                    val batch = ArrayList<Map<String, Any>>(pendingSharedFiles)
+                    pendingSharedFiles.clear()
+                    result.success(batch)
+                }
+                "showMainWindow" -> {
+                    result.success(true)
                 }
                 "pickFile" -> {
                     if (pendingPickResult != null) {
@@ -181,8 +189,13 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        if (pendingSharedFile != null) {
+        if (pendingSharedFiles.isNotEmpty()) {
             channel.invokeMethod("onSharedFileAvailable", null)
+        }
+        val rejection = pendingShareRejectionReason
+        if (rejection != null) {
+            pendingShareRejectionReason = null
+            channel.invokeMethod("onShareIntakeRejected", rejection)
         }
     }
 
@@ -334,24 +347,63 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun captureSendIntent(incoming: Intent?, notifyFlutter: Boolean) {
-        if (incoming == null || incoming.action != Intent.ACTION_SEND) return
+        if (incoming == null) return
+        val action = incoming.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+            return
+        }
         val mime = incoming.type ?: ""
 
-        // 1. Prefer EXTRA_STREAM when sharing an image or binary file:
-        val streamUri = extractStreamUri(incoming)
+        // 1. Prefer EXTRA_STREAM (single or multi-file share of any MIME type):
+        val rawUris = if (action == Intent.ACTION_SEND_MULTIPLE) {
+            extractStreamUris(incoming)
+        } else {
+            extractStreamUri(incoming)?.let { listOf(it) } ?: emptyList()
+        }
         incoming.removeExtra(Intent.EXTRA_STREAM)
-        if (streamUri != null) {
+        if (rawUris.isNotEmpty()) {
             incoming.removeExtra(Intent.EXTRA_TEXT)
-            val gen = ++shareGeneration
+            val cappedUris = rawUris.take(MAX_BATCH_FILES)
+            val truncatedCount = (rawUris.size - cappedUris.size).coerceAtLeast(0)
             intakeExecutor.execute {
-                val copied = copyExternalContentUriSafely(streamUri, "shared_intake", mime)
-                if (copied != null) {
-                    runOnUiThread {
-                        if (gen == shareGeneration && !isDestroyed) {
-                            pendingSharedFile = copied
-                            if (notifyFlutter || methodChannel != null) {
-                                methodChannel?.invokeMethod("onSharedFileAvailable", null)
+                val copiedBatch = ArrayList<Map<String, Any>>(cappedUris.size)
+                var rejectedCount = 0
+                for (uri in cappedUris) {
+                    val copied = copyExternalContentUriSafely(uri, "shared_intake", mime)
+                    if (copied != null) {
+                        copiedBatch.add(copied)
+                    } else {
+                        rejectedCount++
+                    }
+                }
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    if (copiedBatch.isNotEmpty()) {
+                        for (item in copiedBatch) {
+                            while (pendingSharedFiles.size >= MAX_BATCH_FILES) {
+                                pendingSharedFiles.removeFirst()
                             }
+                            pendingSharedFiles.addLast(item)
+                        }
+                        if (notifyFlutter || methodChannel != null) {
+                            methodChannel?.invokeMethod("onSharedFileAvailable", null)
+                        }
+                    }
+                    if (rejectedCount > 0 || truncatedCount > 0) {
+                        val msg = buildString {
+                            if (rejectedCount > 0) {
+                                append("${rejectedCount} 个文件超过 20 MB 上限或无法读取")
+                            }
+                            if (truncatedCount > 0) {
+                                if (isNotEmpty()) append("；")
+                                append("单次最多同时分享 ${MAX_BATCH_FILES} 个文件")
+                            }
+                        }
+                        val ch = methodChannel
+                        if (ch != null) {
+                            ch.invokeMethod("onShareIntakeRejected", msg)
+                        } else {
+                            pendingShareRejectionReason = msg
                         }
                     }
                 }
@@ -359,14 +411,14 @@ class MainActivity : FlutterActivity() {
             return
         }
 
-        // 2. Otherwise handle plain text sharing:
-        if (!mime.startsWith("text/", ignoreCase = true)) return
+        // 2. Otherwise handle shared text/link from any app (even if mime is */*):
+        if (action != Intent.ACTION_SEND) return
         val rawText = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         incoming.removeExtra(Intent.EXTRA_TEXT)
         if (rawText.isNullOrBlank()) return
 
         pendingSharedText = truncateUtf16Safe(rawText, MAX_SHARED_TEXT_CHARS)
-        if (notifyFlutter) {
+        if (notifyFlutter || methodChannel != null) {
             methodChannel?.invokeMethod("onSharedTextAvailable", null)
         }
     }
@@ -378,6 +430,16 @@ class MainActivity : FlutterActivity() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(Intent.EXTRA_STREAM)
         }
+    }
+
+    private fun extractStreamUris(intent: Intent): List<Uri> {
+        val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+        }
+        return list?.filterNotNull() ?: emptyList()
     }
 
     /**
@@ -420,9 +482,11 @@ class MainActivity : FlutterActivity() {
                 if (!intakeDir.exists()) {
                     intakeDir.mkdirs()
                 }
+                val nowMs = System.currentTimeMillis()
                 intakeDir.listFiles()
                     ?.sortedByDescending { it.lastModified() }
-                    ?.drop(3)
+                    ?.drop(MAX_BATCH_FILES + 5)
+                    ?.filter { nowMs - it.lastModified() > 120_000L }
                     ?.forEach { runCatching { it.delete() } }
 
                 val tempFile = File(intakeDir, "intake_${UUID.randomUUID()}.tmp")

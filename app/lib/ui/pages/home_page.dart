@@ -28,7 +28,7 @@ class _HomePageState extends State<HomePage> {
   final TextEditingController _textController = TextEditingController();
   bool _sending = false;
   int _draftRevision = 0;
-  SharedFileAttachment? _attachedFile;
+  List<SharedFileAttachment> _attachedFiles = const <SharedFileAttachment>[];
   int _fileDraftRevision = 0;
 
   @override
@@ -74,16 +74,17 @@ class _HomePageState extends State<HomePage> {
       );
     }
 
-    final fileDraft = widget.router.consumeSharedFileDraft();
-    if (fileDraft != null) {
+    final fileDrafts = widget.router.consumeSharedFileDrafts();
+    if (fileDrafts.isNotEmpty) {
       setState(() {
         _fileDraftRevision++;
-        _attachedFile = fileDraft;
+        _attachedFiles = fileDrafts;
       });
+      final label = fileDrafts.length == 1
+          ? '已载入文件「${fileDrafts.first.fileName}」，点击发送文件即可传送'
+          : '已载入 ${fileDrafts.length} 个文件，点击发送文件即可传送';
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('已载入文件「${fileDraft.fileName}」，点击发送文件即可传送'),
-        ),
+        SnackBar(content: Text(label)),
       );
     }
   }
@@ -96,8 +97,15 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _sendClipboard({PeerDevice? target}) async {
+    final online = widget.router.onlineTrustedPeers;
+    if (target == null && online.length >= 2) {
+      await widget.router.quickDispatchClipboard();
+      return;
+    }
     setState(() => _sending = true);
-    final result = await widget.router.sendClipboard(target: target);
+    final result = await widget.router.sendClipboard(
+      target: target ?? (online.length == 1 ? online.single : null),
+    );
     if (!mounted) return;
     setState(() => _sending = false);
     ScaffoldMessenger.of(context)
@@ -106,9 +114,19 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _sendText({PeerDevice? target}) async {
     final text = _textController.text;
+    final online = widget.router.onlineTrustedPeers;
+    if (target == null && text.trim().isNotEmpty && online.length >= 2) {
+      _draftRevision++;
+      _textController.clear();
+      await widget.router.quickDispatchText(text, waitForPeer: false);
+      return;
+    }
     final sentRevision = _draftRevision;
     setState(() => _sending = true);
-    final result = await widget.router.sendText(text, target: target);
+    final result = await widget.router.sendText(
+      text,
+      target: target ?? (online.length == 1 ? online.single : null),
+    );
     if (!mounted) return;
     setState(() => _sending = false);
     if (result.shouldClearComposer &&
@@ -124,36 +142,60 @@ class _HomePageState extends State<HomePage> {
   Future<void> _pickFile() async {
     final picked = await widget.router.pickFile();
     if (!mounted || picked == null) return;
-    setState(() {
-      _fileDraftRevision++;
-      _attachedFile = picked;
-    });
+    await widget.router.quickDispatchFiles(
+      <SharedFileAttachment>[picked],
+      waitForPeer: false,
+    );
   }
 
-  Future<void> _sendAttachedFile({PeerDevice? target}) async {
-    final attachment = _attachedFile;
-    if (attachment == null) return;
+  Future<void> _sendAttachedFiles({PeerDevice? target}) async {
+    final attachments = _attachedFiles;
+    if (attachments.isEmpty) return;
+    final online = widget.router.onlineTrustedPeers;
+    if (target == null && online.length >= 2) {
+      setState(() {
+        _fileDraftRevision++;
+        _attachedFiles = const <SharedFileAttachment>[];
+      });
+      await widget.router.quickDispatchFiles(attachments, waitForPeer: false);
+      return;
+    }
+
     final sentFileRevision = _fileDraftRevision;
+    final effectiveTarget =
+        target ?? (online.length == 1 ? online.single : null);
 
     setState(() => _sending = true);
-    final result = await widget.router.sendFile(
-      File(attachment.path),
-      preferredFileName: attachment.fileName,
-      mimeHint: attachment.mimeType,
-      target: target,
-    );
+    final remainingFailed = <SharedFileAttachment>[];
+    SendResult lastResult = const SendResult(message: '');
+    for (final attachment in attachments) {
+      lastResult = await widget.router.sendFile(
+        File(attachment.path),
+        preferredFileName: attachment.fileName,
+        mimeHint: attachment.mimeType,
+        target: effectiveTarget,
+      );
+      if (!lastResult.shouldClearComposer) {
+        remainingFailed.add(attachment);
+      }
+    }
     if (!mounted) return;
     setState(() {
       _sending = false;
-      if (result.shouldClearComposer &&
-          _fileDraftRevision == sentFileRevision &&
-          _attachedFile?.path == attachment.path) {
+      if (_fileDraftRevision == sentFileRevision) {
         _fileDraftRevision++;
-        _attachedFile = null;
+        _attachedFiles = List<SharedFileAttachment>.unmodifiable(
+          remainingFailed,
+        );
       }
     });
+    final msg = attachments.length == 1
+        ? lastResult.message
+        : (remainingFailed.isEmpty
+            ? '全部 ${attachments.length} 个文件已发送（${lastResult.message}）'
+            : '已发送 ${attachments.length - remainingFailed.length}/${attachments.length} 个文件，失败项已保留');
     ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(result.message)));
+        .showSnackBar(SnackBar(content: Text(msg)));
   }
 
   IconData _platformIcon(DevicePlatform platform) {
@@ -205,7 +247,9 @@ class _HomePageState extends State<HomePage> {
     final trustedList =
         router.settings.trustedPeers.values.toList(growable: false);
     final isPaired = trustedList.isNotEmpty;
-    final attachment = _attachedFile;
+    final attachments = _attachedFiles;
+    final showDesktop = widget.showDesktopOptionsOverride ??
+        (PlatformAdapter.currentPlatform == DevicePlatform.windows);
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
@@ -332,7 +376,7 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ),
               ),
-              if (attachment != null) ...[
+              if (attachments.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 Container(
                   padding: const EdgeInsets.symmetric(
@@ -346,7 +390,7 @@ class _HomePageState extends State<HomePage> {
                   child: Row(
                     children: [
                       Icon(
-                        attachment.isImage
+                        attachments.length == 1 && attachments.first.isImage
                             ? Icons.image_outlined
                             : Icons.insert_drive_file_outlined,
                         size: 20,
@@ -358,7 +402,9 @@ class _HomePageState extends State<HomePage> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              attachment.fileName,
+                              attachments.length == 1
+                                  ? attachments.first.fileName
+                                  : '${attachments.first.fileName} 等 ${attachments.length} 个文件',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -369,7 +415,10 @@ class _HomePageState extends State<HomePage> {
                             ),
                             Text(
                               SharedFileAttachment.formatBytes(
-                                attachment.sizeBytes,
+                                attachments.fold<int>(
+                                  0,
+                                  (sum, f) => sum + f.sizeBytes,
+                                ),
                               ),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
@@ -383,7 +432,7 @@ class _HomePageState extends State<HomePage> {
                       ),
                       const SizedBox(width: 6),
                       FilledButton.tonal(
-                        onPressed: _sending ? null : () => _sendAttachedFile(),
+                        onPressed: _sending ? null : () => _sendAttachedFiles(),
                         style: FilledButton.styleFrom(
                           visualDensity: VisualDensity.compact,
                           padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -398,7 +447,8 @@ class _HomePageState extends State<HomePage> {
                             ? null
                             : () => setState(() {
                                   _fileDraftRevision++;
-                                  _attachedFile = null;
+                                  _attachedFiles =
+                                      const <SharedFileAttachment>[];
                                 }),
                       ),
                     ],
@@ -448,6 +498,16 @@ class _HomePageState extends State<HomePage> {
                   ),
                 ],
               ),
+              if (showDesktop) ...[
+                const SizedBox(height: 8),
+                const Text(
+                  '支持把任意文件/照片直接拖入窗口，或右键文件「发送到 → FOTA 隔空传送」即刻发送',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: FotaPalette.textSecondary,
+                  ),
+                ),
+              ],
             ],
           ),
         ),
@@ -497,10 +557,10 @@ class _HomePageState extends State<HomePage> {
                           trustedList[i].platform,
                     ),
                     sending: _sending,
-                    hasAttachment: attachment != null,
+                    hasAttachment: attachments.isNotEmpty,
                     onQuickSend: (peer) {
-                      if (attachment != null) {
-                        _sendAttachedFile(target: peer);
+                      if (attachments.isNotEmpty) {
+                        _sendAttachedFiles(target: peer);
                       } else if (_textController.text.trim().isNotEmpty) {
                         _sendText(target: peer);
                       } else {

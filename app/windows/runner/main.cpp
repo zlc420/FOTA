@@ -2,9 +2,45 @@
 #include <flutter/flutter_view_controller.h>
 #include <flutter_windows.h>
 #include <windows.h>
+#include <shellapi.h>
+
+#include <string>
+#include <vector>
 
 #include "flutter_window.h"
 #include "utils.h"
+
+namespace {
+
+constexpr ULONG_PTR kCopyDataShareFilesMagic = 0x464F5441;  // 'FOTA'
+constexpr size_t kMaxCliSharedFiles = 20;
+
+std::vector<std::string> CollectCliSharedFilesUtf8() {
+  std::vector<std::string> files;
+  int argc = 0;
+  LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+  if (argv == nullptr) {
+    return files;
+  }
+  for (int i = 1; i < argc && files.size() < kMaxCliSharedFiles; ++i) {
+    const wchar_t* arg = argv[i];
+    if (arg == nullptr || arg[0] == L'\0' || arg[0] == L'-') {
+      continue;
+    }
+    WIN32_FILE_ATTRIBUTE_DATA attr = {};
+    if (::GetFileAttributesExW(arg, GetFileExInfoStandard, &attr) &&
+        (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      std::string utf8 = Utf8FromUtf16(arg);
+      if (!utf8.empty()) {
+        files.push_back(std::move(utf8));
+      }
+    }
+  }
+  ::LocalFree(argv);
+  return files;
+}
+
+}  // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
@@ -14,10 +50,13 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     CreateAndAttachConsole();
   }
 
+  std::vector<std::string> cli_shared_files = CollectCliSharedFilesUtf8();
+
   // Single-instance guard: launching FOTA again (for example from the desktop
-  // shortcut while the first instance is hidden in the tray) must not start a
-  // second process that competes for the LAN HTTP/UDP ports and splits
-  // inbound transfers. Instead, ask the running instance to show its window.
+  // shortcut or Explorer "Send to -> FOTA" while the first instance is hidden
+  // in the tray) must not start a second process that competes for the LAN
+  // HTTP/UDP ports. Forward any shared file paths via WM_COPYDATA and surface
+  // the existing window.
   // "FOTA 隔空传送" encoded via explicit UTF-16 code units so the Win32 title
   // bar and single-instance lookup never suffer code-page mojibake.
   constexpr wchar_t kWindowTitle[] = L"FOTA \u9694\u7A7A\u4F20\u9001";
@@ -30,13 +69,32 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
         ::RegisterWindowMessageW(L"FOTA_ACTIVATE_EXISTING_INSTANCE_v1");
     HWND existing =
         ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", kWindowTitle);
-    if (existing != nullptr && activate_message != 0) {
+    if (existing != nullptr) {
       DWORD existing_pid = 0;
       ::GetWindowThreadProcessId(existing, &existing_pid);
       if (existing_pid != 0) {
         ::AllowSetForegroundWindow(existing_pid);
       }
-      ::PostMessageW(existing, activate_message, 0, 0);
+      if (!cli_shared_files.empty()) {
+        std::string payload;
+        for (size_t i = 0; i < cli_shared_files.size(); ++i) {
+          if (i > 0) {
+            payload.push_back('\n');
+          }
+          payload.append(cli_shared_files[i]);
+        }
+        COPYDATASTRUCT cds = {};
+        cds.dwData = kCopyDataShareFilesMagic;
+        cds.cbData = static_cast<DWORD>(payload.size());
+        cds.lpData = payload.data();
+        DWORD_PTR send_result = 0;
+        ::SendMessageTimeoutW(existing, WM_COPYDATA, 0,
+                              reinterpret_cast<LPARAM>(&cds),
+                              SMTO_ABORTIFHUNG, 3000, &send_result);
+      }
+      if (activate_message != 0) {
+        ::PostMessageW(existing, activate_message, 0, 0);
+      }
     }
     ::CloseHandle(single_instance_mutex);
     return EXIT_SUCCESS;
@@ -114,6 +172,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   FlutterWindow window(project);
+  if (!cli_shared_files.empty()) {
+    window.EnqueueInitialSharedFiles(std::move(cli_shared_files));
+  }
   Win32Window::Point origin(origin_x, origin_y);
   Win32Window::Size size(win_width, win_height);
   if (!window.Create(kWindowTitle, origin, size)) {
