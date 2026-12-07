@@ -131,6 +131,23 @@ class _DelayedLoadSettingsStore implements SettingsStore {
   Future<AppSettings> resetCredentials() async => _stored;
 }
 
+class _GatedClipboardSyncStore implements ClipboardSyncStore {
+  String? digest;
+  Future<void> Function(String value)? onBeforeWrite;
+
+  @override
+  Future<String?> readDigest() async => digest;
+
+  @override
+  Future<void> writeDigest(String value) async {
+    final hook = onBeforeWrite;
+    if (hook != null) {
+      await hook(value);
+    }
+    digest = value;
+  }
+}
+
 AppSettings _settings(String name) => AppSettings(
       deviceId: AppSettings.generateDeviceId(),
       deviceSecret: AppSettings.generateDeviceSecret(),
@@ -1776,6 +1793,137 @@ void main() {
       expect(
         router.sentTexts.last,
         equals(('第二次多端剪贴板（笔记本离线后复制）', peer2Id)),
+      );
+    });
+
+    test('concurrent incoming text transfers serialize digest updates with '
+        'clipboard writes, skip superseded epochs, and never echo back',
+        () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_p4_in_ser_');
+      addTearDown(() => tempDir.delete(recursive: true));
+
+      final phoneSettings = _settings('Phone-Concurrent-Rx');
+      final pcSettings = _settings('PC-Concurrent-Tx');
+      final phoneBridge = NoopPlatformBridge(
+        defaultReceiveDirectory: '${tempDir.path}/phone_rx',
+      );
+      final pcBridge = NoopPlatformBridge(
+        defaultReceiveDirectory: '${tempDir.path}/pc_rx',
+      );
+      final phoneSyncStore = _GatedClipboardSyncStore();
+
+      String? phoneClip;
+      final writtenClips = <String>[];
+      Future<void> Function(String text)? writerGate;
+
+      final phone = TransferRouter(
+        initialSettings: phoneSettings,
+        settingsStore: InMemorySettingsStore(phoneSettings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: phoneBridge,
+        clipboardSyncStore: phoneSyncStore,
+        clipboardReader: () async => phoneClip,
+        clipboardWriter: (text) async {
+          final gate = writerGate;
+          if (gate != null) {
+            await gate(text);
+          }
+          phoneClip = text;
+          writtenClips.add(text);
+          // Simulate Windows WM_CLIPBOARDUPDATE firing on every clipboard write:
+          phoneBridge.triggerClipboardCheckForTest();
+        },
+        primeClipboardOnStart: false,
+        autoStart: false,
+      );
+      final pc = TransferRouter(
+        initialSettings: pcSettings,
+        settingsStore: InMemorySettingsStore(pcSettings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: pcBridge,
+        clipboardSyncStore: InMemoryClipboardSyncStore(),
+        clipboardReader: () async => null,
+        clipboardWriter: (_) async {},
+        primeClipboardOnStart: false,
+        autoStart: false,
+      );
+      addTearDown(phone.dispose);
+      addTearDown(pc.dispose);
+
+      await phone.initialize();
+      await pc.initialize();
+      await phone.pairWithCode(
+        pc.activePairingCode!.code,
+        extraDiscoveryPorts: [pc.lanDiscoveryBoundPort!],
+      );
+      await _waitUntil(
+        () =>
+            phone.onlineTrustedPeers.isNotEmpty &&
+            pc.onlineTrustedPeers.isNotEmpty,
+      );
+
+      // 1. Transfer 1 pauses during digest persistence while Transfer 2 arrives:
+      final firstWriteEntered = Completer<void>();
+      final releaseFirstWrite = Completer<void>();
+      phoneSyncStore.onBeforeWrite = (_) async {
+        if (!firstWriteEntered.isCompleted) {
+          phoneSyncStore.onBeforeWrite = null;
+          firstWriteEntered.complete();
+          await releaseFirstWrite.future;
+        }
+      };
+
+      final f1 = pc.sendText('第一条旧入站文字');
+      await firstWriteEntered.future;
+      final f2 = pc.sendText('第二条新入站文字');
+      await _waitUntil(() => phone.history.length >= 2);
+      releaseFirstWrite.complete();
+
+      final r12 = await Future.wait([f1, f2]);
+      expect(r12[0].deliveredCount, equals(1));
+      expect(r12[1].deliveredCount, equals(1));
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+
+      // Superseded Transfer 1 must NEVER overwrite Transfer 2 on the clipboard:
+      expect(writtenClips, equals(['第二条新入站文字']));
+      expect(phoneClip, equals('第二条新入站文字'));
+      expect(
+        pc.history.where((r) => r.direction == TransferDirection.received),
+        isEmpty,
+      );
+
+      // 2. Transfer 3 pauses mid-clipboardWriter while Transfer 4 arrives behind
+      //    it, firing WM_CLIPBOARDUPDATE right between the two serialized writes:
+      final writerEntered = Completer<void>();
+      final releaseWriter = Completer<void>();
+      writerGate = (text) async {
+        if (text == '第三条入站文字' && !writerEntered.isCompleted) {
+          writerGate = null;
+          writerEntered.complete();
+          await releaseWriter.future;
+        }
+      };
+
+      final f3 = pc.sendText('第三条入站文字');
+      await writerEntered.future;
+      final f4 = pc.sendText('第四条最新入站文字');
+      await _waitUntil(() => phone.history.length >= 4);
+      releaseWriter.complete();
+
+      final r34 = await Future.wait([f3, f4]);
+      expect(r34[0].deliveredCount, equals(1));
+      expect(r34[1].deliveredCount, equals(1));
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+
+      expect(phoneClip, equals('第四条最新入站文字'));
+      expect(
+        writtenClips.sublist(1),
+        equals(['第三条入站文字', '第四条最新入站文字']),
+      );
+      // Neither transient '第三条入站文字' nor '第四条最新入站文字' is echoed back:
+      expect(
+        pc.history.where((r) => r.direction == TransferDirection.received),
+        isEmpty,
       );
     });
   });

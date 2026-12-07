@@ -269,6 +269,7 @@ class TransferRouter extends ChangeNotifier {
   DateTime? _clipboardRetryNotBefore;
   bool _clipboardDigestLoaded = false;
   Future<void> _clipboardOp = Future<void>.value();
+  Future<void> _incomingClipboardOp = Future<void>.value();
   Future<void> _clipboardDigestWriteOp = Future<void>.value();
   int _autoSendInFlight = 0;
   String? _lastSendFailureReason;
@@ -794,10 +795,14 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
-  Future<void> _rememberClipboardDigest(String text) async {
-    final epoch = ++_clipboardDigestEpoch;
+  Future<bool> _rememberClipboardDigest(
+    String text, {
+    int? assignedEpoch,
+  }) async {
+    final epoch = assignedEpoch ?? ++_clipboardDigestEpoch;
+    if (epoch != _clipboardDigestEpoch) return false;
     final digest = await _clipboardDigestOf(text);
-    if (epoch != _clipboardDigestEpoch) return;
+    if (epoch != _clipboardDigestEpoch) return false;
     _lastClipboardDigest = digest;
     _partialClipboardDigest = null;
     _partialClipboardGen = null;
@@ -809,6 +814,7 @@ class TransferRouter extends ChangeNotifier {
       }
     });
     await _clipboardDigestWriteOp;
+    return epoch == _clipboardDigestEpoch;
   }
 
   Future<void> _recordClipboardDelivered(
@@ -862,6 +868,14 @@ class TransferRouter extends ChangeNotifier {
   Future<void> _syncClipboardIfChanged() async {
     if (_disposed) return;
     await _settingsReady.future;
+    // Drain any in-flight incoming clipboard digest + OS clipboard write first
+    // so a transient WM_CLIPBOARDUPDATE never observes stale clipboard text
+    // against a newer remembered digest.
+    Future<void> pendingIncoming;
+    do {
+      pendingIncoming = _incomingClipboardOp;
+      await pendingIncoming;
+    } while (!identical(pendingIncoming, _incomingClipboardOp) && !_disposed);
     bool isEligible() =>
         !_disposed &&
         _storageError == null &&
@@ -1929,14 +1943,38 @@ class TransferRouter extends ChangeNotifier {
     if (_settings.clipboardSync &&
         record.kind == TransferKind.text &&
         record.direction == TransferDirection.received) {
-      try {
-        // Remember the digest first so the resulting local clipboard change is
-        // never echoed back to the sender.
-        await _rememberClipboardDigest(record.content);
-        await _clipboardWriter(record.content);
-      } catch (_) {
-        // Ignore clipboard errors in headless/test environments.
-      }
+      final incomingEpoch = ++_clipboardDigestEpoch;
+      final writeDone = Completer<void>();
+      _incomingClipboardOp = _incomingClipboardOp.then((_) async {
+        try {
+          if (_disposed ||
+              !_settings.clipboardSync ||
+              expectedGen != _pairingGeneration ||
+              incomingEpoch != _clipboardDigestEpoch) {
+            return;
+          }
+          // Remember the digest first so the resulting local clipboard change
+          // is never echoed back, and skip writing if a newer transfer
+          // superseded this epoch while digest hashing or persistence ran.
+          final stillCurrent = await _rememberClipboardDigest(
+            record.content,
+            assignedEpoch: incomingEpoch,
+          );
+          if (!stillCurrent ||
+              _disposed ||
+              !_settings.clipboardSync ||
+              expectedGen != _pairingGeneration ||
+              incomingEpoch != _clipboardDigestEpoch) {
+            return;
+          }
+          await _clipboardWriter(record.content);
+        } catch (_) {
+          // Ignore clipboard errors in headless/test environments.
+        } finally {
+          writeDone.complete();
+        }
+      });
+      await writeDone.future;
     }
     if (!_disposed) {
       notifyListeners();
