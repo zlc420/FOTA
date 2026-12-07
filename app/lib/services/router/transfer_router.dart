@@ -36,12 +36,16 @@ class TransferRouter extends ChangeNotifier {
     Duration lanRequestTimeout = ProtocolConstants.lanRequestTimeout,
     Duration lanFileChunkTimeout = ProtocolConstants.lanFileChunkTimeout,
     Duration pairingCodeTtl = ProtocolConstants.pairingCodeTtl,
+    this.pairingSeekTimeout = const Duration(milliseconds: 650),
+    String? officialRelayUrl,
     bool autoStart = true,
   })  : _settingsStore = settingsStore ?? SecureSettingsStore(),
         _replayStore = replayStore ?? PrefsReplayStore(),
         _ownsPlatformBridge = platformBridge == null,
         _platformBridge = platformBridge ?? MethodChannelPlatformBridge(),
         _hasExplicitSettings = initialSettings != null,
+        _officialRelayUrl =
+            (officialRelayUrl ?? ProtocolConstants.officialRelayUrl).trim(),
         _settings = initialSettings ??
             AppSettings(
               deviceId: AppSettings.generateDeviceId(),
@@ -50,7 +54,9 @@ class TransferRouter extends ChangeNotifier {
               deviceName: PlatformAdapter.defaultDeviceName,
               roomId: AppSettings.generateRoomId(),
               pairKey: AppSettings.generatePairKey(),
-              relayUrl: ProtocolConstants.officialRelayUrl.trim(),
+              relayUrl:
+                  (officialRelayUrl ?? ProtocolConstants.officialRelayUrl)
+                      .trim(),
             ),
         _cipher = cipher ?? AesGcmPayloadCipher() {
     _sharedTextSub = _platformBridge.sharedTextStream.listen((sharedText) {
@@ -140,6 +146,8 @@ class TransferRouter extends ChangeNotifier {
   final PlatformBridge _platformBridge;
   final bool _ownsPlatformBridge;
   final bool _hasExplicitSettings;
+  final Duration pairingSeekTimeout;
+  final String _officialRelayUrl;
   final PayloadCipher _cipher;
   late final InboundTransferGuard _inboundGuard;
   late final InboundFileCoordinator _inboundFileCoordinator;
@@ -314,13 +322,11 @@ class TransferRouter extends ChangeNotifier {
           needsSave = true;
         }
         if (!_hasExplicitSettings) {
-          final officialRelay = ProtocolConstants.officialRelayUrl.trim();
-          if (officialRelay.isNotEmpty && patched.relayUrl != officialRelay) {
-            patched = patched.copyWith(relayUrl: officialRelay);
+          if (_officialRelayUrl.isNotEmpty &&
+              AppSettings.validateRelayUrl(_officialRelayUrl).isValid &&
+              patched.relayUrl != _officialRelayUrl) {
+            patched = patched.copyWith(relayUrl: _officialRelayUrl);
             needsSave = true;
-          } else if (officialRelay.isEmpty && patched.relayUrl.isNotEmpty) {
-            // Keep programmatic test relay URLs when _hasExplicitSettings is true,
-            // while standard app launches follow official cloud service availability.
           }
           if (patched.routePreference != TransferRoutePreference.auto) {
             patched = patched.copyWith(
@@ -393,10 +399,28 @@ class TransferRouter extends ChangeNotifier {
   Future<void> resetCredentialsAndStart({bool startNetwork = true}) =>
       _runSettingsOp(() async {
         var fresh = await _settingsStore.resetCredentials();
+        var needsSave = false;
         final nativeName = await _platformBridge.getNativeDeviceName();
         if (nativeName != null &&
-            AppSettings.isPlaceholderDeviceName(fresh.deviceName)) {
+            fresh.deviceName != nativeName &&
+            (AppSettings.isPlaceholderDeviceName(fresh.deviceName) ||
+                fresh.deviceName == PlatformAdapter.defaultDeviceName)) {
           fresh = fresh.copyWith(deviceName: nativeName);
+          needsSave = true;
+        }
+        if (_officialRelayUrl.isNotEmpty &&
+            AppSettings.validateRelayUrl(_officialRelayUrl).isValid &&
+            fresh.relayUrl != _officialRelayUrl) {
+          fresh = fresh.copyWith(relayUrl: _officialRelayUrl);
+          needsSave = true;
+        }
+        if (fresh.routePreference != TransferRoutePreference.auto) {
+          fresh = fresh.copyWith(
+            routePreference: TransferRoutePreference.auto,
+          );
+          needsSave = true;
+        }
+        if (needsSave) {
           await _settingsStore.save(fresh);
         }
         _settings = fresh;
@@ -631,6 +655,7 @@ class TransferRouter extends ChangeNotifier {
 
     final candidates = await _lanDiscovery.seekPairingHosts(
       extraPorts: extraDiscoveryPorts,
+      timeout: pairingSeekTimeout,
     );
     if (candidates.isEmpty && normalized == _quickPairing.activeSession?.code) {
       throw const FormatException('这是本机的配对码，请输入另一台设备上的 8 位数字');

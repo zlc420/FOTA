@@ -214,6 +214,7 @@ class SecureSettingsStore implements SettingsStore {
         return migrated;
       }
 
+      final officialRelay = ProtocolConstants.officialRelayUrl.trim();
       final fresh = AppSettings(
         deviceId: AppSettings.generateDeviceId(),
         deviceSecret: AppSettings.generateDeviceSecret(),
@@ -221,7 +222,9 @@ class SecureSettingsStore implements SettingsStore {
         deviceName: PlatformAdapter.defaultDeviceName,
         roomId: AppSettings.generateRoomId(),
         pairKey: AppSettings.generatePairKey(),
-        relayUrl: '',
+        relayUrl: AppSettings.validateRelayUrl(officialRelay).isValid
+            ? officialRelay
+            : '',
       );
       await _saveUnlocked(fresh);
       return fresh;
@@ -448,6 +451,12 @@ class SecureSettingsStore implements SettingsStore {
     final prefs = await _prefsProvider();
     final legacyName = prefs.getString(_kLegacyDeviceName);
     final legacyRelay = (prefs.getString(_kLegacyRelayUrl) ?? '').trim();
+    final officialRelay = ProtocolConstants.officialRelayUrl.trim();
+    final resolvedRelay = AppSettings.validateRelayUrl(legacyRelay).isValid
+        ? legacyRelay
+        : (AppSettings.validateRelayUrl(officialRelay).isValid
+            ? officialRelay
+            : '');
     final fresh = AppSettings(
       deviceId: AppSettings.generateDeviceId(),
       deviceSecret: AppSettings.generateDeviceSecret(),
@@ -458,9 +467,7 @@ class SecureSettingsStore implements SettingsStore {
               : PlatformAdapter.defaultDeviceName,
       roomId: AppSettings.generateRoomId(),
       pairKey: AppSettings.generatePairKey(),
-      relayUrl: AppSettings.validateRelayUrl(legacyRelay).isValid
-          ? legacyRelay
-          : '',
+      relayUrl: resolvedRelay,
     );
     await _saveUnlocked(fresh);
     await _purgeLegacyKeys(prefs);
@@ -475,6 +482,7 @@ class InMemorySettingsStore implements SettingsStore {
 
   @override
   Future<AppSettings> loadOrCreate() async {
+    final officialRelay = ProtocolConstants.officialRelayUrl.trim();
     _stored ??= AppSettings(
       deviceId: AppSettings.generateDeviceId(),
       deviceSecret: AppSettings.generateDeviceSecret(),
@@ -482,7 +490,9 @@ class InMemorySettingsStore implements SettingsStore {
       deviceName: PlatformAdapter.defaultDeviceName,
       roomId: AppSettings.generateRoomId(),
       pairKey: AppSettings.generatePairKey(),
-      relayUrl: '',
+      relayUrl: AppSettings.validateRelayUrl(officialRelay).isValid
+          ? officialRelay
+          : '',
     );
     return _stored!;
   }

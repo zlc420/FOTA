@@ -40,22 +40,47 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
     double scale = (dpi > 0) ? (static_cast<double>(dpi) / 96.0) : 1.0;
 
-    int logical_left = static_cast<int>(work_area.left / scale);
-    int logical_top = static_cast<int>(work_area.top / scale);
-    int logical_w =
-        static_cast<int>((work_area.right - work_area.left) / scale);
-    int logical_h =
-        static_cast<int>((work_area.bottom - work_area.top) / scale);
-
-    int max_fit_h = (logical_h > 48) ? (logical_h - 32) : 680;
-    int target_h = (max_fit_h < 760) ? max_fit_h : 760;
-    if (target_h < 480) {
-      target_h = 480;
+    int logical_left = 0;
+    if (work_area.left > 0) {
+      logical_left = static_cast<int>(
+          (static_cast<double>(work_area.left) / scale) + 0.999999);
     }
-    win_height = static_cast<unsigned int>(target_h);
+    int logical_top = 0;
+    if (work_area.top > 0) {
+      logical_top = static_cast<int>(
+          (static_cast<double>(work_area.top) / scale) + 0.999999);
+    }
+    int max_logical_right =
+        static_cast<int>(static_cast<double>(work_area.right) / scale);
+    int max_logical_bottom =
+        static_cast<int>(static_cast<double>(work_area.bottom) / scale);
+    int logical_w = max_logical_right - logical_left;
+    int logical_h = max_logical_bottom - logical_top;
+
+    if (logical_w > 0 && static_cast<int>(win_width) > logical_w) {
+      win_width = static_cast<unsigned int>(logical_w);
+    }
+    if (logical_h > 0) {
+      int target_h = (logical_h > 64) ? (logical_h - 32) : logical_h;
+      if (target_h > 760) {
+        target_h = 760;
+      }
+      if (target_h > logical_h) {
+        target_h = logical_h;
+      }
+      if (target_h > 0) {
+        win_height = static_cast<unsigned int>(target_h);
+      }
+    }
 
     int cx = logical_left + (logical_w - static_cast<int>(win_width)) / 2;
     int cy = logical_top + (logical_h - static_cast<int>(win_height)) / 2;
+    if (cx < logical_left) {
+      cx = logical_left;
+    }
+    if (cy < logical_top) {
+      cy = logical_top;
+    }
     origin_x = static_cast<unsigned int>(cx > 0 ? cx : 0);
     origin_y = static_cast<unsigned int>(cy > 0 ? cy : 0);
   }

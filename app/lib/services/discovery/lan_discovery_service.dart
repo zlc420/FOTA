@@ -345,42 +345,41 @@ class LanDiscoveryService {
     final sockets = <RawDatagramSocket>[];
     final nicSockets = <String, RawDatagramSocket>{};
     final found = <String, PairingRendezvousTarget>{};
-    final firstHit = Completer<void>();
 
     void attachListener(RawDatagramSocket sock) {
       sock.listen(
         (event) {
           if (event != RawSocketEvent.read) return;
-          final dg = sock.receive();
-          if (dg == null || dg.data.length > 4096) return;
-          try {
-            final map = jsonDecode(utf8.decode(dg.data));
-            if (map is! Map<String, dynamic>) return;
-            if (map['type'] != 'pair_offer' ||
-                map['protocolVersion'] != ProtocolConstants.protocolVersion ||
-                map['nonce'] != seekNonce) {
-              return;
-            }
-            final devId = map['deviceId'];
-            final rawPort = map['httpPort'];
-            final httpPort = (rawPort is num) ? rawPort.toInt() : 0;
-            if (devId is! String ||
-                !AppSettings.isValidIdentifier(devId) ||
-                devId == _settings?.deviceId ||
-                httpPort <= 0 ||
-                httpPort > 65535) {
-              return;
-            }
-            final host = dg.address.address;
-            found['$devId@$host:$httpPort'] = PairingRendezvousTarget(
-              host: host,
-              httpPort: httpPort,
-              deviceId: devId,
-            );
-            if (!firstHit.isCompleted) {
-              firstHit.complete();
-            }
-          } catch (_) {}
+          while (true) {
+            final dg = sock.receive();
+            if (dg == null) break;
+            if (dg.data.length > 4096) continue;
+            try {
+              final map = jsonDecode(utf8.decode(dg.data));
+              if (map is! Map<String, dynamic>) continue;
+              if (map['type'] != 'pair_offer' ||
+                  map['protocolVersion'] != ProtocolConstants.protocolVersion ||
+                  map['nonce'] != seekNonce) {
+                continue;
+              }
+              final devId = map['deviceId'];
+              final rawPort = map['httpPort'];
+              final httpPort = (rawPort is num) ? rawPort.toInt() : 0;
+              if (devId is! String ||
+                  !AppSettings.isValidIdentifier(devId) ||
+                  devId == _settings?.deviceId ||
+                  httpPort <= 0 ||
+                  httpPort > 65535) {
+                continue;
+              }
+              final host = dg.address.address;
+              found['$devId@$host:$httpPort'] = PairingRendezvousTarget(
+                host: host,
+                httpPort: httpPort,
+                deviceId: devId,
+              );
+            } catch (_) {}
+          }
         },
         onError: (_) {},
         cancelOnError: false,
@@ -444,31 +443,18 @@ class LanDiscoveryService {
         }
       }
 
-      sendBurst();
-
-      final halfWait = Duration(
-        milliseconds: (timeout.inMilliseconds * 0.35).round().clamp(60, 250),
-      );
-      await Future.any([
-        firstHit.future,
-        Future<void>.delayed(halfWait),
-      ]);
-
-      if (found.isNotEmpty) {
-        // Brief settle window to gather multi-NIC or secondary offers.
-        await Future<void>.delayed(const Duration(milliseconds: 50));
-        return found.values.toList(growable: false);
-      }
+      // Collect offers across the full discovery window (two bursts at t=0 and
+      // t=timeout/2) so a fast unrelated host never truncates discovery before
+      // the intended host responds.
+      final totalMs = timeout.inMilliseconds <= 0 ? 1 : timeout.inMilliseconds;
+      final firstHalf = Duration(milliseconds: (totalMs + 1) ~/ 2);
+      final secondHalf = Duration(milliseconds: totalMs - firstHalf.inMilliseconds);
 
       sendBurst();
-      final remaining = timeout - halfWait;
-      if (remaining > Duration.zero) {
-        await Future.any([
-          firstHit.future.then(
-            (_) => Future<void>.delayed(const Duration(milliseconds: 50)),
-          ),
-          Future<void>.delayed(remaining),
-        ]);
+      await Future<void>.delayed(firstHalf);
+      if (secondHalf > Duration.zero) {
+        sendBurst();
+        await Future<void>.delayed(secondHalf);
       }
       return found.values.toList(growable: false);
     } catch (_) {

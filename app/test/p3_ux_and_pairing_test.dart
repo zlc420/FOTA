@@ -94,6 +94,115 @@ void main() {
       expect(router2.settings.deviceName, equals('阿哲的主力手机'));
     });
 
+    test('restores and persists officialRelayUrl after resetCredentialsAndStart, and collects pairing offers across full discovery window when an unrelated host responds faster', () async {
+      // 1. Official relay URL restored & persisted after credential reset:
+      const officialWss = 'wss://relay.fota.official/ws';
+      final store = InMemorySettingsStore();
+      final routerWithOfficial = TransferRouter(
+        settingsStore: store,
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(nativeDeviceName: 'Office-PC'),
+        officialRelayUrl: officialWss,
+        autoStart: false,
+      );
+      addTearDown(routerWithOfficial.dispose);
+
+      await routerWithOfficial.initialize(startNetwork: false);
+      expect(routerWithOfficial.settings.relayUrl, equals(officialWss));
+      expect(routerWithOfficial.hasCloudServiceConfigured, isTrue);
+
+      await routerWithOfficial.resetCredentialsAndStart(startNetwork: false);
+      expect(routerWithOfficial.settings.relayUrl, equals(officialWss));
+      expect(routerWithOfficial.settings.deviceName, equals('Office-PC'));
+      final persistedAfterReset = await store.loadOrCreate();
+      expect(persistedAfterReset.relayUrl, equals(officialWss));
+
+      // 2. Full discovery window collects delayed target host even after a fast unrelated responder replies in 5ms:
+      final fastUnrelated = await RawDatagramSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      final slowTarget = await RawDatagramSocket.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      try {
+        fastUnrelated.listen((event) {
+          if (event != RawSocketEvent.read) return;
+          while (true) {
+            final dg = fastUnrelated.receive();
+            if (dg == null) break;
+            final map = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
+            if (map['type'] == 'pair_seek') {
+              fastUnrelated.send(
+                utf8.encode(jsonEncode({
+                  'type': 'pair_offer',
+                  'protocolVersion': ProtocolConstants.protocolVersion,
+                  'nonce': map['nonce'],
+                  'deviceId': 'fast-unrelated-host',
+                  'httpPort': 59001,
+                })),
+                dg.address,
+                dg.port,
+              );
+            }
+          }
+        });
+
+        var respondedSlow = false;
+        slowTarget.listen((event) {
+          if (event != RawSocketEvent.read) return;
+          while (true) {
+            final dg = slowTarget.receive();
+            if (dg == null) break;
+            if (respondedSlow) continue;
+            final map = jsonDecode(utf8.decode(dg.data)) as Map<String, dynamic>;
+            if (map['type'] == 'pair_seek') {
+              respondedSlow = true;
+              final replyAddr = dg.address;
+              final replyPort = dg.port;
+              final nonce = map['nonce'];
+              // Delay 180ms (well beyond the old 50ms early-exit cutoff, inside 450ms window):
+              Future<void>.delayed(const Duration(milliseconds: 180), () {
+                try {
+                  slowTarget.send(
+                    utf8.encode(jsonEncode({
+                      'type': 'pair_offer',
+                      'protocolVersion': ProtocolConstants.protocolVersion,
+                      'nonce': nonce,
+                      'deviceId': 'slow-target-host',
+                      'httpPort': 59002,
+                    })),
+                    replyAddr,
+                    replyPort,
+                  );
+                } catch (_) {}
+              });
+            }
+          }
+        });
+
+        final seeker = LanDiscoveryService(
+          onPeerDiscovered: (_) {},
+          onPeerExpired: (_) {},
+          interfaceLister: () async => const <NetworkInterface>[],
+        );
+        try {
+          final candidates = await seeker.seekPairingHosts(
+            extraPorts: [fastUnrelated.port, slowTarget.port],
+            timeout: const Duration(milliseconds: 450),
+          );
+          final ids = candidates.map((c) => c.deviceId).toSet();
+          expect(ids, containsAll(['fast-unrelated-host', 'slow-target-host']));
+        } finally {
+          await seeker.stop();
+        }
+      } finally {
+        fastUnrelated.close();
+        slowTarget.close();
+      }
+    });
+
     test('RFC 9382 SPAKE2 3072-bit subgroup parameters validate strictly and reject invalid/small-subgroup elements', () async {
       final p = Spake2Modp3072Group.p;
       final q = Spake2Modp3072Group.q;
