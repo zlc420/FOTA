@@ -625,7 +625,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        shareGeneration++
+        pendingSharedFiles.clear()
+        pendingShareRejectionReason = null
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         pendingPickResult = null

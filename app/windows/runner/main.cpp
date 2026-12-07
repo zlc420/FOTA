@@ -67,37 +67,65 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       ::GetLastError() == ERROR_ALREADY_EXISTS) {
     const UINT activate_message =
         ::RegisterWindowMessageW(L"FOTA_ACTIVATE_EXISTING_INSTANCE_v1");
-    HWND existing =
-        ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", kWindowTitle);
-    if (existing != nullptr) {
-      DWORD existing_pid = 0;
-      ::GetWindowThreadProcessId(existing, &existing_pid);
-      if (existing_pid != 0) {
-        ::AllowSetForegroundWindow(existing_pid);
+    std::string payload;
+    for (size_t i = 0; i < cli_shared_files.size(); ++i) {
+      if (i > 0) {
+        payload.push_back('\n');
       }
-      if (!cli_shared_files.empty()) {
-        std::string payload;
-        for (size_t i = 0; i < cli_shared_files.size(); ++i) {
-          if (i > 0) {
-            payload.push_back('\n');
-          }
-          payload.append(cli_shared_files[i]);
+      payload.append(cli_shared_files[i]);
+    }
+
+    bool took_ownership = false;
+    bool delivered = false;
+    // Wait up to ~6s for a still-starting primary instance to register its
+    // window and accept WM_COPYDATA; if that instance exits and releases the
+    // mutex meanwhile, take ownership and run as the primary instance so
+    // shared files are never dropped.
+    for (int attempt = 0; attempt < 60; ++attempt) {
+      HWND existing =
+          ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", kWindowTitle);
+      if (existing != nullptr) {
+        DWORD existing_pid = 0;
+        ::GetWindowThreadProcessId(existing, &existing_pid);
+        if (existing_pid != 0) {
+          ::AllowSetForegroundWindow(existing_pid);
         }
-        COPYDATASTRUCT cds = {};
-        cds.dwData = kCopyDataShareFilesMagic;
-        cds.cbData = static_cast<DWORD>(payload.size());
-        cds.lpData = payload.data();
-        DWORD_PTR send_result = 0;
-        ::SendMessageTimeoutW(existing, WM_COPYDATA, 0,
-                              reinterpret_cast<LPARAM>(&cds),
-                              SMTO_ABORTIFHUNG, 3000, &send_result);
+        if (!payload.empty()) {
+          COPYDATASTRUCT cds = {};
+          cds.dwData = kCopyDataShareFilesMagic;
+          cds.cbData = static_cast<DWORD>(payload.size());
+          cds.lpData = payload.data();
+          DWORD_PTR send_result = 0;
+          LRESULT lr = ::SendMessageTimeoutW(
+              existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+              SMTO_ABORTIFHUNG | SMTO_BLOCK, 3000, &send_result);
+          if (lr != 0 && send_result == TRUE) {
+            if (activate_message != 0) {
+              ::PostMessageW(existing, activate_message, 0, 0);
+            }
+            delivered = true;
+            break;
+          }
+        } else {
+          if (activate_message != 0) {
+            ::PostMessageW(existing, activate_message, 0, 0);
+          }
+          delivered = true;
+          break;
+        }
       }
-      if (activate_message != 0) {
-        ::PostMessageW(existing, activate_message, 0, 0);
+
+      DWORD wait_rc = ::WaitForSingleObject(single_instance_mutex, 100);
+      if (wait_rc == WAIT_OBJECT_0 || wait_rc == WAIT_ABANDONED) {
+        took_ownership = true;
+        break;
       }
     }
-    ::CloseHandle(single_instance_mutex);
-    return EXIT_SUCCESS;
+
+    if (!took_ownership) {
+      ::CloseHandle(single_instance_mutex);
+      return delivered ? EXIT_SUCCESS : EXIT_FAILURE;
+    }
   }
 
   // Initialize COM, so that it is available for use in the library and/or

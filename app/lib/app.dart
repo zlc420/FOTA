@@ -22,7 +22,7 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
   late final TransferRouter _router;
   late final bool _ownsRouter;
   int _selectedIndex = 0;
-  int? _showingTargetSelectionId;
+  bool _targetPickerActive = false;
   final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final GlobalKey<ScaffoldMessengerState> _messengerKey =
       GlobalKey<ScaffoldMessengerState>();
@@ -68,24 +68,20 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
   }
 
   void _presentTargetPickerIfNeeded() {
-    if (!mounted) return;
-    final pending = _router.activeTargetSelection;
-    if (pending == null || _showingTargetSelectionId == pending.id) {
-      return;
-    }
-    _showingTargetSelectionId = pending.id;
+    if (!mounted || _targetPickerActive) return;
+    if (_router.activeTargetSelection == null) return;
+    _targetPickerActive = true;
     WidgetsBinding.instance.addPostFrameCallback((_) async {
-      if (!mounted) return;
-      final navCtx = _navigatorKey.currentContext;
-      final current = _router.activeTargetSelection;
-      if (navCtx == null || current == null || current.id != pending.id) {
-        _showingTargetSelectionId = null;
-        return;
-      }
       try {
+        if (!mounted) return;
+        final navCtx = _navigatorKey.currentContext;
+        final current = _router.activeTargetSelection;
+        if (navCtx == null || current == null) {
+          return;
+        }
         await showTargetDevicePickerSheet(navCtx, _router, current);
       } finally {
-        _showingTargetSelectionId = null;
+        _targetPickerActive = false;
         if (mounted && _router.activeTargetSelection != null) {
           _presentTargetPickerIfNeeded();
         }

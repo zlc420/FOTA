@@ -1119,6 +1119,31 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('draft_archive.7z'), findsOneWidget);
       expect(find.text('发送文件'), findsOneWidget);
+
+      // 5. Two queued shares arriving back-to-back present strictly one sheet
+      //    at a time (never duplicate stacked sheets for the 2nd share):
+      bridge.pushSharedTextForTest('第一条排队分享');
+      bridge.pushSharedTextForTest('第二条排队分享');
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      expect(find.textContaining('第一条排队分享'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('target_peer_$peer1Id')));
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsOneWidget);
+      expect(find.textContaining('第二条排队分享'), findsOneWidget);
+
+      await tester.tap(find.byKey(const ValueKey('target_peer_$peer2Id')));
+      await tester.pumpAndSettle();
+      expect(find.text('选择接收设备'), findsNothing);
+      expect(
+        router.sentTexts,
+        equals([
+          ('发给所有在线设备的通知', null),
+          ('第一条排队分享', peer1Id),
+          ('第二条排队分享', peer2Id),
+        ]),
+      );
     });
   });
 }
