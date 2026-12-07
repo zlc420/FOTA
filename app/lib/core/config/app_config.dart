@@ -2,8 +2,14 @@ import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
 
+import '../models/models.dart';
+
 class ProtocolConstants {
   static const int protocolVersion = 2;
+  static const String officialRelayUrl = String.fromEnvironment(
+    'FOTA_OFFICIAL_RELAY_URL',
+    defaultValue: '',
+  );
   static const int defaultDiscoveryPort = 53317;
   static const int defaultHttpPort = 53318;
   static const int maxLanBodyBytes = 1 * 1024 * 1024; // 1 MiB
@@ -34,6 +40,8 @@ class ProtocolConstants {
   static const Duration peerExpiry = Duration(seconds: 15);
   static const Duration messageFreshnessWindow = Duration(minutes: 5);
   static const Duration dedupRetentionWindow = Duration(minutes: 10);
+  static const Duration pairingCodeTtl = Duration(minutes: 5);
+  static const int maxPairingCodeFailures = 3;
 }
 
 enum TransferRoutePreference {
@@ -47,16 +55,32 @@ class TrustedPeer {
     required this.deviceId,
     required this.publicKey,
     required this.displayName,
+    this.platform = DevicePlatform.other,
   });
 
   final String deviceId;
   final String publicKey; // base64url (unpadded) 32-byte Ed25519 public key
   final String displayName;
+  final DevicePlatform platform;
+
+  TrustedPeer copyWith({
+    String? publicKey,
+    String? displayName,
+    DevicePlatform? platform,
+  }) {
+    return TrustedPeer(
+      deviceId: deviceId,
+      publicKey: publicKey ?? this.publicKey,
+      displayName: displayName ?? this.displayName,
+      platform: platform ?? this.platform,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'deviceId': deviceId,
         'publicKey': publicKey,
         'displayName': displayName,
+        'platform': platform.wireName,
       };
 
   static TrustedPeer fromJson(Map<String, dynamic> json) {
@@ -75,6 +99,7 @@ class TrustedPeer {
       deviceId: id,
       publicKey: pub,
       displayName: name.trim(),
+      platform: DevicePlatform.fromWire(json['platform'] as String?),
     );
   }
 }
@@ -230,6 +255,50 @@ class AppSettings {
       return false;
     }
     return true;
+  }
+
+  static bool isPlaceholderDeviceName(String? value) {
+    if (value == null) return true;
+    final lower = value.trim().toLowerCase();
+    return lower.isEmpty ||
+        lower == 'localhost' ||
+        lower == '127.0.0.1' ||
+        lower == '::1' ||
+        lower == 'unknown' ||
+        lower == 'android 手机' ||
+        lower == 'windows 电脑' ||
+        lower == 'fota-android' ||
+        lower == 'fota-windows' ||
+        lower == 'fota-device' ||
+        lower == 'fota 设备';
+  }
+
+  static String? sanitizeDeviceName(String? raw) {
+    if (raw == null) return null;
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final lower = trimmed.toLowerCase();
+    if (lower == 'localhost' ||
+        lower == '127.0.0.1' ||
+        lower == '::1' ||
+        lower == 'unknown') {
+      return null;
+    }
+    final runes = trimmed.runes.toList(growable: false);
+    final builder = StringBuffer();
+    var byteLen = 0;
+    var runeCount = 0;
+    for (final r in runes) {
+      if (runeCount >= ProtocolConstants.maxDisplayNameRunes) break;
+      final ch = String.fromCharCode(r);
+      final chBytes = utf8.encode(ch).length;
+      if (byteLen + chBytes > ProtocolConstants.maxDisplayNameUtf8Bytes) break;
+      builder.write(ch);
+      byteLen += chBytes;
+      runeCount++;
+    }
+    final out = builder.toString().trim();
+    return out.isEmpty ? null : out;
   }
 
   static Uint8List decodeBase64UrlUnpadded(String value) {

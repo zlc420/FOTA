@@ -9,6 +9,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Process
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.system.Os
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -57,6 +58,9 @@ class MainActivity : FlutterActivity() {
 
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
+                "getNativeDeviceName" -> {
+                    result.success(resolveAndroidDeviceName())
+                }
                 "acquireMulticastLock" -> {
                     result.success(acquireMulticast())
                 }
@@ -463,6 +467,50 @@ class MainActivity : FlutterActivity() {
             maxChars
         }
         return text.substring(0, end)
+    }
+
+    private fun resolveAndroidDeviceName(): String {
+        val resolver = applicationContext.contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) {
+            val globalName = runCatching {
+                Settings.Global.getString(resolver, Settings.Global.DEVICE_NAME)
+            }.getOrNull()
+            sanitizeAndroidDeviceCandidate(globalName)?.let { return it }
+        }
+
+        val btName = runCatching {
+            Settings.Secure.getString(resolver, "bluetooth_name")
+        }.getOrNull()
+        sanitizeAndroidDeviceCandidate(btName)?.let { return it }
+
+        val manufacturer = (Build.MANUFACTURER ?: "").trim()
+        val model = (Build.MODEL ?: "").trim()
+        val combined = when {
+            manufacturer.isEmpty() -> model
+            model.isEmpty() -> manufacturer
+            model.startsWith(manufacturer, ignoreCase = true) -> model
+            else -> {
+                val prettyMaker = manufacturer.replaceFirstChar { ch ->
+                    if (ch.isLowerCase()) ch.titlecase() else ch.toString()
+                }
+                "$prettyMaker $model"
+            }
+        }
+        return sanitizeAndroidDeviceCandidate(combined) ?: "Android 手机"
+    }
+
+    private fun sanitizeAndroidDeviceCandidate(raw: String?): String? {
+        val trimmed = raw?.trim() ?: return null
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase()
+        if (lower == "localhost" ||
+            lower == "127.0.0.1" ||
+            lower == "::1" ||
+            lower == "unknown"
+        ) {
+            return null
+        }
+        return truncateUtf16Safe(trimmed, 64)
     }
 
     private fun acquireMulticast(): Boolean {

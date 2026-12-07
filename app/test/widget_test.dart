@@ -6,7 +6,7 @@ import 'package:fota_app/core/storage/settings_store.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
 
 void main() {
-  testWidgets('FotaApp renders home, history, and structured pairing settings', (tester) async {
+  testWidgets('FotaApp renders 2-tab unified transfer+pairing+preferences page and history page', (tester) async {
     final router = TransferRouter(
       settingsStore: InMemorySettingsStore(),
       replayStore: InMemoryReplayStore(),
@@ -15,22 +15,22 @@ void main() {
     addTearDown(router.dispose);
 
     await tester.pumpWidget(FotaApp(router: router));
+    await tester.pump();
+
     expect(find.text('FOTA 隔空传送'), findsOneWidget);
     expect(find.text('一键发送剪贴板'), findsOneWidget);
+    expect(find.text('未配对'), findsOneWidget);
+    expect(find.text('云端不可用'), findsOneWidget);
+
+    await tester.scrollUntilVisible(
+      find.text('收到文字后自动写入剪贴板'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('收到文字后自动写入剪贴板'), findsOneWidget);
 
     await tester.tap(find.text('记录'));
     await tester.pumpAndSettle();
     expect(find.text('暂无隔空传送记录'), findsOneWidget);
-
-    await tester.tap(find.text('设置'));
-    await tester.pumpAndSettle();
-    expect(find.text('复制配对邀请码'), findsOneWidget);
-    await tester.scrollUntilVisible(
-      find.text('保存并应用'),
-      200,
-      scrollable: find.byType(Scrollable).first,
-    );
-    await tester.pumpAndSettle();
-    expect(find.text('保存并应用'), findsOneWidget);
   });
 }

@@ -624,8 +624,8 @@ void main() {
 
       await tester.pumpWidget(FotaApp(router: router));
 
-      // Navigate to Settings tab first:
-      await tester.tap(find.text('设置'));
+      // Navigate to History tab first:
+      await tester.tap(find.text('记录'));
       await tester.pumpAndSettle();
 
       // Push Android shared image draft -> switches to Home tab & previews attachment without auto-sending!

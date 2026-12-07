@@ -84,6 +84,25 @@ std::wstring ExtractBaseFileName(const std::wstring& full_path) {
   return full_path.substr(pos + 1);
 }
 
+std::string ResolveNativeComputerNameUtf8() {
+  DWORD size = 0;
+  ::GetComputerNameExW(ComputerNamePhysicalDnsHostname, nullptr, &size);
+  if (size > 1) {
+    std::vector<wchar_t> buf(size, L'\0');
+    if (::GetComputerNameExW(ComputerNamePhysicalDnsHostname, buf.data(),
+                             &size) &&
+        buf[0] != L'\0') {
+      return Utf8FromUtf16(buf.data());
+    }
+  }
+  wchar_t fallback[MAX_COMPUTERNAME_LENGTH + 1] = {};
+  DWORD fb_size = MAX_COMPUTERNAME_LENGTH + 1;
+  if (::GetComputerNameW(fallback, &fb_size) && fallback[0] != L'\0') {
+    return Utf8FromUtf16(fallback);
+  }
+  return std::string();
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -135,6 +154,16 @@ void FlutterWindow::SetupPlatformChannel() {
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
         const std::string& method = call.method_name();
+
+        if (method == "getNativeDeviceName") {
+          std::string name = ResolveNativeComputerNameUtf8();
+          if (name.empty()) {
+            result->Success(flutter::EncodableValue());
+          } else {
+            result->Success(flutter::EncodableValue(name));
+          }
+          return;
+        }
 
         if (method == "configureDesktopIntegration") {
           const auto* args =

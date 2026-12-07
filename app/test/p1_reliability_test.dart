@@ -705,7 +705,7 @@ void main() {
       expect(streamed.length, equals(1));
     });
 
-    testWidgets('FotaApp switches from Settings tab to Home tab and pre-fills shared text without auto-sending', (tester) async {
+    testWidgets('FotaApp switches from History tab to Home tab and pre-fills shared text without auto-sending', (tester) async {
       final bridge = NoopPlatformBridge();
       final router = TransferRouter(
         settingsStore: InMemorySettingsStore(),
@@ -718,10 +718,10 @@ void main() {
 
       await tester.pumpWidget(FotaApp(router: router));
 
-      // Navigate away to Settings tab first:
-      await tester.tap(find.text('设置'));
+      // Navigate away to History tab first:
+      await tester.tap(find.text('记录'));
       await tester.pumpAndSettle();
-      expect(find.text('复制配对邀请码'), findsOneWidget);
+      expect(find.text('暂无隔空传送记录'), findsOneWidget);
 
       // Push incoming Android Share Sheet text:
       bridge.pushSharedTextForTest('https://example.com/shared-from-android');

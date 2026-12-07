@@ -2,13 +2,23 @@ import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
 
+import '../../core/config/app_config.dart';
 import '../../core/models/models.dart';
+import '../../core/platform/platform_adapter.dart';
 import '../../services/router/transfer_router.dart';
+import '../theme/fota_theme.dart';
+import '../widgets/pairing_sheet.dart';
+import 'settings_page.dart';
 
 class HomePage extends StatefulWidget {
-  const HomePage({super.key, required this.router});
+  const HomePage({
+    super.key,
+    required this.router,
+    this.showDesktopOptionsOverride,
+  });
 
   final TransferRouter router;
+  final bool? showDesktopOptionsOverride;
 
   @override
   State<HomePage> createState() => _HomePageState();
@@ -60,7 +70,7 @@ class _HomePageState extends State<HomePage> {
       _textController.selection =
           TextSelection.collapsed(offset: textDraft.length);
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已填入系统分享文本，点击发送即可隔空传送')),
+        const SnackBar(content: Text('已填入分享文本，点击发送即可传送')),
       );
     }
 
@@ -72,7 +82,7 @@ class _HomePageState extends State<HomePage> {
       });
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('已载入分享文件「${fileDraft.fileName}」，点击发送文件即可隔空传送'),
+          content: Text('已载入文件「${fileDraft.fileName}」，点击发送文件即可传送'),
         ),
       );
     }
@@ -149,293 +159,500 @@ class _HomePageState extends State<HomePage> {
   IconData _platformIcon(DevicePlatform platform) {
     switch (platform) {
       case DevicePlatform.android:
-        return Icons.android;
+        return Icons.phone_android_rounded;
       case DevicePlatform.windows:
-        return Icons.desktop_windows;
+        return Icons.desktop_windows_rounded;
       case DevicePlatform.ios:
-        return Icons.phone_iphone;
+        return Icons.phone_iphone_rounded;
       case DevicePlatform.macos:
-        return Icons.laptop_mac;
+        return Icons.laptop_mac_rounded;
       case DevicePlatform.other:
-        return Icons.devices;
+        return Icons.devices_rounded;
     }
+  }
+
+  Widget _buildCloudAvailabilityBadge(TransferRouter router) {
+    if (router.cloudConnected) {
+      return const FotaBadge(
+        label: '云端可用',
+        foreground: FotaPalette.success,
+        background: FotaPalette.successSoft,
+        dotColor: FotaPalette.success,
+      );
+    }
+    if (router.hasCloudServiceConfigured) {
+      return const FotaBadge(
+        label: '云端连接中',
+        foreground: FotaPalette.warning,
+        background: FotaPalette.warningSoft,
+        dotColor: FotaPalette.warning,
+      );
+    }
+    return const FotaBadge(
+      label: '云端不可用',
+      foreground: FotaPalette.textSecondary,
+      background: FotaPalette.surfaceMuted,
+      dotColor: FotaPalette.textMuted,
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final router = widget.router;
-    final peers = router.peers;
-    final colorScheme = Theme.of(context).colorScheme;
+    final livePeerMap = <String, PeerDevice>{
+      for (final p in router.peers) p.deviceId: p,
+    };
+    final trustedList =
+        router.settings.trustedPeers.values.toList(growable: false);
+    final isPaired = trustedList.isNotEmpty;
     final attachment = _attachedFile;
 
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
-        Card(
-          elevation: 0,
-          color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.55),
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.bolt, color: colorScheme.primary),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        '${router.settings.deviceName} · 配对组 ${router.settings.roomId}',
-                        style: Theme.of(context).textTheme.titleMedium,
+        // 1. Compact Status Header Card
+        FotaSurfaceCard(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: FotaPalette.primarySoft,
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(
+                      _platformIcon(PlatformAdapter.currentPlatform),
+                      size: 20,
+                      color: FotaPalette.primary,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      router.settings.deviceName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: FotaPalette.textPrimary,
                       ),
                     ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: [
-                    _StatusChip(
-                      label: router.lanReady
-                          ? (peers.any((p) => p.isLanReachable)
-                              ? '局域网已发现对端'
-                              : '局域网已监听（等待对端）')
-                          : '局域网未启动',
-                      active: router.lanReady,
-                    ),
-                    _StatusChip(
-                      label: router.cloudConnected ? '云端中转已连接' : '云端中转未连接',
-                      active: router.cloudConnected,
-                    ),
-                  ],
-                ),
-                if (router.statusMessage != null) ...[
-                  const SizedBox(height: 8),
-                  Text(
-                    router.statusMessage!,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
                   ),
-                ],
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 16),
-        Card(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Text(
-                  '隔空快传',
-                  style: Theme.of(context).textTheme.titleMedium,
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  controller: _textController,
-                  onChanged: (_) => _draftRevision++,
-                  minLines: 2,
-                  maxLines: 4,
-                  decoration: const InputDecoration(
-                    hintText: '输入要发送到其他设备的文字或链接...',
-                    border: OutlineInputBorder(),
-                  ),
-                ),
-                if (attachment != null) ...[
-                  const SizedBox(height: 12),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    decoration: BoxDecoration(
-                      color: colorScheme.secondaryContainer.withValues(alpha: 0.5),
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Row(
-                      children: [
-                        Icon(
-                          attachment.isImage
-                              ? Icons.image_outlined
-                              : Icons.insert_drive_file_outlined,
-                          color: colorScheme.primary,
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                attachment.fileName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: Theme.of(context).textTheme.bodyMedium,
-                              ),
-                              Text(
-                                '${SharedFileAttachment.formatBytes(attachment.sizeBytes)} · ${attachment.mimeType}',
-                                style: Theme.of(context).textTheme.bodySmall,
-                              ),
-                            ],
-                          ),
-                        ),
-                        FilledButton.tonalIcon(
-                          onPressed:
-                              _sending ? null : () => _sendAttachedFile(),
-                          icon: const Icon(Icons.upload_file, size: 18),
-                          label: const Text('发送文件'),
-                        ),
-                        IconButton(
-                          tooltip: '移除待发文件',
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: _sending
-                              ? null
-                              : () => setState(() {
-                                    _fileDraftRevision++;
-                                    _attachedFile = null;
-                                  }),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 12,
-                  runSpacing: 8,
-                  children: [
-                    FilledButton.icon(
-                      onPressed: _sending ? null : () => _sendClipboard(),
-                      icon: const Icon(Icons.content_paste_go),
-                      label: const Text('一键发送剪贴板'),
-                    ),
-                    FilledButton.tonalIcon(
-                      onPressed: _sending ? null : () => _sendText(),
-                      icon: const Icon(Icons.send),
-                      label: const Text('发送文字'),
-                    ),
-                    OutlinedButton.icon(
-                      onPressed: _sending ? null : _pickFile,
-                      icon: const Icon(Icons.attach_file),
-                      label: const Text('选择文件/图片'),
-                    ),
-                  ],
-                ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 20),
-        Text(
-          '在线设备 (${peers.length})',
-          style: Theme.of(context).textTheme.titleMedium,
-        ),
-        const SizedBox(height: 8),
-        if (peers.isEmpty)
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(20),
-              child: Column(
-                children: [
-                  Icon(
-                    Icons.radar,
-                    size: 40,
-                    color: colorScheme.onSurfaceVariant,
-                  ),
-                  const SizedBox(height: 8),
-                  const Text('正在搜索同一局域网或云端配对组中的设备...'),
-                  const SizedBox(height: 4),
-                  Text(
-                    '请在另一台 Android 或 Windows 设备上打开 FOTA 并导入配对邀请码（Windows 公用网络请允许防火墙局域网通信）',
-                    textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: colorScheme.onSurfaceVariant,
-                        ),
+                  const SizedBox(width: 8),
+                  FotaBadge(
+                    label: isPaired ? '已配对' : '未配对',
+                    foreground: isPaired
+                        ? FotaPalette.success
+                        : FotaPalette.textSecondary,
+                    background: isPaired
+                        ? FotaPalette.successSoft
+                        : FotaPalette.surfaceMuted,
+                    dotColor:
+                        isPaired ? FotaPalette.success : FotaPalette.textMuted,
                   ),
                 ],
               ),
-            ),
-          )
-        else
-          ...peers.map(
-            (peer) => Card(
-              child: ListTile(
-                leading: CircleAvatar(
-                  child: Icon(_platformIcon(peer.platform)),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: [
+                  FotaBadge(
+                    label: router.lanReady ? '局域网可用' : '局域网待命',
+                    foreground: router.lanReady
+                        ? FotaPalette.primary
+                        : FotaPalette.textSecondary,
+                    background: router.lanReady
+                        ? FotaPalette.primarySoft
+                        : FotaPalette.surfaceMuted,
+                    dotColor: router.lanReady
+                        ? FotaPalette.primary
+                        : FotaPalette.textMuted,
+                  ),
+                  _buildCloudAvailabilityBadge(router),
+                ],
+              ),
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 12),
+
+        // 2. Hero Focal Card: 隔空快传
+        FotaSurfaceCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                '隔空快传',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w700,
+                  color: FotaPalette.textPrimary,
                 ),
-                title: Text(peer.deviceName),
-                subtitle: Wrap(
-                  spacing: 6,
-                  children: [
-                    Text(peer.platform.label),
-                    if (peer.isLanReachable)
-                      const Text('· 局域网可达',
-                          style: TextStyle(color: Colors.green)),
-                    if (peer.cloudOnline)
-                      const Text('· 云端在线',
-                          style: TextStyle(color: Colors.blue)),
-                  ],
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const ValueKey('composer_text_field'),
+                controller: _textController,
+                onChanged: (_) => _draftRevision++,
+                minLines: 3,
+                maxLines: 5,
+                style: const TextStyle(
+                  fontSize: 14,
+                  color: FotaPalette.textPrimary,
                 ),
-                trailing: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (attachment != null)
+                decoration: InputDecoration(
+                  hintText: '输入文字或链接，一键发送到对端设备...',
+                  hintStyle: const TextStyle(
+                    fontSize: 13,
+                    color: FotaPalette.textMuted,
+                  ),
+                  filled: true,
+                  fillColor: FotaPalette.surfaceMuted,
+                  contentPadding: const EdgeInsets.all(14),
+                  enabledBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: const BorderSide(
+                      color: FotaPalette.borderSubtle,
+                    ),
+                  ),
+                  focusedBorder: OutlineInputBorder(
+                    borderRadius: BorderRadius.circular(14),
+                    borderSide: const BorderSide(
+                      color: FotaPalette.primary,
+                      width: 1.5,
+                    ),
+                  ),
+                ),
+              ),
+              if (attachment != null) ...[
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  decoration: BoxDecoration(
+                    color: FotaPalette.primarySoft,
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        attachment.isImage
+                            ? Icons.image_outlined
+                            : Icons.insert_drive_file_outlined,
+                        size: 20,
+                        color: FotaPalette.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              attachment.fileName,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                                color: FotaPalette.textPrimary,
+                              ),
+                            ),
+                            Text(
+                              SharedFileAttachment.formatBytes(
+                                attachment.sizeBytes,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                fontSize: 11,
+                                color: FotaPalette.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      FilledButton.tonal(
+                        onPressed: _sending ? null : () => _sendAttachedFile(),
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: const Text('发送文件'),
+                      ),
                       IconButton(
-                        tooltip: '发送已选文件到此设备',
-                        icon: const Icon(Icons.upload_file),
+                        tooltip: '移除待发文件',
+                        visualDensity: VisualDensity.compact,
+                        icon: const Icon(Icons.close_rounded, size: 18),
                         onPressed: _sending
                             ? null
-                            : () => _sendAttachedFile(target: peer),
+                            : () => setState(() {
+                                  _fileDraftRevision++;
+                                  _attachedFile = null;
+                                }),
                       ),
-                    IconButton(
-                      tooltip: '发送输入框文字到此设备',
-                      icon: const Icon(Icons.send),
-                      onPressed:
-                          _sending ? null : () => _sendText(target: peer),
-                    ),
-                    IconButton(
-                      tooltip: '发送剪贴板到此设备',
-                      icon: const Icon(Icons.content_paste_go),
-                      onPressed:
-                          _sending ? null : () => _sendClipboard(target: peer),
-                    ),
-                  ],
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              SizedBox(
+                height: 48,
+                child: FilledButton.icon(
+                  onPressed: _sending ? null : () => _sendClipboard(),
+                  icon: const Icon(Icons.bolt_rounded, size: 20),
+                  label: const Text('一键发送剪贴板'),
                 ),
               ),
-            ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: SizedBox(
+                      height: 42,
+                      child: FilledButton.tonalIcon(
+                        onPressed: _sending ? null : () => _sendText(),
+                        icon: const Icon(Icons.send_rounded, size: 17),
+                        label: const Text(
+                          '发送文字',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: SizedBox(
+                      height: 42,
+                      child: OutlinedButton.icon(
+                        onPressed: _sending ? null : _pickFile,
+                        icon: const Icon(Icons.attach_file_rounded, size: 17),
+                        label: const Text(
+                          '选择文件',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
           ),
+        ),
+
+        const SizedBox(height: 12),
+
+        // 3. Device Pairing & Connected Devices Card
+        FotaSurfaceCard(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      isPaired ? '我的设备 (${trustedList.length})' : '设备配对',
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                        color: FotaPalette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  if (isPaired)
+                    TextButton.icon(
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: () => showPairingBottomSheet(context, router),
+                      icon: const Icon(Icons.sync_rounded, size: 17),
+                      label: const Text('重新配对'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              if (!isPaired)
+                QuickPairingBox(router: router)
+              else
+                for (var i = 0; i < trustedList.length; i++) ...[
+                  if (i > 0)
+                    const Divider(height: 16, color: FotaPalette.borderSubtle),
+                  _PairedDeviceRow(
+                    trusted: trustedList[i],
+                    livePeer: livePeerMap[trustedList[i].deviceId],
+                    platformIcon: _platformIcon(
+                      livePeerMap[trustedList[i].deviceId]?.platform ??
+                          trustedList[i].platform,
+                    ),
+                    sending: _sending,
+                    hasAttachment: attachment != null,
+                    onQuickSend: (peer) {
+                      if (attachment != null) {
+                        _sendAttachedFile(target: peer);
+                      } else if (_textController.text.trim().isNotEmpty) {
+                        _sendText(target: peer);
+                      } else {
+                        _sendClipboard(target: peer);
+                      }
+                    },
+                    onUnpair: () async {
+                      await router.unpairPeer(trustedList[i].deviceId);
+                      if (!context.mounted) return;
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text('已解除与「${trustedList[i].displayName}」的配对'),
+                        ),
+                      );
+                    },
+                  ),
+                ],
+            ],
+          ),
+        ),
+
+        const SizedBox(height: 12),
+
+        // 4. Minimal Preferences Section (merged onto the same page)
+        PreferencesSection(
+          router: router,
+          showDesktopOptionsOverride: widget.showDesktopOptionsOverride,
+        ),
       ],
     );
   }
 }
 
-class _StatusChip extends StatelessWidget {
-  const _StatusChip({required this.label, required this.active});
+class _PairedDeviceRow extends StatelessWidget {
+  const _PairedDeviceRow({
+    required this.trusted,
+    required this.livePeer,
+    required this.platformIcon,
+    required this.sending,
+    required this.hasAttachment,
+    required this.onQuickSend,
+    required this.onUnpair,
+  });
 
-  final String label;
-  final bool active;
+  final TrustedPeer trusted;
+  final PeerDevice? livePeer;
+  final IconData platformIcon;
+  final bool sending;
+  final bool hasAttachment;
+  final void Function(PeerDevice peer) onQuickSend;
+  final VoidCallback onUnpair;
 
   @override
   Widget build(BuildContext context) {
-    final color = active ? Colors.green : Colors.grey;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: color.withValues(alpha: 0.4)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(Icons.circle, size: 8, color: color),
-          const SizedBox(width: 6),
-          Text(label, style: TextStyle(fontSize: 12, color: color.shade800)),
-        ],
-      ),
+    final lanOnline = livePeer?.isLanReachable ?? false;
+    final cloudOnline = livePeer?.cloudOnline ?? false;
+    final online = lanOnline || cloudOnline;
+
+    final String statusLabel;
+    final Color statusColor;
+    if (lanOnline) {
+      statusLabel = '局域网在线';
+      statusColor = FotaPalette.success;
+    } else if (cloudOnline) {
+      statusLabel = '云端在线';
+      statusColor = FotaPalette.primary;
+    } else {
+      statusLabel = '离线';
+      statusColor = FotaPalette.textMuted;
+    }
+
+    return Row(
+      children: [
+        Container(
+          width: 38,
+          height: 38,
+          decoration: BoxDecoration(
+            color: online ? FotaPalette.successSoft : FotaPalette.surfaceMuted,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Icon(
+            platformIcon,
+            size: 20,
+            color: online ? FotaPalette.success : FotaPalette.textSecondary,
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                trusted.displayName,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: FotaPalette.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Row(
+                children: [
+                  Container(
+                    width: 6,
+                    height: 6,
+                    decoration: BoxDecoration(
+                      color: statusColor,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                  Flexible(
+                    child: Text(
+                      statusLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: statusColor,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (online && livePeer != null)
+          IconButton(
+            tooltip: hasAttachment ? '发送文件到此设备' : '快传到此设备',
+            visualDensity: VisualDensity.compact,
+            icon: Icon(
+              hasAttachment ? Icons.upload_file_rounded : Icons.send_rounded,
+              size: 19,
+              color: FotaPalette.primary,
+            ),
+            onPressed: sending ? null : () => onQuickSend(livePeer!),
+          ),
+        IconButton(
+          tooltip: '解除配对',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(
+            Icons.link_off_rounded,
+            size: 18,
+            color: FotaPalette.textMuted,
+          ),
+          onPressed: sending ? null : onUnpair,
+        ),
+      ],
     );
   }
 }

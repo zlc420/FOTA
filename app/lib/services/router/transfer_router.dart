@@ -15,11 +15,12 @@ import '../cloud_relay/cloud_relay_service.dart';
 import '../discovery/lan_discovery_service.dart';
 import '../file_transfer/file_transfer_manager.dart';
 import '../lan_transfer/lan_transfer_service.dart';
+import '../pairing/quick_pairing_service.dart';
 import 'inbound_guard.dart';
 
 /// Unified controller orchestrating LAN direct transfer + Cloud encrypted relay,
-/// chunked E2EE file transfer, per-device delivery state machine, and platform
-/// lifecycle / desktop tray & hotkey hooks.
+/// 8-digit PAKE-grade mutual pairing, chunked E2EE file transfer, per-device
+/// delivery state machine, and platform lifecycle / desktop tray & hotkey hooks.
 class TransferRouter extends ChangeNotifier {
   TransferRouter({
     AppSettings? initialSettings,
@@ -34,12 +35,17 @@ class TransferRouter extends ChangeNotifier {
     int cloudMaxSendAttempts = ProtocolConstants.cloudMaxSendAttempts,
     Duration lanRequestTimeout = ProtocolConstants.lanRequestTimeout,
     Duration lanFileChunkTimeout = ProtocolConstants.lanFileChunkTimeout,
+    Duration pairingCodeTtl = ProtocolConstants.pairingCodeTtl,
+    this.pairingSeekTimeout = const Duration(milliseconds: 650),
+    String? officialRelayUrl,
     bool autoStart = true,
   })  : _settingsStore = settingsStore ?? SecureSettingsStore(),
         _replayStore = replayStore ?? PrefsReplayStore(),
         _ownsPlatformBridge = platformBridge == null,
         _platformBridge = platformBridge ?? MethodChannelPlatformBridge(),
         _hasExplicitSettings = initialSettings != null,
+        _officialRelayUrl =
+            (officialRelayUrl ?? ProtocolConstants.officialRelayUrl).trim(),
         _settings = initialSettings ??
             AppSettings(
               deviceId: AppSettings.generateDeviceId(),
@@ -48,7 +54,9 @@ class TransferRouter extends ChangeNotifier {
               deviceName: PlatformAdapter.defaultDeviceName,
               roomId: AppSettings.generateRoomId(),
               pairKey: AppSettings.generatePairKey(),
-              relayUrl: '',
+              relayUrl:
+                  (officialRelayUrl ?? ProtocolConstants.officialRelayUrl)
+                      .trim(),
             ),
         _cipher = cipher ?? AesGcmPayloadCipher() {
     _sharedTextSub = _platformBridge.sharedTextStream.listen((sharedText) {
@@ -77,9 +85,22 @@ class TransferRouter extends ChangeNotifier {
       replayStore: _replayStore,
       receiveDirectoryProvider: _platformBridge.getDefaultReceiveDirectory,
     );
+    _quickPairing = QuickPairingService(
+      cipher: _cipher,
+      codeTtl: pairingCodeTtl,
+      shouldAutoRefreshOnExpiry: () =>
+          !_disposed && _storageError == null && _settings.trustedPeers.isEmpty,
+      onSessionChanged: () {
+        if (!_disposed) {
+          notifyListeners();
+        }
+      },
+    );
     _lanDiscovery = LanDiscoveryService(
       onPeerDiscovered: _handleLanPeerDiscovered,
       onPeerExpired: _handleLanPeerExpired,
+      isPairingOfferEnabled: () =>
+          !_disposed && _storageError == null && _quickPairing.hasActiveSession,
       platformBridge: _platformBridge,
       interfaceLister: interfaceLister,
     );
@@ -87,6 +108,8 @@ class TransferRouter extends ChangeNotifier {
       cipher: _cipher,
       inboundGuard: _inboundGuard,
       inboundFileCoordinator: _inboundFileCoordinator,
+      quickPairingService: _quickPairing,
+      onCommitHostPairing: _handleHostPairingCommit,
       onIncomingTransfer: _handleIncomingTransfer,
       requestTimeout: lanRequestTimeout,
       fileChunkTimeout: lanFileChunkTimeout,
@@ -123,9 +146,12 @@ class TransferRouter extends ChangeNotifier {
   final PlatformBridge _platformBridge;
   final bool _ownsPlatformBridge;
   final bool _hasExplicitSettings;
+  final Duration pairingSeekTimeout;
+  final String _officialRelayUrl;
   final PayloadCipher _cipher;
   late final InboundTransferGuard _inboundGuard;
   late final InboundFileCoordinator _inboundFileCoordinator;
+  late final QuickPairingService _quickPairing;
   late final LanDiscoveryService _lanDiscovery;
   late final LanTransferService _lanTransfer;
   late final CloudRelayService _cloudRelay;
@@ -146,6 +172,7 @@ class TransferRouter extends ChangeNotifier {
   bool _cloudConnected = false;
   String? _statusMessage;
   int _pairingGeneration = 0;
+  bool _networkEnabled = false;
   bool _disposed = false;
   Future<void> _serviceOp = Future<void>.value();
   Future<void> _settingsOp = Future<void>.value();
@@ -170,7 +197,11 @@ class TransferRouter extends ChangeNotifier {
   List<ReceivedDiskFile> get receivedFiles => List.unmodifiable(_receivedFiles);
   bool get lanReady => _lanTransfer.isRunning;
   int? get lanBoundPort => _lanTransfer.boundPort;
+  int? get lanDiscoveryBoundPort => _lanDiscovery.boundDiscoveryPort;
   bool get cloudConnected => _cloudConnected;
+  bool get hasCloudServiceConfigured => _settings.relayUrl.trim().isNotEmpty;
+  bool get isPaired => _settings.trustedPeers.isNotEmpty;
+  ActivePairingCode? get activePairingCode => _quickPairing.activeSession;
   String? get statusMessage => _storageError?.message ?? _statusMessage;
   String? get pendingSharedDraft => _pendingSharedDraft;
   SharedFileAttachment? get pendingSharedFileDraft => _pendingSharedFileDraft;
@@ -278,8 +309,42 @@ class TransferRouter extends ChangeNotifier {
             notifyListeners();
             return;
           }
-          notifyListeners();
         }
+
+        // Auto-heal placeholder device names (e.g. Android 'localhost') using
+        // the native OS device/model name, and synchronize official cloud config.
+        final nativeName = await _platformBridge.getNativeDeviceName();
+        var patched = _settings;
+        var needsSave = false;
+        if (nativeName != null &&
+            AppSettings.isPlaceholderDeviceName(patched.deviceName)) {
+          patched = patched.copyWith(deviceName: nativeName);
+          needsSave = true;
+        }
+        if (!_hasExplicitSettings) {
+          if (_officialRelayUrl.isNotEmpty &&
+              AppSettings.validateRelayUrl(_officialRelayUrl).isValid &&
+              patched.relayUrl != _officialRelayUrl) {
+            patched = patched.copyWith(relayUrl: _officialRelayUrl);
+            needsSave = true;
+          }
+          if (patched.routePreference != TransferRoutePreference.auto) {
+            patched = patched.copyWith(
+              routePreference: TransferRoutePreference.auto,
+            );
+            needsSave = true;
+          }
+        }
+        if (needsSave) {
+          _settings = patched;
+          try {
+            await _settingsStore.save(patched);
+          } catch (_) {
+            // Keep healed in-memory settings even if preference write is transient.
+          }
+        }
+        notifyListeners();
+
         await _platformBridge.configureDesktopIntegration(
           minimizeToTray: _settings.minimizeToTray,
           enableGlobalHotkey: _settings.enableGlobalHotkey,
@@ -333,10 +398,37 @@ class TransferRouter extends ChangeNotifier {
 
   Future<void> resetCredentialsAndStart({bool startNetwork = true}) =>
       _runSettingsOp(() async {
-        _settings = await _settingsStore.resetCredentials();
+        var fresh = await _settingsStore.resetCredentials();
+        var needsSave = false;
+        final nativeName = await _platformBridge.getNativeDeviceName();
+        if (nativeName != null &&
+            fresh.deviceName != nativeName &&
+            (AppSettings.isPlaceholderDeviceName(fresh.deviceName) ||
+                fresh.deviceName == PlatformAdapter.defaultDeviceName)) {
+          fresh = fresh.copyWith(deviceName: nativeName);
+          needsSave = true;
+        }
+        if (_officialRelayUrl.isNotEmpty &&
+            AppSettings.validateRelayUrl(_officialRelayUrl).isValid &&
+            fresh.relayUrl != _officialRelayUrl) {
+          fresh = fresh.copyWith(relayUrl: _officialRelayUrl);
+          needsSave = true;
+        }
+        if (fresh.routePreference != TransferRoutePreference.auto) {
+          fresh = fresh.copyWith(
+            routePreference: TransferRoutePreference.auto,
+          );
+          needsSave = true;
+        }
+        if (needsSave) {
+          await _settingsStore.save(fresh);
+        }
+        _settings = fresh;
         _storageError = null;
         _pairingGeneration++;
         _peers.clear();
+        _lanDiscovery.clearAddressHints();
+        _quickPairing.clearSession();
         _lanTransfer.abortActiveOutboundTransfers();
         _cloudRelay.abortActiveOutboundTransfers();
         await _inboundFileCoordinator.abortAllSessions();
@@ -351,6 +443,7 @@ class TransferRouter extends ChangeNotifier {
       });
 
   Future<void> startServices() {
+    _networkEnabled = true;
     _serviceOp = _serviceOp.then((_) => _startServicesLocked());
     return _serviceOp;
   }
@@ -365,7 +458,18 @@ class TransferRouter extends ChangeNotifier {
       await _lanTransfer.stop();
       _clearLanPeerStates();
     } else {
-      await _lanTransfer.start(snapshot, settingsGeneration: snapshotGen);
+      if (snapshot.trustedPeers.isEmpty) {
+        await _quickPairing.ensureActiveCode();
+      }
+      if (_lanTransfer.isRunning &&
+          _lanTransfer.configuredPort == snapshot.httpPort) {
+        _lanTransfer.updateActiveGenerationAndSettings(
+          snapshot,
+          settingsGeneration: snapshotGen,
+        );
+      } else {
+        await _lanTransfer.start(snapshot, settingsGeneration: snapshotGen);
+      }
       await _lanDiscovery.start(
         snapshot,
         inboundHttpAvailable: _lanTransfer.isRunning,
@@ -422,6 +526,18 @@ class TransferRouter extends ChangeNotifier {
     bool restartNetwork = true,
   }) =>
       _runSettingsOp(() => _updateSettingsUnlocked(updated, restartNetwork));
+
+  /// Atomically computes and saves a delta against the latest committed
+  /// [settings] inside the serialized settings queue, preventing lost updates
+  /// when multiple UI preference toggles are flipped in rapid succession.
+  Future<void> patchSettings(
+    AppSettings Function(AppSettings current) updater, {
+    bool restartNetwork = true,
+  }) =>
+      _runSettingsOp(() async {
+        final updated = updater(_settings);
+        await _updateSettingsUnlocked(updated, restartNetwork);
+      });
 
   Future<void> _updateSettingsUnlocked(
     AppSettings updated,
@@ -489,12 +605,188 @@ class TransferRouter extends ChangeNotifier {
       final other = b[entry.key];
       if (other == null ||
           other.publicKey != entry.value.publicKey ||
-          other.displayName != entry.value.displayName) {
+          other.displayName != entry.value.displayName ||
+          other.platform != entry.value.platform) {
         return false;
       }
     }
     return true;
   }
+
+  /// Ensures this device has a valid 8-digit pairing code ready for incoming connections.
+  Future<ActivePairingCode> ensurePairingCode() async {
+    if (_storageError != null) {
+      throw _storageError!;
+    }
+    final code = await _quickPairing.ensureActiveCode();
+    if (_networkEnabled &&
+        (!_lanTransfer.isRunning || !_lanDiscovery.isRunning)) {
+      await startServices();
+    }
+    return code;
+  }
+
+  /// Generates a brand-new 8-digit pairing code and invalidates any previous code.
+  Future<ActivePairingCode> refreshPairingCode() async {
+    if (_storageError != null) {
+      throw _storageError!;
+    }
+    final code = await _quickPairing.refreshCode();
+    if (_networkEnabled &&
+        (!_lanTransfer.isRunning || !_lanDiscovery.isRunning)) {
+      await startServices();
+    }
+    return code;
+  }
+
+  /// Connects to a peer displaying [rawCode] (8 digits) and completes mutual
+  /// bidirectional SPAKE2 + Ed25519 pairing in a single step.
+  Future<TrustedPeer> pairWithCode(
+    String rawCode, {
+    Iterable<int>? extraDiscoveryPorts,
+  }) async {
+    if (_storageError != null) {
+      throw _storageError!;
+    }
+    final normalized = QuickPairingService.normalizeCode(rawCode);
+    if (normalized == null) {
+      throw const FormatException('请输入完整的 8 位数字配对码');
+    }
+
+    final candidates = await _lanDiscovery.seekPairingHosts(
+      extraPorts: extraDiscoveryPorts,
+      timeout: pairingSeekTimeout,
+    );
+    if (candidates.isEmpty && normalized == _quickPairing.activeSession?.code) {
+      throw const FormatException('这是本机的配对码，请输入另一台设备上的 8 位数字');
+    }
+
+    final outcome = await _quickPairing.executeJoinerHandshake(
+      normalizedCode: normalized,
+      candidates: candidates,
+      joinerSettings: _settings,
+      joinerBoundHttpPort: _lanTransfer.boundPort,
+    );
+
+    return _runSettingsOp(() async {
+      if (_storageError != null) {
+        throw _storageError!;
+      }
+      // Enroll ONLY the mutually authenticated host peer on the fresh 256-bit pairKey:
+      final updatedPeers = <String, TrustedPeer>{
+        outcome.hostPeer.deviceId: outcome.hostPeer,
+      };
+      final updated = _settings.copyWith(
+        roomId: outcome.roomId,
+        pairKey: outcome.pairKey,
+        relayUrl: outcome.relayUrl.isNotEmpty
+            ? outcome.relayUrl
+            : _settings.relayUrl,
+        routePreference: TransferRoutePreference.auto,
+        trustedPeers: Map.unmodifiable(updatedPeers),
+      );
+
+      _lanDiscovery.clearAddressHints();
+      _lanDiscovery.registerPeerAddressHint(outcome.hostAddress);
+      _quickPairing.clearSession();
+      await _updateSettingsUnlocked(updated, true);
+
+      final now = DateTime.now();
+      _peers[outcome.hostPeer.deviceId] = PeerDevice(
+        deviceId: outcome.hostPeer.deviceId,
+        deviceName: outcome.hostPeer.displayName,
+        platform: outcome.hostPeer.platform,
+        lanAddress: outcome.hostAddress,
+        lanPort: outcome.hostHttpPort,
+        lanLastSeen: now,
+      );
+      notifyListeners();
+      unawaited(_lanDiscovery.triggerImmediateAnnounce());
+      return outcome.hostPeer;
+    });
+  }
+
+  Future<void> _handleHostPairingCommit(HostPairingCommit commit) {
+    return _runSettingsOp(() async {
+      if (_disposed) {
+        throw StateError('Router disposed');
+      }
+      if (_storageError != null) {
+        throw _storageError!;
+      }
+      final currentSession = _quickPairing.activeSession;
+      if (currentSession == null ||
+          currentSession.sessionId != commit.sessionId ||
+          !currentSession.isValidAt(DateTime.now())) {
+        throw StateError('Active pairing session was refreshed or expired');
+      }
+
+      final prev = _settings;
+      final updatedPeers = <String, TrustedPeer>{
+        commit.joinerPeer.deviceId: commit.joinerPeer,
+      };
+      final updated = prev.copyWith(
+        roomId: commit.roomId,
+        pairKey: commit.pairKey,
+        routePreference: TransferRoutePreference.auto,
+        trustedPeers: Map.unmodifiable(updatedPeers),
+      );
+
+      await _settingsStore.save(updated);
+
+      _settings = updated;
+      _pairingGeneration++;
+      _peers.clear();
+      _lanDiscovery.clearAddressHints();
+      _lanTransfer.abortActiveOutboundTransfers();
+      _cloudRelay.abortActiveOutboundTransfers();
+      await _inboundFileCoordinator.abortAllSessions();
+
+      // Update HTTP server settings in place so the open `/api/v1/pair/finish`
+      // response flushes cleanly without closing the listening socket.
+      _lanTransfer.updateActiveGenerationAndSettings(
+        updated,
+        settingsGeneration: _pairingGeneration,
+      );
+
+      if (commit.remoteAddress != null) {
+        _lanDiscovery.registerPeerAddressHint(commit.remoteAddress);
+        if (commit.remoteHttpPort != null && commit.remoteHttpPort! > 0) {
+          _peers[commit.joinerPeer.deviceId] = PeerDevice(
+            deviceId: commit.joinerPeer.deviceId,
+            deviceName: commit.joinerPeer.displayName,
+            platform: commit.joinerPeer.platform,
+            lanAddress: commit.remoteAddress,
+            lanPort: commit.remoteHttpPort,
+            lanLastSeen: DateTime.now(),
+          );
+        }
+      }
+
+      notifyListeners();
+      unawaited(startServices());
+    });
+  }
+
+  /// Revokes pairing and unconditionally rotates the shared `(roomId, pairKey)`
+  /// encryption credentials so any removed peer cannot decrypt future transfers.
+  Future<void> unpairPeer(String deviceId) => _runSettingsOp(() async {
+        if (_storageError != null) {
+          throw _storageError!;
+        }
+        if (!_settings.trustedPeers.containsKey(deviceId) &&
+            _settings.trustedPeers.isEmpty) {
+          return;
+        }
+        _peers.clear();
+        _lanDiscovery.clearAddressHints();
+        final updated = _settings.copyWith(
+          roomId: AppSettings.generateRoomId(),
+          pairKey: AppSettings.generatePairKey(),
+          trustedPeers: const <String, TrustedPeer>{},
+        );
+        await _updateSettingsUnlocked(updated, true);
+      });
 
   Future<String> exportPairingInvite() async {
     if (_storageError != null) {
@@ -748,7 +1040,7 @@ class TransferRouter extends ChangeNotifier {
       final trusted = snapshotSettings.trustedPeers[target.deviceId];
       if (trusted == null) {
         return SendResult(
-          message: '设备 ${target.deviceName} 尚未完成双向配对认证，请在设置页导入其配对邀请码',
+          message: '设备「${target.deviceName}」尚未配对，请先输入 8 位配对码连接',
         );
       }
       final outcome = await _deliverToSinglePeer(
@@ -775,8 +1067,10 @@ class TransferRouter extends ChangeNotifier {
         .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
         .toList(growable: false);
     if (peerSnapshot.isEmpty) {
-      return const SendResult(
-        message: '未找到已配对的在线设备（请先在设置页双向导入配对邀请码）',
+      return SendResult(
+        message: snapshotSettings.trustedPeers.isEmpty
+            ? '尚未配对设备，请先输入 8 位数字配对码连接'
+            : '已配对设备暂不在线，请确认两台设备已打开 FOTA',
       );
     }
 
@@ -822,7 +1116,7 @@ class TransferRouter extends ChangeNotifier {
       singleTrustedTarget = snapshotSettings.trustedPeers[target.deviceId];
       if (singleTrustedTarget == null) {
         return SendResult(
-          message: '设备 ${target.deviceName} 尚未完成双向配对认证，请在设置页导入其配对邀请码',
+          message: '设备「${target.deviceName}」尚未配对，请先输入 8 位配对码连接',
         );
       }
     } else {
@@ -830,8 +1124,10 @@ class TransferRouter extends ChangeNotifier {
           .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
           .toList(growable: false);
       if (broadcastPeerSnapshot.isEmpty) {
-        return const SendResult(
-          message: '未找到已配对的在线设备（请先在设置页双向导入配对邀请码）',
+        return SendResult(
+          message: snapshotSettings.trustedPeers.isEmpty
+              ? '尚未配对设备，请先输入 8 位数字配对码连接'
+              : '已配对设备暂不在线，请确认两台设备已打开 FOTA',
         );
       }
     }
@@ -1123,8 +1419,10 @@ class TransferRouter extends ChangeNotifier {
 
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     _pairingGeneration++;
+    _quickPairing.dispose();
     unawaited(_sharedTextSub?.cancel());
     unawaited(_sharedFileSub?.cancel());
     unawaited(_quickSendHotkeySub?.cancel());
