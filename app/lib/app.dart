@@ -5,14 +5,22 @@ import 'package:material_ui/material_ui.dart';
 import 'services/router/transfer_router.dart';
 import 'ui/pages/history_page.dart';
 import 'ui/pages/home_page.dart';
+import 'ui/pages/settings_page.dart';
 import 'ui/theme/fota_theme.dart';
 import 'ui/widgets/pairing_sheet.dart';
 import 'ui/widgets/target_device_picker_sheet.dart';
 
 class FotaApp extends StatefulWidget {
-  const FotaApp({super.key, this.router});
+  const FotaApp({
+    super.key,
+    this.router,
+    this.showDesktopOptionsOverride,
+    this.showAndroidOptionsOverride,
+  });
 
   final TransferRouter? router;
+  final bool? showDesktopOptionsOverride;
+  final bool? showAndroidOptionsOverride;
 
   @override
   State<FotaApp> createState() => _FotaAppState();
@@ -91,8 +99,10 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _router.handleAppResumed();
+    if (state == AppLifecycleState.paused) {
+      unawaited(_router.handleAppPaused());
+    } else if (state == AppLifecycleState.resumed) {
+      unawaited(_router.handleAppResumed());
     }
   }
 
@@ -119,8 +129,14 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
         animation: _router,
         builder: (context, _) {
           final pages = [
-            HomePage(router: _router),
-            HistoryPage(router: _router),
+            HomePage(
+              router: _router,
+              showDesktopOptionsOverride: widget.showDesktopOptionsOverride,
+            ),
+            HistoryPage(
+              router: _router,
+              isAndroidOverride: widget.showAndroidOptionsOverride,
+            ),
           ];
 
           return Scaffold(
@@ -152,10 +168,20 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                IconButton(
-                  tooltip: '刷新连接',
-                  icon: const Icon(Icons.refresh_rounded, size: 20),
-                  onPressed: () => _router.startServices(),
+                Builder(
+                  builder: (barCtx) => IconButton(
+                    key: const ValueKey('appbar_settings_btn'),
+                    tooltip: '设置',
+                    icon: const Icon(Icons.settings_outlined, size: 21),
+                    onPressed: () => showSettingsBottomSheet(
+                      barCtx,
+                      _router,
+                      showDesktopOptionsOverride:
+                          widget.showDesktopOptionsOverride,
+                      showAndroidOptionsOverride:
+                          widget.showAndroidOptionsOverride,
+                    ),
+                  ),
                 ),
                 const SizedBox(width: 4),
               ],

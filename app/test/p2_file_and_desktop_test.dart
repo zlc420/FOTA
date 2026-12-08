@@ -672,9 +672,12 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
       await tester.pumpAndSettle();
       expect(find.text('shared_1.png'), findsOneWidget);
-      expect(find.text('发送文件'), findsOneWidget);
+      expect(find.text('发送文件 (1)'), findsOneWidget);
 
       // Start sending `shared_1.png` directly to the paired device, then push `shared_2.pdf` while `sendFile` is awaiting ACK:
+      ScaffoldMessenger.of(tester.element(find.byType(Scaffold)))
+          .clearSnackBars();
+      await tester.pumpAndSettle();
       await tester.scrollUntilVisible(
         find.byTooltip('发送文件到此设备'),
         120,
@@ -1541,7 +1544,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('已保存的接收文件 (1) · 重启保留'), findsOneWidget);
+      expect(find.text('传送记录 (1)'), findsOneWidget);
       expect(find.text('offline_invoice.pdf'), findsOneWidget);
 
       await tester.tap(find.byIcon(Icons.save_alt));

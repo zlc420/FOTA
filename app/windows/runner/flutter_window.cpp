@@ -157,6 +157,10 @@ void FlutterWindow::EnqueueInitialSharedFiles(
   EnqueueSharedFilePathsUtf8(utf8_paths, /*notify_flutter=*/false);
 }
 
+void FlutterWindow::SetStartHidden(bool hidden) {
+  start_hidden_ = hidden;
+}
+
 bool FlutterWindow::OnCreate() {
   if (!Win32Window::OnCreate()) {
     return false;
@@ -191,7 +195,14 @@ bool FlutterWindow::OnCreate() {
       ::AddClipboardFormatListener(GetHandle()) != FALSE;
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+    if (this->start_hidden_) {
+      HWND hwnd = this->GetHandle();
+      if (hwnd != nullptr) {
+        ::ShowWindow(hwnd, SW_HIDE);
+      }
+    } else {
+      this->Show();
+    }
   });
   flutter_controller_->ForceRedraw();
 
@@ -240,6 +251,23 @@ void FlutterWindow::SetupPlatformChannel() {
             }
           }
           result->Success(flutter::EncodableValue(true));
+          return;
+        }
+
+        if (method == "configureAutoStart") {
+          bool enabled = false;
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args != nullptr) {
+            auto it = args->find(flutter::EncodableValue("enabled"));
+            if (it != args->end()) {
+              if (const bool* val = std::get_if<bool>(&it->second)) {
+                enabled = *val;
+              }
+            }
+          }
+          bool ok = ConfigureWindowsAutoStart(enabled);
+          result->Success(flutter::EncodableValue(ok));
           return;
         }
 
@@ -514,6 +542,58 @@ void FlutterWindow::EnsureSendToShortcut() {
     persist_file->Release();
   }
   shell_link->Release();
+}
+
+bool FlutterWindow::ConfigureWindowsAutoStart(bool enable) {
+  constexpr wchar_t kRunSubKey[] =
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+  constexpr wchar_t kRunValueName[] = L"FOTA";
+
+  HKEY key = nullptr;
+  LONG open_rc = ::RegCreateKeyExW(
+      HKEY_CURRENT_USER, kRunSubKey, 0, nullptr, REG_OPTION_NON_VOLATILE,
+      KEY_SET_VALUE, nullptr, &key, nullptr);
+  if (open_rc != ERROR_SUCCESS || key == nullptr) {
+    return false;
+  }
+
+  bool ok = false;
+  if (enable) {
+    std::vector<wchar_t> exe_buf(MAX_PATH, L'\0');
+    DWORD exe_len = 0;
+    for (;;) {
+      exe_len = ::GetModuleFileNameW(
+          nullptr, exe_buf.data(), static_cast<DWORD>(exe_buf.size()));
+      if (exe_len == 0) {
+        break;
+      }
+      if (exe_len < exe_buf.size() - 1) {
+        break;
+      }
+      if (exe_buf.size() >= 32768) {
+        exe_len = 0;
+        break;
+      }
+      exe_buf.resize(exe_buf.size() * 2, L'\0');
+    }
+    if (exe_len > 0) {
+      std::wstring cmd = L"\"";
+      cmd.append(exe_buf.data(), static_cast<size_t>(exe_len));
+      cmd.append(L"\" --autostart");
+      const DWORD byte_len =
+          static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t));
+      LONG set_rc = ::RegSetValueExW(
+          key, kRunValueName, 0, REG_SZ,
+          reinterpret_cast<const BYTE*>(cmd.c_str()), byte_len);
+      ok = (set_rc == ERROR_SUCCESS);
+    }
+  } else {
+    LONG del_rc = ::RegDeleteValueW(key, kRunValueName);
+    ok = (del_rc == ERROR_SUCCESS || del_rc == ERROR_FILE_NOT_FOUND);
+  }
+
+  ::RegCloseKey(key);
+  return ok;
 }
 
 void FlutterWindow::AddTrayIcon() {

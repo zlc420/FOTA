@@ -38,6 +38,7 @@ class ProtocolConstants {
   static const Duration reconnectMinDelay = Duration(seconds: 1);
   static const Duration reconnectMaxDelay = Duration(seconds: 60);
   static const Duration announceInterval = Duration(seconds: 5);
+  static const Duration backgroundAnnounceInterval = Duration(seconds: 60);
   // Phones in Wi-Fi power-save mode routinely drop broadcast frames, so a
   // peer is only treated as gone after ~6 missed announcements.
   static const Duration peerExpiry = Duration(seconds: 30);
@@ -224,6 +225,7 @@ class AppSettings {
     this.clipboardSync = true,
     this.minimizeToTray = true,
     this.enableGlobalHotkey = true,
+    this.autoStartOnBoot = false,
     this.discoveryPort = ProtocolConstants.defaultDiscoveryPort,
     this.httpPort = ProtocolConstants.defaultHttpPort,
   });
@@ -244,6 +246,7 @@ class AppSettings {
   final bool clipboardSync;
   final bool minimizeToTray;
   final bool enableGlobalHotkey;
+  final bool autoStartOnBoot;
   final int discoveryPort;
   final int httpPort;
 
@@ -405,6 +408,7 @@ class AppSettings {
     bool? clipboardSync,
     bool? minimizeToTray,
     bool? enableGlobalHotkey,
+    bool? autoStartOnBoot,
     int? discoveryPort,
     int? httpPort,
   }) {
@@ -422,6 +426,7 @@ class AppSettings {
       clipboardSync: clipboardSync ?? this.clipboardSync,
       minimizeToTray: minimizeToTray ?? this.minimizeToTray,
       enableGlobalHotkey: enableGlobalHotkey ?? this.enableGlobalHotkey,
+      autoStartOnBoot: autoStartOnBoot ?? this.autoStartOnBoot,
       discoveryPort: discoveryPort ?? this.discoveryPort,
       httpPort: httpPort ?? this.httpPort,
     );

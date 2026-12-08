@@ -12,14 +12,54 @@ import 'package:fota_app/core/platform/platform_bridge.dart';
 import 'package:fota_app/core/storage/clipboard_sync_store.dart';
 import 'package:fota_app/core/storage/replay_store.dart';
 import 'package:fota_app/core/storage/settings_store.dart';
+import 'package:fota_app/services/discovery/lan_discovery_service.dart';
 import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
 import 'package:fota_app/services/lan_transfer/lan_transfer_service.dart';
 import 'package:fota_app/services/router/inbound_guard.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
+import 'package:fota_app/ui/pages/history_page.dart';
 import 'package:material_ui/material_ui.dart';
 
 class _ClipboardHook {
   Future<String?> Function() read = () async => '剪贴板快传文字';
+}
+
+class _SeededTimelineRouter extends TransferRouter {
+  _SeededTimelineRouter({
+    required super.platformBridge,
+    required List<TransferRecord> seededHistory,
+  })  : _seeded = List<TransferRecord>.of(seededHistory),
+        super(
+          settingsStore: InMemorySettingsStore(),
+          replayStore: InMemoryReplayStore(),
+          autoStart: false,
+        );
+
+  final List<TransferRecord> _seeded;
+
+  @override
+  List<TransferRecord> get history => List<TransferRecord>.unmodifiable(_seeded);
+
+  @override
+  void clearHistory() {
+    _seeded.clear();
+    notifyListeners();
+  }
+}
+
+class _LanReadyTestRouter extends TransferRouter {
+  _LanReadyTestRouter({
+    required super.initialSettings,
+    required super.settingsStore,
+    required super.replayStore,
+    required super.platformBridge,
+  }) : super(autoStart: false);
+
+  @override
+  bool get lanReady => true;
+
+  @override
+  Future<void> startServices() async {}
 }
 
 class _RecordingQuickRouter extends TransferRouter {
@@ -1370,7 +1410,7 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
       await tester.pumpAndSettle();
       expect(find.text('draft_archive.7z'), findsOneWidget);
-      expect(find.text('发送文件'), findsOneWidget);
+      expect(find.text('发送文件 (1)'), findsOneWidget);
 
       // 5. Two queued shares arriving back-to-back present strictly one sheet
       //    at a time (never duplicate stacked sheets for the 2nd share):
@@ -1473,7 +1513,7 @@ void main() {
         if (!clipReadStarted.isCompleted) clipReadStarted.complete();
         return clipReadGate.future;
       };
-      await tester.tap(find.text('一键发送剪贴板'));
+      await tester.tap(find.text('发送剪贴板'));
       await tester.pump();
       expect(clipReadStarted.isCompleted, isTrue);
 
@@ -1926,5 +1966,380 @@ void main() {
         isEmpty,
       );
     });
+
+    testWidgets(
+      'Scheme A dual-card HomePage: self row + rename, smart single-row dual buttons, and settings bottom sheet with autoStart & Android Quick Tile guide',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 780);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final bridge = NoopPlatformBridge(nativeDeviceName: 'Pixel-Test')
+          ..nextRequestAddQuickSettingsTileResult = false
+          ..nextOpenAppAutoStartSettingsResult = true;
+        final initial = _settings('Pixel-Test');
+        final store = InMemorySettingsStore(initial);
+        final router = _LanReadyTestRouter(
+          initialSettings: initial,
+          settingsStore: store,
+          replayStore: InMemoryReplayStore(),
+          platformBridge: bridge,
+        );
+        addTearDown(router.dispose);
+        await router.initialize(startNetwork: false);
+
+        await tester.pumpWidget(
+          FotaApp(
+            router: router,
+            showDesktopOptionsOverride: false,
+            showAndroidOptionsOverride: true,
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // 1. Only 2 cards on HomePage (no old status card, no bottom preferences card):
+        expect(find.byKey(const ValueKey('home_transfer_card')), findsOneWidget);
+        expect(find.byKey(const ValueKey('home_devices_card')), findsOneWidget);
+        expect(find.text('未配对'), findsNothing);
+        expect(find.text('局域网可用'), findsNothing);
+        expect(find.text('云端不可用'), findsNothing);
+        expect(find.text('剪贴板自动同步'), findsNothing);
+
+        // 2. Self device row at top of 「我的设备」 shows `本机 · 局域网就绪` + rename works:
+        expect(find.byKey(const ValueKey('home_self_device_row')), findsOneWidget);
+        expect(find.text('Pixel-Test'), findsOneWidget);
+        expect(find.text('本机 · 局域网就绪'), findsOneWidget);
+        await tester.tap(find.byKey(const ValueKey('home_rename_device_btn')));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const ValueKey('rename_device_text_field')),
+          '我的主力机',
+        );
+        await tester.tap(find.byKey(const ValueKey('rename_device_confirm_btn')));
+        await tester.pumpAndSettle();
+        expect(router.settings.deviceName, equals('我的主力机'));
+        expect((await store.loadOrCreate()).deviceName, equals('我的主力机'));
+        expect(find.text('我的主力机'), findsOneWidget);
+
+        // 3. Single-row dual buttons smart label switching:
+        expect(find.text('选择文件'), findsOneWidget);
+        expect(find.text('发送剪贴板'), findsOneWidget);
+
+        const composerKey = ValueKey('composer_text_field');
+        await tester.enterText(find.byKey(composerKey), '测试智能按钮文字');
+        await tester.pump();
+        expect(find.text('选择文件'), findsOneWidget);
+        expect(find.text('发送文字'), findsOneWidget);
+
+        // Add a shared file while text is present -> `添加文件` + `发送内容`:
+        bridge.pushSharedFileForTest(
+          const SharedFileAttachment(
+            path: '/tmp/smart_btn.png',
+            fileName: 'smart_btn.png',
+            sizeBytes: 4096,
+            mimeType: 'image/png',
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('target_peer_cancel')));
+        await tester.pumpAndSettle();
+        expect(find.text('添加文件'), findsOneWidget);
+        expect(find.text('发送内容'), findsOneWidget);
+
+        // Clear text while file remains -> `添加文件` + `发送文件 (1)`:
+        await tester.enterText(find.byKey(composerKey), '');
+        await tester.pump();
+        expect(find.text('添加文件'), findsOneWidget);
+        expect(find.text('发送文件 (1)'), findsOneWidget);
+
+        // Remove file -> back to `选择文件` + `发送剪贴板`:
+        await tester.tap(find.byTooltip('移除待发文件'));
+        await tester.pumpAndSettle();
+        expect(find.text('选择文件'), findsOneWidget);
+        expect(find.text('发送剪贴板'), findsOneWidget);
+
+        // 4. AppBar settings button opens bottom sheet with autoStart & Android Quick Tile guide:
+        await tester.tap(find.byKey(const ValueKey('appbar_settings_btn')));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('剪贴板自动同步'), findsOneWidget);
+        expect(find.text('开机自启动'), findsOneWidget);
+        expect(find.text('下拉快捷发送开关'), findsOneWidget);
+        expect(find.text('一键添加到控制中心'), findsOneWidget);
+
+        // Request Quick Settings tile when OS returns false -> reveals 2-step manual guide:
+        await tester.tap(find.byKey(const ValueKey('settings_add_qs_tile_btn')));
+        await tester.pumpAndSettle();
+        expect(bridge.requestAddQuickSettingsTileCallCount, equals(1));
+        expect(find.byKey(const ValueKey('settings_qs_manual_steps')), findsOneWidget);
+        expect(find.textContaining('顶部下滑拉出控制中心'), findsOneWidget);
+
+        // Toggle `开机自启动` ON -> calls configureAutoStart(true) & reveals OEM hint + button:
+        await tester.tap(find.byKey(const ValueKey('settings_auto_start_switch')));
+        await tester.pumpAndSettle();
+        expect(router.settings.autoStartOnBoot, isTrue);
+        expect(bridge.lastAutoStartEnabled, isTrue);
+        expect(
+          find.byKey(const ValueKey('settings_open_autostart_btn')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byKey(const ValueKey('settings_open_autostart_btn')));
+        await tester.pumpAndSettle();
+        expect(bridge.openAppAutoStartSettingsCallCount, equals(1));
+      },
+    );
+
+    testWidgets(
+      'HistoryPage merges saved disk files and history into a single deduplicated timeline, supports export/delete, and keeps disk files visible after clearHistory',
+      (tester) async {
+        const filePath = '/tmp/fota_merged/report_2026.pdf';
+        String? exportedPath;
+        String? deletedPath;
+        final mockDiskFiles = <Map<String, Object>>[
+          <String, Object>{
+            'name': 'report_2026.pdf',
+            'path': filePath,
+            'size': 16384,
+            'modifiedMs': DateTime.utc(2026, 12, 8, 10, 0).millisecondsSinceEpoch,
+          },
+        ];
+
+        const testChannel = MethodChannel('com.fota.test/p4_merged_history');
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, (call) async {
+          if (call.method == 'listReceivedFiles') {
+            return List<Map<String, Object>>.of(mockDiskFiles);
+          }
+          if (call.method == 'exportReceivedFile') {
+            final args = call.arguments as Map;
+            exportedPath = args['sourcePath'] as String?;
+            return true;
+          }
+          if (call.method == 'deleteReceivedFile') {
+            final args = call.arguments as Map;
+            deletedPath = args['sourcePath'] as String?;
+            mockDiskFiles.removeWhere((m) => m['path'] == deletedPath);
+            return true;
+          }
+          return null;
+        });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(testChannel, null);
+        });
+
+        final bridge = MethodChannelPlatformBridge(
+          channel: testChannel,
+          isAndroidOverride: true,
+          isWindowsOverride: false,
+        );
+        addTearDown(bridge.dispose);
+
+        final router = _SeededTimelineRouter(
+          platformBridge: bridge,
+          seededHistory: [
+            TransferRecord(
+              id: 'tx-file-dup-01',
+              direction: TransferDirection.received,
+              kind: TransferKind.file,
+              channel: TransportChannel.lan,
+              peerName: 'Windows-PC',
+              content: 'report_2026.pdf (16.0 KB)',
+              createdAt: DateTime.utc(2026, 12, 8, 10, 0),
+              fileName: 'report_2026.pdf',
+              fileSize: 16384,
+              mimeType: 'application/pdf',
+              savedPath: filePath,
+            ),
+            TransferRecord(
+              id: 'tx-text-01',
+              direction: TransferDirection.sent,
+              kind: TransferKind.text,
+              channel: TransportChannel.lan,
+              peerName: 'Windows-PC',
+              content: '你好世界',
+              createdAt: DateTime.utc(2026, 12, 8, 10, 5),
+            ),
+          ],
+        );
+        addTearDown(router.dispose);
+        await router.initialize(startNetwork: false);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: HistoryPage(router: router, isAndroidOverride: true),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Single timeline has 2 items total (NOT 3 — same file is NOT listed twice!):
+        expect(find.text('传送记录 (2)'), findsOneWidget);
+        expect(find.text('已保存的接收文件'), findsNothing);
+        expect(find.textContaining('report_2026.pdf'), findsOneWidget);
+        expect(find.text('你好世界'), findsOneWidget);
+        expect(find.byTooltip('复制'), findsOneWidget);
+        expect(find.byTooltip('导出 / 分享'), findsOneWidget);
+        expect(find.byTooltip('删除'), findsOneWidget);
+
+        // Export works directly from the merged row:
+        await tester.tap(find.byTooltip('导出 / 分享'));
+        await tester.pumpAndSettle();
+        expect(exportedPath, equals(filePath));
+
+        // Clear history -> text record clears, but persisted disk file remains visible!
+        await tester.tap(find.byKey(const ValueKey('history_clear_btn')));
+        await tester.pumpAndSettle();
+        expect(find.text('你好世界'), findsNothing);
+        expect(find.text('传送记录 (1)'), findsOneWidget);
+        expect(find.text('report_2026.pdf'), findsOneWidget);
+
+        // Delete disk file -> timeline becomes empty:
+        await tester.tap(find.byTooltip('删除'));
+        await tester.pumpAndSettle();
+        expect(deletedPath, equals(filePath));
+        expect(find.text('暂无隔空传送记录'), findsOneWidget);
+      },
+    );
+
+    test(
+      'LanDiscoveryService.setBackgroundMode(true/false) releases and re-acquires MulticastLock cleanly',
+      () async {
+        final bridge = NoopPlatformBridge();
+        final discovery = LanDiscoveryService(
+          onPeerDiscovered: (_) {},
+          onPeerExpired: (_) {},
+          platformBridge: bridge,
+          interfaceLister: () async => const <NetworkInterface>[],
+        );
+        addTearDown(discovery.stop);
+
+        await discovery.start(_settings('Bg-Phone'), boundHttpPort: 53318);
+        expect(discovery.isBackgroundMode, isFalse);
+        expect(bridge.multicastAcquireCount, equals(1));
+        expect(bridge.multicastReleaseCount, equals(0));
+
+        // Entering background releases MulticastLock:
+        await discovery.setBackgroundMode(true);
+        expect(discovery.isBackgroundMode, isTrue);
+        expect(bridge.multicastReleaseCount, equals(1));
+
+        // Idempotent second call does not double-release:
+        await discovery.setBackgroundMode(true);
+        expect(bridge.multicastReleaseCount, equals(1));
+
+        // Returning to foreground re-acquires MulticastLock:
+        await discovery.setBackgroundMode(false);
+        expect(discovery.isBackgroundMode, isFalse);
+        expect(bridge.multicastAcquireCount, equals(2));
+
+        await discovery.stop();
+        expect(bridge.multicastReleaseCount, equals(2));
+      },
+    );
+
+    testWidgets(
+      'quickTileClipboardStream triggers quickDispatchClipboard and opens TargetDevicePickerSheet',
+      (tester) async {
+        final cipher = AesGcmPayloadCipher();
+        final peerPub =
+            await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+        const peerId = 'tile-target-pc';
+        final settings = _settings('Tile-Phone').copyWith(
+          trustedPeers: {
+            peerId: TrustedPeer(
+              deviceId: peerId,
+              publicKey: peerPub,
+              displayName: '书房工作站',
+              platform: DevicePlatform.windows,
+            ),
+          },
+        );
+        final bridge = NoopPlatformBridge();
+        final hook = _ClipboardHook()..read = () async => '来自下拉快捷磁贴的剪贴板内容';
+        final router = _RecordingQuickRouter(
+          initialSettings: settings,
+          bridge: bridge,
+          clipboardHook: hook,
+        );
+        addTearDown(router.dispose);
+        await router.initialize(startNetwork: false);
+        router.debugInjectLanPeer(
+          PeerDevice(
+            deviceId: peerId,
+            deviceName: '书房工作站',
+            platform: DevicePlatform.windows,
+            lanAddress: '192.168.1.66',
+            lanPort: 45820,
+            lanLastSeen: DateTime.now(),
+          ),
+        );
+
+        await tester.pumpWidget(FotaApp(router: router));
+        await tester.pumpAndSettle();
+
+        bridge.triggerQuickTileClipboardForTest();
+        await tester.pumpAndSettle();
+
+        expect(find.text('选择接收设备'), findsOneWidget);
+        expect(find.text('书房工作站'), findsWidgets);
+
+        await tester.tap(find.byKey(const ValueKey('target_peer_$peerId')));
+        await tester.pumpAndSettle();
+        expect(
+          router.sentTexts,
+          equals([('来自下拉快捷磁贴的剪贴板内容', peerId)]),
+        );
+      },
+    );
+
+    test(
+      'autoStartOnBoot persists across settings store reloads and syncs configureAutoStart on init and toggle',
+      () async {
+        final initial = _settings('AutoStart-PC');
+        expect(initial.autoStartOnBoot, isFalse);
+
+        final store = InMemorySettingsStore(initial);
+        final bridge = NoopPlatformBridge();
+        final router1 = TransferRouter(
+          settingsStore: store,
+          replayStore: InMemoryReplayStore(),
+          platformBridge: bridge,
+          autoStart: false,
+        );
+        addTearDown(router1.dispose);
+
+        await router1.initialize(startNetwork: false);
+        expect(bridge.configureAutoStartCallCount, equals(1));
+        expect(bridge.lastAutoStartEnabled, isFalse);
+
+        await router1.patchSettings(
+          (cur) => cur.copyWith(autoStartOnBoot: true),
+          restartNetwork: false,
+        );
+        expect(router1.settings.autoStartOnBoot, isTrue);
+        expect(bridge.configureAutoStartCallCount, equals(2));
+        expect(bridge.lastAutoStartEnabled, isTrue);
+
+        // Reload in a fresh router instance backed by the same store:
+        final bridge2 = NoopPlatformBridge();
+        final router2 = TransferRouter(
+          settingsStore: store,
+          replayStore: InMemoryReplayStore(),
+          platformBridge: bridge2,
+          autoStart: false,
+        );
+        addTearDown(router2.dispose);
+        await router2.initialize(startNetwork: false);
+        expect(router2.settings.autoStartOnBoot, isTrue);
+        expect(bridge2.configureAutoStartCallCount, equals(1));
+        expect(bridge2.lastAutoStartEnabled, isTrue);
+      },
+    );
   });
 }

@@ -713,9 +713,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('已配对'), findsOneWidget);
+      expect(find.text('我的设备 (1)'), findsOneWidget);
       expect(find.text('重新配对'), findsOneWidget);
-      expect(find.text('发送文件'), findsOneWidget);
+      expect(find.text('发送文件 (1)'), findsOneWidget);
 
       // Open `重新配对` sheet while paired and let TTL expire -> shows `已过期 · 点刷新`!
       await tester.tap(find.text('重新配对'));

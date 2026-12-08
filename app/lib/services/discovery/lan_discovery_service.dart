@@ -49,12 +49,14 @@ class LanDiscoveryService {
   bool _inboundHttpAvailable = true;
   int? _boundHttpPort;
   bool _multicastLockHeld = false;
+  bool _backgroundMode = false;
   int _runGen = 0;
   final Map<String, DateTime> _lastSeen = {};
   final LinkedHashSet<String> _knownPeerAddresses = LinkedHashSet<String>();
   final Map<String, DateTime> _lastUnicastEchoAt = {};
 
   bool get isRunning => _listenerSocket != null;
+  bool get isBackgroundMode => _backgroundMode;
   int? get boundDiscoveryPort => _listenerSocket?.port;
   bool get hasActiveTimers =>
       _announceTimer != null || _cleanupTimer != null || _rebindTimer != null;
@@ -252,6 +254,43 @@ class LanDiscoveryService {
     } catch (_) {}
   }
 
+  /// Switches LAN discovery between foreground (5s multi-NIC broadcast with
+  /// MulticastLock held) and background (60s unicast-only keepalive to known
+  /// paired peers with MulticastLock released for minimal battery drain).
+  Future<void> setBackgroundMode(bool background) async {
+    if (_backgroundMode == background) return;
+    _backgroundMode = background;
+    if (background) {
+      await _releaseLockIfHeld();
+      if (_listenerSocket != null && _backgroundMode) {
+        final gen = _runGen;
+        _announceTimer?.cancel();
+        _announceTimer = Timer.periodic(
+          ProtocolConstants.backgroundAnnounceInterval,
+          (_) => unawaited(_broadcastAnnounce(gen)),
+        );
+      }
+      return;
+    }
+
+    if (_listenerSocket != null) {
+      final gen = _runGen;
+      await _acquireLockIfNeeded();
+      if (_backgroundMode || gen != _runGen || _listenerSocket == null) {
+        if (_backgroundMode) {
+          await _releaseLockIfHeld();
+        }
+        return;
+      }
+      _announceTimer?.cancel();
+      _announceTimer = Timer.periodic(
+        ProtocolConstants.announceInterval,
+        (_) => unawaited(_broadcastAnnounce(gen)),
+      );
+      await triggerImmediateAnnounce();
+    }
+  }
+
   Future<void> start(
     AppSettings settings, {
     bool inboundHttpAvailable = true,
@@ -263,10 +302,12 @@ class LanDiscoveryService {
     _inboundHttpAvailable = inboundHttpAvailable;
     _boundHttpPort = boundHttpPort;
 
-    await _acquireLockIfNeeded();
-    if (gen != _runGen) {
-      await _releaseLockIfHeld();
-      return;
+    if (!_backgroundMode) {
+      await _acquireLockIfNeeded();
+      if (gen != _runGen) {
+        await _releaseLockIfHeld();
+        return;
+      }
     }
 
     try {
@@ -281,8 +322,11 @@ class LanDiscoveryService {
         return;
       }
 
+      final interval = _backgroundMode
+          ? ProtocolConstants.backgroundAnnounceInterval
+          : ProtocolConstants.announceInterval;
       _announceTimer = Timer.periodic(
-        ProtocolConstants.announceInterval,
+        interval,
         (_) => unawaited(_broadcastAnnounce(gen)),
       );
       _cleanupTimer = Timer.periodic(
@@ -631,6 +675,22 @@ class LanDiscoveryService {
     final targetPort = settings.discoveryPort > 0
         ? settings.discoveryPort
         : ProtocolConstants.defaultDiscoveryPort;
+
+    final pairingActive =
+        isPairingOfferEnabled != null && isPairingOfferEnabled!();
+    if (_backgroundMode && !pairingActive) {
+      if (settings.trustedPeers.isEmpty || _knownPeerAddresses.isEmpty) {
+        return;
+      }
+      for (final peerIp in _knownPeerAddresses.toList(growable: false)) {
+        if (gen != _runGen) return;
+        final parsed = InternetAddress.tryParse(peerIp);
+        if (parsed != null) {
+          await _sendUnicastPacket(gen, packetBytes, parsed, targetPort);
+        }
+      }
+      return;
+    }
 
     final activeAddresses = <String, InternetAddress>{};
     try {

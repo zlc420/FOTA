@@ -26,6 +26,7 @@ class FlutterWindow : public Win32Window {
   virtual ~FlutterWindow();
 
   void EnqueueInitialSharedFiles(std::vector<std::string> utf8_paths);
+  void SetStartHidden(bool hidden);
 
  protected:
   bool OnCreate() override;
@@ -44,6 +45,7 @@ class FlutterWindow : public Win32Window {
   void EnqueueSharedFilePathsUtf8(const std::vector<std::string>& utf8_paths,
                                   bool notify_flutter);
   void EnsureSendToShortcut();
+  bool ConfigureWindowsAutoStart(bool enable);
   void AddTrayIcon();
   void RemoveTrayIcon();
   void RestoreMainWindow();
@@ -64,6 +66,7 @@ class FlutterWindow : public Win32Window {
   bool tray_added_ = false;
   bool hotkey_registered_ = false;
   bool minimize_to_tray_ = true;
+  bool start_hidden_ = false;
   bool is_quitting_ = false;
 };
 

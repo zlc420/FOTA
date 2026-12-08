@@ -15,6 +15,24 @@ namespace {
 constexpr ULONG_PTR kCopyDataShareFilesMagic = 0x464F5441;  // 'FOTA'
 constexpr size_t kMaxCliSharedFiles = 20;
 
+bool HasAutostartFlag() {
+  int argc = 0;
+  LPWSTR* argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+  if (argv == nullptr) {
+    return false;
+  }
+  bool found = false;
+  for (int i = 1; i < argc; ++i) {
+    const wchar_t* arg = argv[i];
+    if (arg != nullptr && ::_wcsicmp(arg, L"--autostart") == 0) {
+      found = true;
+      break;
+    }
+  }
+  ::LocalFree(argv);
+  return found;
+}
+
 std::vector<std::string> CollectCliSharedFilesUtf8() {
   std::vector<std::string> files;
   int argc = 0;
@@ -24,6 +42,7 @@ std::vector<std::string> CollectCliSharedFilesUtf8() {
   }
   for (int i = 1; i < argc && files.size() < kMaxCliSharedFiles; ++i) {
     const wchar_t* arg = argv[i];
+    // Skip flags (including --autostart) so they are never forwarded via WM_COPYDATA.
     if (arg == nullptr || arg[0] == L'\0' || arg[0] == L'-') {
       continue;
     }
@@ -61,6 +80,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     CreateAndAttachConsole();
   }
 
+  const bool start_hidden_autostart = HasAutostartFlag();
   std::vector<std::string> cli_shared_files = CollectCliSharedFilesUtf8();
 
   // Single-instance guard: launching FOTA again (for example from the desktop
@@ -68,14 +88,18 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // in the tray) must not start a second process that competes for the LAN
   // HTTP/UDP ports. Forward any shared file paths via WM_COPYDATA and surface
   // the existing window.
-  // "FOTA 隔空传送" encoded via explicit UTF-16 code units so the Win32 title
-  // bar and single-instance lookup never suffer code-page mojibake.
+  // "FOTA" localized title encoded via explicit UTF-16 code units so the Win32
+  // title bar and single-instance lookup never suffer code-page mojibake.
   constexpr wchar_t kWindowTitle[] = L"FOTA \u9694\u7A7A\u4F20\u9001";
 
   HANDLE single_instance_mutex = ::CreateMutexW(
       nullptr, TRUE, L"Local\\FOTA_ClipboardSync_SingleInstance_v1");
   if (single_instance_mutex != nullptr &&
       ::GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (start_hidden_autostart && cli_shared_files.empty()) {
+      ::CloseHandle(single_instance_mutex);
+      return EXIT_SUCCESS;
+    }
     const UINT activate_message =
         ::RegisterWindowMessageW(L"FOTA_ACTIVATE_EXISTING_INSTANCE_v1");
     std::string payload;
@@ -211,6 +235,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   FlutterWindow window(project);
+  if (start_hidden_autostart && cli_shared_files.empty()) {
+    window.SetStartHidden(true);
+  }
   if (!cli_shared_files.empty()) {
     window.EnqueueInitialSharedFiles(std::move(cli_shared_files));
   }

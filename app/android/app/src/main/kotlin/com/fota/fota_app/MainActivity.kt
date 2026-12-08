@@ -1,8 +1,12 @@
 package com.fota.fota_app
 
 import android.app.Activity
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -29,6 +33,7 @@ class MainActivity : FlutterActivity() {
         private const val MAX_BATCH_FILES = 20
         private const val REQ_PICK_FILE = 49201
         private const val REQ_EXPORT_FILE = 49202
+        const val EXTRA_QUICK_SEND_CLIPBOARD = "com.fota.fota_app.EXTRA_QUICK_SEND_CLIPBOARD"
     }
 
     private val intakeExecutor = Executors.newSingleThreadExecutor()
@@ -37,6 +42,7 @@ class MainActivity : FlutterActivity() {
     private var pendingSharedText: String? = null
     private val pendingSharedFiles = ArrayDeque<Map<String, Any>>()
     private var pendingShareRejectionReason: String? = null
+    private var pendingQuickTileClipboard: Boolean = false
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingExportResult: MethodChannel.Result? = null
     private var pendingExportSourceFile: File? = null
@@ -48,6 +54,7 @@ class MainActivity : FlutterActivity() {
         val launchedFromHistory =
             ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (savedInstanceState == null && !launchedFromHistory) {
+            captureQuickTileIntent(intent)
             captureSendIntent(intent, notifyFlutter = false)
         }
     }
@@ -55,6 +62,8 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        captureQuickTileIntent(intent)
+        dispatchPendingQuickTileIfReady()
         captureSendIntent(intent, notifyFlutter = true)
     }
 
@@ -67,7 +76,23 @@ class MainActivity : FlutterActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             methodChannel?.invokeMethod("onWindowFocused", null)
+            dispatchPendingQuickTileIfReady()
         }
+    }
+
+    private fun captureQuickTileIntent(incoming: Intent?) {
+        if (incoming == null) return
+        if (incoming.getBooleanExtra(EXTRA_QUICK_SEND_CLIPBOARD, false)) {
+            incoming.removeExtra(EXTRA_QUICK_SEND_CLIPBOARD)
+            pendingQuickTileClipboard = true
+        }
+    }
+
+    private fun dispatchPendingQuickTileIfReady() {
+        val ch = methodChannel ?: return
+        if (!pendingQuickTileClipboard || !hasWindowFocus()) return
+        pendingQuickTileClipboard = false
+        ch.invokeMethod("onQuickTileClipboardSend", null)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -185,6 +210,57 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "consumePendingQuickTileClipboard" -> {
+                    if (pendingQuickTileClipboard && hasWindowFocus()) {
+                        pendingQuickTileClipboard = false
+                        result.success(true)
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "requestAddQuickSettingsTile" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        try {
+                            val statusBarManager =
+                                getSystemService(StatusBarManager::class.java)
+                            if (statusBarManager == null) {
+                                result.success(false)
+                                return@setMethodCallHandler
+                            }
+                            statusBarManager.requestAddTileService(
+                                ComponentName(this, FotaClipboardTileService::class.java),
+                                "FOTA 发剪贴板",
+                                Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                mainExecutor
+                            ) { _ ->
+                                // System dialog handles the user's confirmation.
+                            }
+                            result.success(true)
+                        } catch (_: Throwable) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "openAppAutoStartSettings" -> {
+                    try {
+                        val settingsIntent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", packageName, null)
+                        ).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(settingsIntent)
+                        result.success(true)
+                    } catch (_: Throwable) {
+                        result.success(false)
+                    }
+                }
+                "configureAutoStart" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    result.success(configureAndroidAutoStart(enabled))
+                }
                 else -> result.notImplemented()
             }
         }
@@ -196,6 +272,36 @@ class MainActivity : FlutterActivity() {
         if (rejection != null) {
             pendingShareRejectionReason = null
             channel.invokeMethod("onShareIntakeRejected", rejection)
+        }
+        dispatchPendingQuickTileIfReady()
+    }
+
+    private fun configureAndroidAutoStart(enabled: Boolean): Boolean {
+        return try {
+            val prefs = applicationContext.getSharedPreferences(
+                BootCompletedReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs.edit()
+                .putBoolean(BootCompletedReceiver.KEY_AUTO_START_ON_BOOT, enabled)
+                .apply()
+            val component = ComponentName(
+                applicationContext,
+                BootCompletedReceiver::class.java
+            )
+            val state = if (enabled) {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            } else {
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            }
+            applicationContext.packageManager.setComponentEnabledSetting(
+                component,
+                state,
+                PackageManager.DONT_KILL_APP
+            )
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 

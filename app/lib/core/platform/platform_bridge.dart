@@ -42,6 +42,11 @@ abstract class PlatformBridge {
   Future<void> showMainWindow();
   Stream<void> get quickSendHotkeyStream;
   Stream<void> get trayQuickSendStream;
+  Stream<void> get quickTileClipboardStream;
+  Future<bool> pollQuickTileClipboard();
+  Future<bool> requestAddQuickSettingsTile();
+  Future<bool> openAppAutoStartSettings();
+  Future<bool> configureAutoStart({required bool enabled});
 
   /// Fires when the local clipboard may contain newly copied text: on Windows
   /// for every `WM_CLIPBOARDUPDATE`, on Android whenever FOTA's window gains
@@ -162,6 +167,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       StreamController<void>.broadcast();
   final StreamController<void> _trayQuickSendController =
       StreamController<void>.broadcast();
+  final StreamController<void> _quickTileClipboardController =
+      StreamController<void>.broadcast();
   final StreamController<void> _clipboardCheckController =
       StreamController<void>.broadcast();
 
@@ -190,6 +197,10 @@ class MethodChannelPlatformBridge implements PlatformBridge {
 
   @override
   Stream<void> get trayQuickSendStream => _trayQuickSendController.stream;
+
+  @override
+  Stream<void> get quickTileClipboardStream =>
+      _quickTileClipboardController.stream;
 
   @override
   Stream<void> get clipboardCheckStream => _clipboardCheckController.stream;
@@ -236,6 +247,11 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       case 'onTrayQuickSend':
         if (!_trayQuickSendController.isClosed) {
           _trayQuickSendController.add(null);
+        }
+        break;
+      case 'onQuickTileClipboardSend':
+        if (!_quickTileClipboardController.isClosed) {
+          _quickTileClipboardController.add(null);
         }
         break;
       case 'onClipboardChanged':
@@ -584,6 +600,62 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<bool> pollQuickTileClipboard() async {
+    if (!_isAndroid || _disposed) return false;
+    try {
+      final triggered = await _channel.invokeMethod<bool>(
+        'consumePendingQuickTileClipboard',
+      );
+      if (triggered == true && !_quickTileClipboardController.isClosed) {
+        _quickTileClipboardController.add(null);
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> requestAddQuickSettingsTile() async {
+    if (!_isAndroid || _disposed) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'requestAddQuickSettingsTile',
+      );
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> openAppAutoStartSettings() async {
+    if (!_isAndroid || _disposed) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'openAppAutoStartSettings',
+      );
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> configureAutoStart({required bool enabled}) async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('configureAutoStart', {
+        'enabled': enabled,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
   void dispose() {
     _disposed = true;
     if (_isAndroid || _isWindows) {
@@ -595,6 +667,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
     unawaited(_shareRejectionController.close());
     unawaited(_quickSendHotkeyController.close());
     unawaited(_trayQuickSendController.close());
+    unawaited(_quickTileClipboardController.close());
     unawaited(_clipboardCheckController.close());
   }
 }
@@ -624,6 +697,8 @@ class NoopPlatformBridge implements PlatformBridge {
       StreamController<void>.broadcast();
   final StreamController<void> _trayQuickSendController =
       StreamController<void>.broadcast();
+  final StreamController<void> _quickTileClipboardController =
+      StreamController<void>.broadcast();
   final StreamController<void> _clipboardCheckController =
       StreamController<void>.broadcast();
 
@@ -633,6 +708,13 @@ class NoopPlatformBridge implements PlatformBridge {
   bool? lastEnableGlobalHotkey;
   int desktopConfigCallCount = 0;
   int showMainWindowCallCount = 0;
+  bool nextRequestAddQuickSettingsTileResult = true;
+  int requestAddQuickSettingsTileCallCount = 0;
+  bool nextOpenAppAutoStartSettingsResult = true;
+  int openAppAutoStartSettingsCallCount = 0;
+  bool? lastAutoStartEnabled;
+  int configureAutoStartCallCount = 0;
+  bool pendingQuickTileClipboard = false;
   String? lastExportedSourcePath;
   String? lastDeletedSourcePath;
   String? pendingSharedText;
@@ -682,6 +764,13 @@ class NoopPlatformBridge implements PlatformBridge {
   void triggerTrayQuickSendForTest() {
     if (!_trayQuickSendController.isClosed) {
       _trayQuickSendController.add(null);
+    }
+  }
+
+  void triggerQuickTileClipboardForTest() {
+    pendingQuickTileClipboard = false;
+    if (!_quickTileClipboardController.isClosed) {
+      _quickTileClipboardController.add(null);
     }
   }
 
@@ -833,6 +922,39 @@ class NoopPlatformBridge implements PlatformBridge {
   Stream<void> get trayQuickSendStream => _trayQuickSendController.stream;
 
   @override
+  Stream<void> get quickTileClipboardStream =>
+      _quickTileClipboardController.stream;
+
+  @override
+  Future<bool> pollQuickTileClipboard() async {
+    if (!pendingQuickTileClipboard) return false;
+    pendingQuickTileClipboard = false;
+    if (!_quickTileClipboardController.isClosed) {
+      _quickTileClipboardController.add(null);
+    }
+    return true;
+  }
+
+  @override
+  Future<bool> requestAddQuickSettingsTile() async {
+    requestAddQuickSettingsTileCallCount++;
+    return nextRequestAddQuickSettingsTileResult;
+  }
+
+  @override
+  Future<bool> openAppAutoStartSettings() async {
+    openAppAutoStartSettingsCallCount++;
+    return nextOpenAppAutoStartSettingsResult;
+  }
+
+  @override
+  Future<bool> configureAutoStart({required bool enabled}) async {
+    configureAutoStartCallCount++;
+    lastAutoStartEnabled = enabled;
+    return true;
+  }
+
+  @override
   Stream<void> get clipboardCheckStream => _clipboardCheckController.stream;
 
   @override
@@ -843,6 +965,7 @@ class NoopPlatformBridge implements PlatformBridge {
     unawaited(_shareRejectionController.close());
     unawaited(_hotkeyController.close());
     unawaited(_trayQuickSendController.close());
+    unawaited(_quickTileClipboardController.close());
     unawaited(_clipboardCheckController.close());
   }
 }

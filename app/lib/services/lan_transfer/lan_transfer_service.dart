@@ -592,7 +592,9 @@ class LanTransferService {
     Duration timeout = const Duration(seconds: 2),
   }) async {
     if (_stopped || port <= 0 || port > 65535) return false;
-    final client = HttpClient()..connectionTimeout = timeout;
+    final client = HttpClient()
+      ..findProxy = ((_) => 'DIRECT')
+      ..connectionTimeout = timeout;
     _activeOutboundClients.add(client);
     try {
       return await () async {
@@ -645,7 +647,9 @@ class LanTransferService {
     final trustedPeer = settings.trustedPeers[peer.deviceId];
     if (trustedPeer == null) return false;
 
-    final client = HttpClient()..connectionTimeout = requestTimeout;
+    final client = HttpClient()
+      ..findProxy = ((_) => 'DIRECT')
+      ..connectionTimeout = requestTimeout;
     _activeOutboundClients.add(client);
     try {
       return await _executeBoundedSend(
@@ -686,7 +690,9 @@ class LanTransferService {
     final trustedPeer = settings.trustedPeers[peer.deviceId];
     if (trustedPeer == null) return false;
 
-    final client = HttpClient()..connectionTimeout = fileChunkTimeout;
+    final client = HttpClient()
+      ..findProxy = ((_) => 'DIRECT')
+      ..connectionTimeout = fileChunkTimeout;
     _activeOutboundClients.add(client);
     try {
       await for (final (chunkIndex, clearBytes)

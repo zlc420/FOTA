@@ -146,6 +146,10 @@ class TransferRouter extends ChangeNotifier {
     _trayQuickSendSub = _platformBridge.trayQuickSendStream.listen((_) {
       unawaited(_handleTrayQuickSend());
     });
+    _quickTileClipboardSub =
+        _platformBridge.quickTileClipboardStream.listen((_) {
+      unawaited(_handleQuickTileClipboard());
+    });
 
     _inboundGuard = InboundTransferGuard(
       cipher: _cipher,
@@ -254,6 +258,7 @@ class TransferRouter extends ChangeNotifier {
   StreamSubscription<String>? _shareRejectionSub;
   StreamSubscription<void>? _quickSendHotkeySub;
   StreamSubscription<void>? _trayQuickSendSub;
+  StreamSubscription<void>? _quickTileClipboardSub;
   StreamSubscription<void>? _clipboardCheckSub;
   final Completer<void> _settingsReady = Completer<void>();
   final StreamController<String> _noticeController =
@@ -1193,6 +1198,26 @@ class TransferRouter extends ChangeNotifier {
     await _executeQuickSend(sourceLabel: '托盘快传');
   }
 
+  Future<void> _handleQuickTileClipboard() async {
+    if (_disposed) {
+      return;
+    }
+    await _executeQuickSend(sourceLabel: '快捷开关发剪贴板');
+  }
+
+  /// Prompts the OS (Android 13+) to pin FOTA's Quick Settings clipboard tile.
+  Future<bool> requestAddQuickSettingsTile() {
+    if (_disposed) return Future<bool>.value(false);
+    return _platformBridge.requestAddQuickSettingsTile();
+  }
+
+  /// Opens Android's app details screen so users can grant auto-start /
+  /// background permission on OEM ROMs.
+  Future<bool> openAppAutoStartSettings() {
+    if (_disposed) return Future<bool>.value(false);
+    return _platformBridge.openAppAutoStartSettings();
+  }
+
   Future<void> _executeQuickSend({required String sourceLabel}) async {
     if (_disposed || _quickSendInFlight) {
       return;
@@ -1268,20 +1293,33 @@ class TransferRouter extends ChangeNotifier {
           minimizeToTray: _settings.minimizeToTray,
           enableGlobalHotkey: _settings.enableGlobalHotkey,
         );
+        await _platformBridge.configureAutoStart(
+          enabled: _settings.autoStartOnBoot,
+        );
         await _platformBridge.pollSharedText();
         await _platformBridge.pollSharedFile();
+        await _platformBridge.pollQuickTileClipboard();
         await refreshReceivedFiles();
         if (startNetwork) {
           await startServices();
         }
       });
 
+  /// Switches LAN discovery into low-power background mode (releasing Android's
+  /// MulticastLock and throttling broadcasts) when the app moves to background.
+  Future<void> handleAppPaused() async {
+    if (_disposed) return;
+    await _lanDiscovery.setBackgroundMode(true);
+  }
+
   /// Re-evaluates LAN & Cloud channels and checks pending share intents when
   /// the application returns to the foreground.
   Future<void> handleAppResumed() async {
     if (_disposed) return;
+    unawaited(_lanDiscovery.setBackgroundMode(false));
     await _platformBridge.pollSharedText();
     await _platformBridge.pollSharedFile();
+    await _platformBridge.pollQuickTileClipboard();
     await refreshReceivedFiles();
     if (_storageError != null) return;
 
@@ -1362,6 +1400,9 @@ class TransferRouter extends ChangeNotifier {
         await _platformBridge.configureDesktopIntegration(
           minimizeToTray: _settings.minimizeToTray,
           enableGlobalHotkey: _settings.enableGlobalHotkey,
+        );
+        await _platformBridge.configureAutoStart(
+          enabled: _settings.autoStartOnBoot,
         );
         notifyListeners();
         if (startNetwork) {
@@ -1488,6 +1529,7 @@ class TransferRouter extends ChangeNotifier {
         peersChanged;
     final desktopConfigChanged = prev.minimizeToTray != updated.minimizeToTray ||
         prev.enableGlobalHotkey != updated.enableGlobalHotkey;
+    final autoStartChanged = prev.autoStartOnBoot != updated.autoStartOnBoot;
 
     _settings = updated;
     if (pairingChanged) {
@@ -1510,6 +1552,11 @@ class TransferRouter extends ChangeNotifier {
       await _platformBridge.configureDesktopIntegration(
         minimizeToTray: updated.minimizeToTray,
         enableGlobalHotkey: updated.enableGlobalHotkey,
+      );
+    }
+    if (autoStartChanged) {
+      await _platformBridge.configureAutoStart(
+        enabled: updated.autoStartOnBoot,
       );
     }
     if (restartNetwork && networkConfigChanged) {
@@ -2546,6 +2593,7 @@ class TransferRouter extends ChangeNotifier {
     unawaited(_shareRejectionSub?.cancel());
     unawaited(_quickSendHotkeySub?.cancel());
     unawaited(_trayQuickSendSub?.cancel());
+    unawaited(_quickTileClipboardSub?.cancel());
     unawaited(_clipboardCheckSub?.cancel());
     unawaited(_noticeController.close());
     if (!_settingsReady.isCompleted) _settingsReady.complete();
