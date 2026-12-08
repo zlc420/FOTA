@@ -24,6 +24,7 @@ class LanTransferService {
     required this.inboundGuard,
     required this.onIncomingTransfer,
     this.isGenerationValid,
+    this.httpClientFactory,
     this.maxBodyBytes = ProtocolConstants.maxLanBodyBytes,
     this.maxAckBytes = ProtocolConstants.maxLanAckBytes,
     this.maxConcurrentRequests = ProtocolConstants.maxLanConcurrentRequests,
@@ -34,6 +35,7 @@ class LanTransferService {
   final InboundTransferGuard inboundGuard;
   final IncomingTransferCallback onIncomingTransfer;
   final bool Function(int capturedGen)? isGenerationValid;
+  final HttpClient Function()? httpClientFactory;
   final int maxBodyBytes;
   final int maxAckBytes;
   final int maxConcurrentRequests;
@@ -46,6 +48,7 @@ class LanTransferService {
 
   bool get isRunning => _server != null;
   int? get boundPort => _server?.port;
+  bool get hasInFlightRequests => _inFlightRequests > 0;
 
   Future<void> start(
     AppSettings settings, {
@@ -259,7 +262,10 @@ class LanTransferService {
     final trustedPeer = settings.trustedPeers[peer.deviceId];
     if (trustedPeer == null) return false;
 
-    final client = HttpClient()..connectionTimeout = requestTimeout;
+    final client =
+        (httpClientFactory != null ? httpClientFactory!() : HttpClient())
+          ..connectionTimeout = requestTimeout
+          ..findProxy = ((_) => 'DIRECT');
     try {
       return await _executeBoundedSend(
         client: client,

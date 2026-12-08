@@ -24,6 +24,7 @@ class ProtocolConstants {
   static const Duration peerExpiry = Duration(seconds: 15);
   static const Duration messageFreshnessWindow = Duration(minutes: 5);
   static const Duration dedupRetentionWindow = Duration(minutes: 10);
+  static const Duration mobileBackgroundIdleGrace = Duration(seconds: 5);
 }
 
 enum TransferRoutePreference {

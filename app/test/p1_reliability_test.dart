@@ -14,6 +14,7 @@ import 'package:fota_app/core/storage/replay_store.dart';
 import 'package:fota_app/core/storage/settings_store.dart';
 import 'package:fota_app/services/cloud_relay/cloud_relay_service.dart';
 import 'package:fota_app/services/discovery/lan_discovery_service.dart';
+import 'package:fota_app/services/lan_transfer/lan_transfer_service.dart';
 import 'package:fota_app/services/router/inbound_guard.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -821,6 +822,171 @@ void main() {
         tfAfter.controller?.text,
         equals('https://example.com/new-intent-during-send'),
       );
+    });
+  });
+
+  group('Background Power Saving & LAN Proxy Bypass', () {
+    test('Mobile handleAppPaused suspends LAN discovery & releases MulticastLock after idle grace, and handleAppResumed restores them', () async {
+      final cipher = AesGcmPayloadCipher();
+      final (devA, _) = await _makePairedPair(cipher: cipher);
+      final bridge = NoopPlatformBridge();
+
+      final router = TransferRouter(
+        initialSettings: devA,
+        settingsStore: InMemorySettingsStore(),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: bridge,
+        interfaceLister: () async => const <NetworkInterface>[],
+        suspendLanDiscoveryInBackground: true,
+        backgroundIdleGrace: const Duration(milliseconds: 60),
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+
+      await router.startServices();
+      expect(router.lanDiscoveryRunning, isTrue);
+      expect(bridge.multicastAcquireCount, equals(1));
+      expect(bridge.multicastReleaseCount, equals(0));
+
+      // Background the app: after idle grace, discovery stops & MulticastLock releases
+      router.handleAppPaused();
+      await Future<void>.delayed(const Duration(milliseconds: 140));
+      expect(router.lanDiscoveryRunning, isFalse);
+      expect(bridge.multicastReleaseCount, equals(1));
+
+      // Return to foreground: discovery restarts & MulticastLock is re-acquired
+      await router.handleAppResumed();
+      expect(router.lanDiscoveryRunning, isTrue);
+      expect(bridge.multicastAcquireCount, equals(2));
+    });
+
+    test('Mobile handleAppPaused defers LAN discovery suspension while outbound send is in flight, and desktop mode stays active', () async {
+      final cipher = AesGcmPayloadCipher();
+      final (devA, devB) = await _makePairedPair(cipher: cipher);
+      final bridge = NoopPlatformBridge();
+
+      // Spin up a slow LAN HTTP endpoint that holds the request open for 150ms
+      final slowServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => slowServer.close(force: true));
+      slowServer.listen((req) async {
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        req.response.statusCode = HttpStatus.internalServerError;
+        await req.response.close();
+      });
+
+      final mobileRouter = TransferRouter(
+        initialSettings: devA.copyWith(
+          routePreference: TransferRoutePreference.lanOnly,
+        ),
+        settingsStore: InMemorySettingsStore(),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: bridge,
+        interfaceLister: () async => const <NetworkInterface>[],
+        suspendLanDiscoveryInBackground: true,
+        backgroundIdleGrace: const Duration(milliseconds: 50),
+        autoStart: false,
+      );
+      addTearDown(mobileRouter.dispose);
+      await mobileRouter.startServices();
+
+      final targetPeer = PeerDevice(
+        deviceId: devB.deviceId,
+        deviceName: devB.deviceName,
+        platform: DevicePlatform.android,
+        lanAddress: InternetAddress.loopbackIPv4.address,
+        lanPort: slowServer.port,
+        lanLastSeen: DateTime.now(),
+      );
+
+      final sendFuture = mobileRouter.sendText('in-flight-msg', target: targetPeer);
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+
+      // Pause while outbound transfer is in flight:
+      mobileRouter.handleAppPaused();
+      await Future<void>.delayed(const Duration(milliseconds: 80));
+      // Still active because outbound send hasn't completed yet!
+      expect(mobileRouter.lanDiscoveryRunning, isTrue);
+      expect(bridge.multicastReleaseCount, equals(0));
+
+      await sendFuture;
+      // Once send completes, background idle timer suspends discovery cleanly:
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      expect(mobileRouter.lanDiscoveryRunning, isFalse);
+      expect(bridge.multicastReleaseCount, equals(1));
+
+      // Verify desktop mode (suspendLanDiscoveryInBackground: false) never suspends on pause:
+      final desktopBridge = NoopPlatformBridge();
+      final desktopRouter = TransferRouter(
+        initialSettings: devA,
+        settingsStore: InMemorySettingsStore(),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: desktopBridge,
+        interfaceLister: () async => const <NetworkInterface>[],
+        suspendLanDiscoveryInBackground: false,
+        backgroundIdleGrace: const Duration(milliseconds: 40),
+        autoStart: false,
+      );
+      addTearDown(desktopRouter.dispose);
+      await desktopRouter.startServices();
+      desktopRouter.handleAppPaused();
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      expect(desktopRouter.lanDiscoveryRunning, isTrue);
+      expect(desktopBridge.multicastReleaseCount, equals(0));
+    });
+
+    test('LanTransferService.sendTextDirect enforces DIRECT proxy bypass even when environment HTTP proxy is set', () async {
+      final cipher = AesGcmPayloadCipher();
+      final (senderSettings, receiverSettings) =
+          await _makePairedPair(cipher: cipher);
+
+      TransferRecord? received;
+      final receiverLan = LanTransferService(
+        cipher: cipher,
+        inboundGuard: InboundTransferGuard(
+          cipher: cipher,
+          replayStore: InMemoryReplayStore(),
+        ),
+        onIncomingTransfer: (record, _) {
+          received = record;
+        },
+      );
+      await receiverLan.start(receiverSettings);
+      addTearDown(receiverLan.stop);
+
+      final senderLan = LanTransferService(
+        cipher: cipher,
+        inboundGuard: InboundTransferGuard(
+          cipher: cipher,
+          replayStore: InMemoryReplayStore(),
+        ),
+        onIncomingTransfer: (_, _) {},
+      );
+
+      final peer = PeerDevice(
+        deviceId: receiverSettings.deviceId,
+        deviceName: receiverSettings.deviceName,
+        platform: DevicePlatform.android,
+        lanAddress: InternetAddress.loopbackIPv4.address,
+        lanPort: receiverLan.boundPort,
+        lanLastSeen: DateTime.now(),
+      );
+
+      // Poison global HTTP proxy resolution with an unreachable proxy port (127.0.0.1:1):
+      final ok = await HttpOverrides.runZoned(
+        () => senderLan.sendTextDirect(
+          settings: senderSettings,
+          peer: peer,
+          transferId: AppSettings.generateTransferId(),
+          text: 'direct-lan-bypass-proxy-ok',
+        ),
+        findProxyFromEnvironment: (_, _) => 'PROXY 127.0.0.1:1',
+      );
+
+      expect(ok, isTrue);
+      expect(received?.content, equals('direct-lan-bypass-proxy-ok'));
     });
   });
 }

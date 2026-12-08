@@ -28,11 +28,15 @@ class TransferRouter extends ChangeNotifier {
     Duration cloudAckTimeout = ProtocolConstants.cloudAckTimeout,
     int cloudMaxSendAttempts = ProtocolConstants.cloudMaxSendAttempts,
     Duration lanRequestTimeout = ProtocolConstants.lanRequestTimeout,
+    bool? suspendLanDiscoveryInBackground,
+    this.backgroundIdleGrace = ProtocolConstants.mobileBackgroundIdleGrace,
     bool autoStart = true,
   })  : _settingsStore = settingsStore ?? SecureSettingsStore(),
         _replayStore = replayStore ?? PrefsReplayStore(),
         _ownsPlatformBridge = platformBridge == null,
         _platformBridge = platformBridge ?? MethodChannelPlatformBridge(),
+        _suspendLanDiscoveryInBackground =
+            suspendLanDiscoveryInBackground ?? PlatformAdapter.isMobile,
         _hasExplicitSettings = initialSettings != null,
         _settings = initialSettings ??
             AppSettings(
@@ -96,6 +100,8 @@ class TransferRouter extends ChangeNotifier {
   final ReplayStore _replayStore;
   final PlatformBridge _platformBridge;
   final bool _ownsPlatformBridge;
+  final bool _suspendLanDiscoveryInBackground;
+  final Duration backgroundIdleGrace;
   final bool _hasExplicitSettings;
   final PayloadCipher _cipher;
   late final InboundTransferGuard _inboundGuard;
@@ -113,7 +119,11 @@ class TransferRouter extends ChangeNotifier {
   bool _cloudConnected = false;
   String? _statusMessage;
   int _pairingGeneration = 0;
+  int _pauseGeneration = 0;
   bool _disposed = false;
+  bool _isAppPaused = false;
+  int _activeOutboundSends = 0;
+  Timer? _backgroundIdleTimer;
   Future<void> _serviceOp = Future<void>.value();
   Future<void> _settingsOp = Future<void>.value();
 
@@ -135,6 +145,7 @@ class TransferRouter extends ChangeNotifier {
   List<PeerDevice> get peers => _peers.values.toList(growable: false);
   List<TransferRecord> get history => List.unmodifiable(_history);
   bool get lanReady => _lanTransfer.isRunning;
+  bool get lanDiscoveryRunning => _lanDiscovery.isRunning;
   int? get lanBoundPort => _lanTransfer.boundPort;
   bool get cloudConnected => _cloudConnected;
   String? get statusMessage => _storageError?.message ?? _statusMessage;
@@ -166,15 +177,77 @@ class TransferRouter extends ChangeNotifier {
         }
       });
 
+  void _cancelBackgroundIdleTimer() {
+    _backgroundIdleTimer?.cancel();
+    _backgroundIdleTimer = null;
+  }
+
+  void _scheduleBackgroundIdleSuspend() {
+    _cancelBackgroundIdleTimer();
+    if (_disposed || !_isAppPaused || !_suspendLanDiscoveryInBackground) {
+      return;
+    }
+    final expectedPauseGen = _pauseGeneration;
+    _backgroundIdleTimer = Timer(backgroundIdleGrace, () {
+      _backgroundIdleTimer = null;
+      if (_disposed ||
+          !_isAppPaused ||
+          !_suspendLanDiscoveryInBackground ||
+          _pauseGeneration != expectedPauseGen) {
+        return;
+      }
+      if (_activeOutboundSends > 0 || _lanTransfer.hasInFlightRequests) {
+        _scheduleBackgroundIdleSuspend();
+        return;
+      }
+      _serviceOp = _serviceOp.then((_) async {
+        if (_disposed ||
+            !_isAppPaused ||
+            !_suspendLanDiscoveryInBackground ||
+            _pauseGeneration != expectedPauseGen) {
+          return;
+        }
+        if (_activeOutboundSends > 0 || _lanTransfer.hasInFlightRequests) {
+          _scheduleBackgroundIdleSuspend();
+          return;
+        }
+        if (_lanDiscovery.isRunning || _lanDiscovery.hasActiveTimers) {
+          await _lanDiscovery.stop();
+          _clearLanPeerStates();
+          notifyListeners();
+        }
+      });
+    });
+  }
+
+  /// Marks the application as backgrounded (`AppLifecycleState.paused`).
+  ///
+  /// On mobile platforms, schedules suspension of periodic `5s` UDP broadcasts
+  /// and releases Android's `WifiManager.MulticastLock` once no in-flight
+  /// transfers remain, preventing idle standby battery drain.
+  void handleAppPaused() {
+    if (_disposed || !_suspendLanDiscoveryInBackground) return;
+    _isAppPaused = true;
+    _pauseGeneration++;
+    _scheduleBackgroundIdleSuspend();
+  }
+
   /// Re-evaluates LAN & Cloud channels and checks pending share intents when
   /// the application returns to the foreground.
   Future<void> handleAppResumed() async {
     if (_disposed) return;
+    _isAppPaused = false;
+    _pauseGeneration++;
+    _cancelBackgroundIdleTimer();
     await _platformBridge.pollSharedText();
-    if (_storageError != null) return;
+    if (_disposed || _storageError != null) return;
 
     _serviceOp = _serviceOp.then((_) async {
       if (_disposed || _storageError != null) return;
+      if (_isAppPaused && _suspendLanDiscoveryInBackground) {
+        _scheduleBackgroundIdleSuspend();
+        return;
+      }
       final snapshot = _settings;
       final snapshotGen = _pairingGeneration;
 
@@ -197,6 +270,9 @@ class TransferRouter extends ChangeNotifier {
 
       if (snapshot.routePreference != TransferRoutePreference.lanOnly) {
         await _cloudRelay.reconnectIfNeeded();
+      }
+      if (_isAppPaused && _suspendLanDiscoveryInBackground) {
+        _scheduleBackgroundIdleSuspend();
       }
       notifyListeners();
     });
@@ -249,6 +325,10 @@ class TransferRouter extends ChangeNotifier {
       _clearCloudPeerStates();
     } else {
       await _cloudRelay.start(snapshot, settingsGeneration: snapshotGen);
+    }
+
+    if (_isAppPaused && _suspendLanDiscoveryInBackground) {
+      _scheduleBackgroundIdleSuspend();
     }
 
     notifyListeners();
@@ -492,6 +572,21 @@ class TransferRouter extends ChangeNotifier {
       return const SendResult(message: '发送内容不能为空');
     }
 
+    _activeOutboundSends++;
+    try {
+      return await _executeSendText(text, target: target);
+    } finally {
+      _activeOutboundSends--;
+      if (_isAppPaused &&
+          _suspendLanDiscoveryInBackground &&
+          _activeOutboundSends == 0 &&
+          _backgroundIdleTimer == null) {
+        _scheduleBackgroundIdleSuspend();
+      }
+    }
+  }
+
+  Future<SendResult> _executeSendText(String text, {PeerDevice? target}) async {
     final snapshotSettings = _settings;
     final sendGen = _pairingGeneration;
     final pref = snapshotSettings.routePreference;
@@ -695,6 +790,7 @@ class TransferRouter extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     _pairingGeneration++;
+    _cancelBackgroundIdleTimer();
     unawaited(_sharedTextSub?.cancel());
     if (_ownsPlatformBridge) {
       _platformBridge.dispose();

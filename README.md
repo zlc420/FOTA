@@ -11,7 +11,7 @@ FOTA 是一款类似微信输入法「跨设备复制粘贴 / 隔空传送」的
 FOTA/
 ├── app/             # Flutter 客户端（当前启用 Android + Windows）
 ├── relay-server/    # Go WebSocket 云端加密中转服务（coder/websocket + 持久成员准入）
-└── docs/            # 架构设计 (ARCHITECTURE.md)、协议规范 (PROTOCOL.md)、需求调研 (RESEARCH-UNMET-NEEDS.md) 与审查记录 (reviews/)
+└── docs/            # 架构设计 (ARCHITECTURE.md)、协议规范 (PROTOCOL.md)、需求与痛点调研 (RESEARCH-*.md) 与审查记录 (reviews/)
 ```
 
 ## 核心安全与功能特性（Phase 1 · Protocol v2）
@@ -19,7 +19,7 @@ FOTA/
 1. **256 位随机配对密钥 + Ed25519 设备双向认证**：拒绝人为低熵口令，通过结构化 `fota2:` 配对邀请码分发 256 位随机组密钥并互相登记设备 Ed25519 公钥。
 2. **AES-256-GCM + 双通道端到端签名 ACK**：每条消息随机 12 字节 Nonce 与无歧义长度前缀编码 AAD；LAN 直传（`FOTA-LAN-ACK-v2`）与云端中转（`FOTA-CLOUD-ACK-v2`）均由接收端 Ed25519 私钥签名回执，按设备独立追踪投递状态并支持 LAN → Cloud 幂等回退。
 3. **持久元数据防重放**：按 `(roomId, keyEpoch, senderId, transferId)` 分区落盘去重（仅存过期时间戳，零明文落盘，容量上限 `4096`），覆盖进程重启、云端超时重发与跨通道回退。
-4. **多网卡局域网发现 + Android 原生增强**：多网卡绑定定向子网广播（兼容 Windows WSL2/Hyper-V/VPN 环境），Android 原生集成 `WifiManager.MulticastLock` 与系统分享菜单（`ACTION_SEND` 文本一键快传）。
+4. **多网卡局域网直连 + 移动端呼吸式省电**：多网卡绑定定向子网广播（兼容 Windows WSL2/Hyper-V/VPN 环境），局域网直传强制 `DIRECT` 绕过系统 HTTP 代理防截胡；Android 原生集成 `WifiManager.MulticastLock` 与系统分享菜单（`ACTION_SEND`），并在退入后台空闲后自动释放硬件多播锁与周期广播定时器，实现待机零额外耗电。
 5. **高可靠云端中转**：公网强制 `wss://` 且禁止握手重定向，客户端配备带抖动的 `1s..60s` 指数退避重连与前台唤醒恢复；Go 服务端将房间/成员准入与在线会话分离持久化，隔离慢连接并约束认证前并发。
 
 ## 快速开始

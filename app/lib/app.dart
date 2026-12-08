@@ -40,6 +40,8 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _router.handleAppResumed();
+    } else if (state == AppLifecycleState.paused) {
+      _router.handleAppPaused();
     }
   }
 

@@ -29,7 +29,10 @@ class PlatformAdapter {
   static bool get supportsDesktopTray =>
       Platform.isWindows || Platform.isMacOS;
 
+  /// Mobile platforms (Android / iOS) require background radio/battery conservation
+  /// and OS share sheet integration.
+  static bool get isMobile => Platform.isAndroid || Platform.isIOS;
+
   /// Mobile platforms (Android / iOS) will support OS share sheet integration.
-  static bool get supportsMobileShareSheet =>
-      Platform.isAndroid || Platform.isIOS;
+  static bool get supportsMobileShareSheet => isMobile;
 }
