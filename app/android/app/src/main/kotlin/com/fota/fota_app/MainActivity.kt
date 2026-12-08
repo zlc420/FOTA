@@ -1,5 +1,6 @@
 package com.fota.fota_app
 
+import android.Manifest
 import android.app.Activity
 import android.app.StatusBarManager
 import android.content.ComponentName
@@ -33,6 +34,7 @@ class MainActivity : FlutterActivity() {
         private const val MAX_BATCH_FILES = 20
         private const val REQ_PICK_FILE = 49201
         private const val REQ_EXPORT_FILE = 49202
+        private const val REQ_POST_NOTIFICATIONS = 49203
         const val EXTRA_QUICK_SEND_CLIPBOARD = "com.fota.fota_app.EXTRA_QUICK_SEND_CLIPBOARD"
     }
 
@@ -43,6 +45,7 @@ class MainActivity : FlutterActivity() {
     private val pendingSharedFiles = ArrayDeque<Map<String, Any>>()
     private var pendingShareRejectionReason: String? = null
     private var pendingQuickTileClipboard: Boolean = false
+    private var pendingAutoStartResult: MethodChannel.Result? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingExportResult: MethodChannel.Result? = null
     private var pendingExportSourceFile: File? = null
@@ -259,7 +262,8 @@ class MainActivity : FlutterActivity() {
                 }
                 "configureAutoStart" -> {
                     val enabled = call.argument<Boolean>("enabled") ?: false
-                    result.success(configureAndroidAutoStart(enabled))
+                    val requestPermission = call.argument<Boolean>("requestPermission") ?: false
+                    handleConfigureAutoStart(enabled, requestPermission, result)
                 }
                 else -> result.notImplemented()
             }
@@ -274,6 +278,79 @@ class MainActivity : FlutterActivity() {
             channel.invokeMethod("onShareIntakeRejected", rejection)
         }
         dispatchPendingQuickTileIfReady()
+    }
+
+    private fun handleConfigureAutoStart(
+        enabled: Boolean,
+        requestPermission: Boolean,
+        result: MethodChannel.Result
+    ) {
+        if (!enabled) {
+            pendingAutoStartResult?.let { prev ->
+                pendingAutoStartResult = null
+                prev.success(false)
+            }
+            result.success(configureAndroidAutoStart(false))
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = checkSelfPermission(
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                pendingAutoStartResult?.let { prev ->
+                    pendingAutoStartResult = null
+                    prev.success(false)
+                }
+                result.success(configureAndroidAutoStart(true))
+                return
+            }
+            if (requestPermission) {
+                pendingAutoStartResult?.let { prev ->
+                    pendingAutoStartResult = null
+                    prev.success(false)
+                }
+                pendingAutoStartResult = result
+                try {
+                    requestPermissions(
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        REQ_POST_NOTIFICATIONS
+                    )
+                } catch (_: Throwable) {
+                    pendingAutoStartResult = null
+                    configureAndroidAutoStart(false)
+                    result.success(false)
+                }
+                return
+            }
+            configureAndroidAutoStart(false)
+            result.success(false)
+            return
+        }
+
+        result.success(configureAndroidAutoStart(true))
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            val callback = pendingAutoStartResult
+            pendingAutoStartResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                val ok = configureAndroidAutoStart(true)
+                callback?.success(ok)
+            } else {
+                configureAndroidAutoStart(false)
+                callback?.success(false)
+            }
+        }
     }
 
     private fun configureAndroidAutoStart(enabled: Boolean): Boolean {
@@ -735,6 +812,7 @@ class MainActivity : FlutterActivity() {
         pendingShareRejectionReason = null
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
+        pendingAutoStartResult = null
         pendingPickResult = null
         pendingExportResult = null
         pendingExportSourceFile = null

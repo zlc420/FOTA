@@ -46,7 +46,10 @@ abstract class PlatformBridge {
   Future<bool> pollQuickTileClipboard();
   Future<bool> requestAddQuickSettingsTile();
   Future<bool> openAppAutoStartSettings();
-  Future<bool> configureAutoStart({required bool enabled});
+  Future<bool> configureAutoStart({
+    required bool enabled,
+    bool requestPermission = false,
+  });
 
   /// Fires when the local clipboard may contain newly copied text: on Windows
   /// for every `WM_CLIPBOARDUPDATE`, on Android whenever FOTA's window gains
@@ -643,11 +646,15 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<bool> configureAutoStart({required bool enabled}) async {
+  Future<bool> configureAutoStart({
+    required bool enabled,
+    bool requestPermission = false,
+  }) async {
     if ((!_isAndroid && !_isWindows) || _disposed) return false;
     try {
       final ok = await _channel.invokeMethod<bool>('configureAutoStart', {
         'enabled': enabled,
+        'requestPermission': requestPermission,
       });
       return ok ?? false;
     } catch (_) {
@@ -713,6 +720,8 @@ class NoopPlatformBridge implements PlatformBridge {
   bool nextOpenAppAutoStartSettingsResult = true;
   int openAppAutoStartSettingsCallCount = 0;
   bool? lastAutoStartEnabled;
+  bool? lastAutoStartRequestPermission;
+  bool nextConfigureAutoStartResult = true;
   int configureAutoStartCallCount = 0;
   bool pendingQuickTileClipboard = false;
   String? lastExportedSourcePath;
@@ -948,10 +957,14 @@ class NoopPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<bool> configureAutoStart({required bool enabled}) async {
+  Future<bool> configureAutoStart({
+    required bool enabled,
+    bool requestPermission = false,
+  }) async {
     configureAutoStartCallCount++;
     lastAutoStartEnabled = enabled;
-    return true;
+    lastAutoStartRequestPermission = requestPermission;
+    return nextConfigureAutoStartResult;
   }
 
   @override

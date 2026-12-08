@@ -209,6 +209,7 @@ class PreferencesSection extends StatefulWidget {
 class _PreferencesSectionState extends State<PreferencesSection> {
   bool _showManualTileSteps = false;
   bool _requestingTile = false;
+  bool _autoStartDenied = false;
 
   Future<void> _handleAddQuickTile() async {
     if (_requestingTile) return;
@@ -217,14 +218,18 @@ class _PreferencesSectionState extends State<PreferencesSection> {
       final ok = await widget.router.requestAddQuickSettingsTile();
       if (!mounted) return;
       if (ok) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已发起添加到控制中心请求，请在系统弹窗中确认')),
-        );
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(content: Text('已发起添加到控制中心请求，请在系统弹窗中确认')),
+          );
       } else {
         setState(() => _showManualTileSteps = true);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('当前系统暂不支持一键添加，请按下方步骤手动添加')),
-        );
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(content: Text('当前系统暂不支持一键添加，请按下方步骤手动添加')),
+          );
       }
     } finally {
       if (mounted) {
@@ -236,9 +241,46 @@ class _PreferencesSectionState extends State<PreferencesSection> {
   Future<void> _handleOpenAutoStartSettings() async {
     final ok = await widget.router.openAppAutoStartSettings();
     if (!mounted || ok) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(content: Text('未能打开系统设置，请在系统设置中手动开启自启动')),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(content: Text('未能打开系统设置，请在系统设置中手动开启自启动')),
+      );
+  }
+
+  Future<void> _handleToggleAutoStart(
+    BuildContext context,
+    bool enabled, {
+    required bool showAndroid,
+  }) async {
+    try {
+      final ok = await widget.router.setAutoStartOnBoot(enabled);
+      if (!mounted) return;
+      setState(() {
+        _autoStartDenied = enabled && !ok;
+      });
+      if (enabled && !ok && context.mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                showAndroid
+                    ? '需要授予通知权限才能开启开机自启动，请在系统弹窗或应用设置中允许通知'
+                    : '开启开机自启动失败，请检查系统权限',
+              ),
+            ),
+          );
+      }
+    } on SettingsStorageException catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('保存失败：${e.message}')));
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+    }
   }
 
   @override
@@ -383,12 +425,32 @@ class _PreferencesSectionState extends State<PreferencesSection> {
                     value: s.autoStartOnBoot,
                     onChanged: hasStorageErr
                         ? null
-                        : (v) => _applySettingsPatch(
+                        : (v) => _handleToggleAutoStart(
                               context,
-                              router,
-                              (current) => current.copyWith(autoStartOnBoot: v),
+                              v,
+                              showAndroid: showAndroid,
                             ),
                   ),
+                  if (_autoStartDenied && !s.autoStartOnBoot) ...[
+                    Container(
+                      key: const ValueKey('settings_autostart_denied_hint'),
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: FotaPalette.warningSoft,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        showAndroid
+                            ? '需要授予通知权限才能开启开机自启动，请在系统弹窗或应用设置中允许通知'
+                            : '开启开机自启动失败，请检查系统权限',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: FotaPalette.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
                   if (showAndroid && s.autoStartOnBoot) ...[
                     Container(
                       margin: const EdgeInsets.only(bottom: 10),

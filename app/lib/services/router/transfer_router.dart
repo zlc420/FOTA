@@ -1293,9 +1293,18 @@ class TransferRouter extends ChangeNotifier {
           minimizeToTray: _settings.minimizeToTray,
           enableGlobalHotkey: _settings.enableGlobalHotkey,
         );
-        await _platformBridge.configureAutoStart(
+        final autoStartOk = await _platformBridge.configureAutoStart(
           enabled: _settings.autoStartOnBoot,
+          requestPermission: false,
         );
+        if (_settings.autoStartOnBoot && !autoStartOk && !_disposed) {
+          final synced = _settings.copyWith(autoStartOnBoot: false);
+          _settings = synced;
+          try {
+            await _settingsStore.save(synced);
+          } catch (_) {}
+          notifyListeners();
+        }
         await _platformBridge.pollSharedText();
         await _platformBridge.pollSharedFile();
         await _platformBridge.pollQuickTileClipboard();
@@ -1303,6 +1312,34 @@ class TransferRouter extends ChangeNotifier {
         if (startNetwork) {
           await startServices();
         }
+      });
+
+  /// Enables or disables boot auto-start. On Android 13+, prompts for
+  /// `POST_NOTIFICATIONS` when enabling; if denied, keeps `autoStartOnBoot`
+  /// disabled so app settings match the actual OS state.
+  Future<bool> setAutoStartOnBoot(bool enabled) => _runSettingsOp(() async {
+        if (_disposed || _storageError != null) return false;
+        final ok = await _platformBridge.configureAutoStart(
+          enabled: enabled,
+          requestPermission: enabled,
+        );
+        if (_disposed) return false;
+        if (enabled && !ok) {
+          if (_settings.autoStartOnBoot) {
+            await _updateSettingsUnlocked(
+              _settings.copyWith(autoStartOnBoot: false),
+              false,
+              skipAutoStartPlatformSync: true,
+            );
+          }
+          return false;
+        }
+        await _updateSettingsUnlocked(
+          _settings.copyWith(autoStartOnBoot: enabled),
+          false,
+          skipAutoStartPlatformSync: true,
+        );
+        return ok || !enabled;
       });
 
   /// Switches LAN discovery into low-power background mode (releasing Android's
@@ -1403,6 +1440,7 @@ class TransferRouter extends ChangeNotifier {
         );
         await _platformBridge.configureAutoStart(
           enabled: _settings.autoStartOnBoot,
+          requestPermission: false,
         );
         notifyListeners();
         if (startNetwork) {
@@ -1509,8 +1547,9 @@ class TransferRouter extends ChangeNotifier {
 
   Future<void> _updateSettingsUnlocked(
     AppSettings updated,
-    bool restartNetwork,
-  ) async {
+    bool restartNetwork, {
+    bool skipAutoStartPlatformSync = false,
+  }) async {
     if (_storageError != null) {
       throw _storageError!;
     }
@@ -1554,9 +1593,10 @@ class TransferRouter extends ChangeNotifier {
         enableGlobalHotkey: updated.enableGlobalHotkey,
       );
     }
-    if (autoStartChanged) {
+    if (!skipAutoStartPlatformSync && autoStartChanged) {
       await _platformBridge.configureAutoStart(
         enabled: updated.autoStartOnBoot,
+        requestPermission: false,
       );
     }
     if (restartNetwork && networkConfigChanged) {

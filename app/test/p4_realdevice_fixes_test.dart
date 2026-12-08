@@ -2078,11 +2078,24 @@ void main() {
         expect(find.byKey(const ValueKey('settings_qs_manual_steps')), findsOneWidget);
         expect(find.textContaining('顶部下滑拉出控制中心'), findsOneWidget);
 
-        // Toggle `开机自启动` ON -> calls configureAutoStart(true) & reveals OEM hint + button:
+        // Toggle `开机自启动` ON when notification permission is denied -> stays false + shows prompt:
+        bridge.nextConfigureAutoStartResult = false;
+        await tester.tap(find.byKey(const ValueKey('settings_auto_start_switch')));
+        await tester.pumpAndSettle();
+        expect(router.settings.autoStartOnBoot, isFalse);
+        expect(bridge.lastAutoStartRequestPermission, isTrue);
+        expect(
+          find.byKey(const ValueKey('settings_autostart_denied_hint')),
+          findsOneWidget,
+        );
+
+        // Toggle `开机自启动` ON when granted -> calls configureAutoStart(true) & reveals OEM hint + button:
+        bridge.nextConfigureAutoStartResult = true;
         await tester.tap(find.byKey(const ValueKey('settings_auto_start_switch')));
         await tester.pumpAndSettle();
         expect(router.settings.autoStartOnBoot, isTrue);
         expect(bridge.lastAutoStartEnabled, isTrue);
+        expect(bridge.lastAutoStartRequestPermission, isTrue);
         expect(
           find.byKey(const ValueKey('settings_open_autostart_btn')),
           findsOneWidget,
@@ -2299,7 +2312,7 @@ void main() {
     );
 
     test(
-      'autoStartOnBoot persists across settings store reloads and syncs configureAutoStart on init and toggle',
+      'autoStartOnBoot persists across settings store reloads, handles POST_NOTIFICATIONS denial cleanly, and syncs configureAutoStart on init and toggle',
       () async {
         final initial = _settings('AutoStart-PC');
         expect(initial.autoStartOnBoot, isFalse);
@@ -2317,16 +2330,26 @@ void main() {
         await router1.initialize(startNetwork: false);
         expect(bridge.configureAutoStartCallCount, equals(1));
         expect(bridge.lastAutoStartEnabled, isFalse);
+        expect(bridge.lastAutoStartRequestPermission, isFalse);
 
-        await router1.patchSettings(
-          (cur) => cur.copyWith(autoStartOnBoot: true),
-          restartNetwork: false,
-        );
-        expect(router1.settings.autoStartOnBoot, isTrue);
-        expect(bridge.configureAutoStartCallCount, equals(2));
+        // Permission denied when user toggles ON -> must stay false and not persist true:
+        bridge.nextConfigureAutoStartResult = false;
+        final deniedOk = await router1.setAutoStartOnBoot(true);
+        expect(deniedOk, isFalse);
         expect(bridge.lastAutoStartEnabled, isTrue);
+        expect(bridge.lastAutoStartRequestPermission, isTrue);
+        expect(router1.settings.autoStartOnBoot, isFalse);
+        expect((await store.loadOrCreate()).autoStartOnBoot, isFalse);
 
-        // Reload in a fresh router instance backed by the same store:
+        // Permission granted -> saves true:
+        bridge.nextConfigureAutoStartResult = true;
+        final grantedOk = await router1.setAutoStartOnBoot(true);
+        expect(grantedOk, isTrue);
+        expect(router1.settings.autoStartOnBoot, isTrue);
+        expect(bridge.lastAutoStartEnabled, isTrue);
+        expect(bridge.lastAutoStartRequestPermission, isTrue);
+
+        // Reload in a fresh router instance backed by the same store (no permission prompt on startup):
         final bridge2 = NoopPlatformBridge();
         final router2 = TransferRouter(
           settingsStore: store,
@@ -2339,6 +2362,22 @@ void main() {
         expect(router2.settings.autoStartOnBoot, isTrue);
         expect(bridge2.configureAutoStartCallCount, equals(1));
         expect(bridge2.lastAutoStartEnabled, isTrue);
+        expect(bridge2.lastAutoStartRequestPermission, isFalse);
+
+        // If user later revokes notification permission in OS settings, next startup falls back to false silently:
+        final bridge3 = NoopPlatformBridge()
+          ..nextConfigureAutoStartResult = false;
+        final router3 = TransferRouter(
+          settingsStore: store,
+          replayStore: InMemoryReplayStore(),
+          platformBridge: bridge3,
+          autoStart: false,
+        );
+        addTearDown(router3.dispose);
+        await router3.initialize(startNetwork: false);
+        expect(bridge3.lastAutoStartRequestPermission, isFalse);
+        expect(router3.settings.autoStartOnBoot, isFalse);
+        expect((await store.loadOrCreate()).autoStartOnBoot, isFalse);
       },
     );
   });
