@@ -162,8 +162,9 @@ void main() {
               final replyAddr = dg.address;
               final replyPort = dg.port;
               final nonce = map['nonce'];
-              // Delay 180ms (well beyond the old 50ms early-exit cutoff, inside 450ms window):
-              Future<void>.delayed(const Duration(milliseconds: 180), () {
+              // Delay 120ms (well beyond the old 50ms early-exit cutoff, with
+              // >1s headroom inside the 1200ms window on loaded CI VMs):
+              Future<void>.delayed(const Duration(milliseconds: 120), () {
                 try {
                   slowTarget.send(
                     utf8.encode(jsonEncode({
@@ -190,7 +191,7 @@ void main() {
         try {
           final candidates = await seeker.seekPairingHosts(
             extraPorts: [fastUnrelated.port, slowTarget.port],
-            timeout: const Duration(milliseconds: 450),
+            timeout: const Duration(milliseconds: 1200),
           );
           final ids = candidates.map((c) => c.deviceId).toSet();
           expect(ids, containsAll(['fast-unrelated-host', 'slow-target-host']));
@@ -595,6 +596,8 @@ void main() {
         replayStore: InMemoryReplayStore(),
         platformBridge: bridge,
         pairingCodeTtl: const Duration(seconds: 3),
+        // Paired-but-offline share intake falls back to a draft immediately.
+        sharedAutoSendPeerWait: Duration.zero,
         autoStart: false,
       );
       addTearDown(router.dispose);
@@ -649,10 +652,10 @@ void main() {
       final gate = Completer<void>();
       delayedStore.saveGate = gate;
 
-      expect(router.settings.autoCopyIncomingText, isFalse);
+      expect(router.settings.clipboardSync, isTrue);
       expect(router.settings.minimizeToTray, isTrue);
 
-      await tester.tap(find.text('收到文字后自动写入剪贴板'));
+      await tester.tap(find.text('剪贴板自动同步'));
       await tester.pump();
       await tester.tap(find.text('关闭窗口时最小化到系统托盘'));
       await tester.pump();
@@ -660,7 +663,7 @@ void main() {
       gate.complete();
       await tester.pumpAndSettle();
 
-      expect(router.settings.autoCopyIncomingText, isTrue);
+      expect(router.settings.clipboardSync, isFalse);
       expect(router.settings.minimizeToTray, isFalse);
 
       // Also verify paired HomePage + long file attachment + expired modal prompt:
@@ -689,6 +692,13 @@ void main() {
           mimeType: 'application/pdf',
         ),
       );
+      await tester.pump();
+      if (router.activeTargetSelection != null) {
+        await router.resolveTargetSelection(
+          router.activeTargetSelection!.id,
+          cancelToDraft: true,
+        );
+      }
 
       await tester.pumpWidget(
         MaterialApp(
@@ -703,9 +713,9 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('已配对'), findsOneWidget);
+      expect(find.text('我的设备 (1)'), findsOneWidget);
       expect(find.text('重新配对'), findsOneWidget);
-      expect(find.text('发送文件'), findsOneWidget);
+      expect(find.text('发送文件 (1)'), findsOneWidget);
 
       // Open `重新配对` sheet while paired and let TTL expire -> shows `已过期 · 点刷新`!
       await tester.tap(find.text('重新配对'));

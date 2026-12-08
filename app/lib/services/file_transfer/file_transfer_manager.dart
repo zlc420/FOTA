@@ -339,6 +339,44 @@ class _InboundFileSession {
   final File partFile;
   int nextChunkIndex = 0;
   DateTime updatedAt;
+
+  /// Set when every chunk is staged but publishing the final file failed with
+  /// a transient filesystem error (e.g. antivirus/indexer lock on Windows), so
+  /// a retried final chunk re-attempts publication instead of being rejected.
+  bool awaitingPublish = false;
+}
+
+/// Retries a filesystem operation a few times with short backoff so transient
+/// sharing violations (antivirus scanners, Windows Search indexer, cloud-sync
+/// clients) do not abort an otherwise healthy inbound transfer.
+Future<T> _retryTransientFs<T>(
+  Future<T> Function() action, {
+  int attempts = 5,
+  Duration baseDelay = const Duration(milliseconds: 120),
+}) async {
+  for (var attempt = 1;; attempt++) {
+    try {
+      return await action();
+    } on FileSystemException {
+      if (attempt >= attempts) rethrow;
+      await Future<void>.delayed(baseDelay * attempt);
+    }
+  }
+}
+
+/// Builds a short, case-insensitive-safe staging file stem (32 hex chars) so
+/// staging paths stay far below Windows `MAX_PATH` even inside deep or
+/// non-ASCII Downloads folders.
+Future<String> _stagingStemFor(PayloadCipher cipher, String partitionKey) async {
+  final digest = await cipher.computeStreamSha256(
+    Stream<List<int>>.value(utf8.encode('fota-staging:$partitionKey')),
+  );
+  final bytes = AppSettings.decodeBase64UrlUnpadded(digest);
+  final buf = StringBuffer();
+  for (final b in bytes.take(16)) {
+    buf.write(b.toRadixString(16).padLeft(2, '0'));
+  }
+  return buf.toString();
 }
 
 /// Shared inbound security & staging coordinator for chunked file transfers across
@@ -524,6 +562,52 @@ class InboundFileCoordinator {
     }
 
     return _runSerialized(() async {
+      try {
+        return await _acceptVerifiedChunkLocked(
+          now: now,
+          roomId: roomId,
+          keyEpoch: keyEpoch,
+          senderId: senderId,
+          transferId: transferId,
+          fileName: fileName,
+          mimeType: mimeType,
+          totalBytes: totalBytes,
+          totalChunks: totalChunks,
+          fileSha256: fileSha256,
+          chunkIndex: chunkIndex,
+          clearBytes: clearBytes,
+          channel: channel,
+          trustedPeer: trustedPeer,
+          isGenerationCurrent: isGenerationCurrent,
+        );
+      } on FileSystemException catch (e) {
+        final code = e.osError?.errorCode;
+        return InboundFileChunkDecision.rejected(
+          'receiver storage error${code != null ? ' (os error $code)' : ''}',
+        );
+      }
+    });
+  }
+
+  /// Stages / publishes an already authenticated + decrypted chunk. Must only
+  /// run inside [_runSerialized].
+  Future<InboundFileChunkDecision> _acceptVerifiedChunkLocked({
+    required DateTime now,
+    required String roomId,
+    required String keyEpoch,
+    required String senderId,
+    required String transferId,
+    required String fileName,
+    required String mimeType,
+    required int totalBytes,
+    required int totalChunks,
+    required String fileSha256,
+    required int chunkIndex,
+    required Uint8List clearBytes,
+    required TransportChannel channel,
+    required TrustedPeer trustedPeer,
+    bool Function()? isGenerationCurrent,
+  }) async {
       if (isGenerationCurrent != null && !isGenerationCurrent()) {
         return const InboundFileChunkDecision.rejected('stale pairing generation');
       }
@@ -572,12 +656,13 @@ class InboundFileCoordinator {
           );
         }
 
-        final safePartName = base64UrlEncode(utf8.encode(partitionKey))
-            .replaceAll('=', '');
+        final safePartName = await _stagingStemFor(cipher, partitionKey);
         final partFile =
             File('${stagingDir.path}${Platform.pathSeparator}$safePartName.part');
         await _safeDelete(partFile);
-        await partFile.writeAsBytes(clearBytes, flush: true);
+        await _retryTransientFs(
+          () => partFile.writeAsBytes(clearBytes, flush: true),
+        );
 
         final sanitizedName = FilePathSafety.sanitizeFileName(fileName);
         final safeMime =
@@ -609,7 +694,10 @@ class InboundFileCoordinator {
           );
         }
 
-        if (chunkIndex < session.nextChunkIndex) {
+        final retryingPublish = session.awaitingPublish &&
+            chunkIndex == session.totalChunks - 1 &&
+            session.nextChunkIndex == session.totalChunks;
+        if (chunkIndex < session.nextChunkIndex && !retryingPublish) {
           // Idempotent retry of an already-staged chunk (e.g. ACK timeout or LAN->Cloud resume):
           session.updatedAt = now;
           return InboundFileChunkDecision.chunkAccepted(
@@ -624,23 +712,38 @@ class InboundFileCoordinator {
           return const InboundFileChunkDecision.rejected('out-of-order chunk');
         }
 
-        final expectedOffset = chunkIndex * ProtocolConstants.fileChunkSizeBytes;
-        final currentLen =
-            await session.partFile.exists() ? await session.partFile.length() : -1;
-        if (currentLen != expectedOffset) {
-          _sessions.remove(partitionKey);
-          await _safeDelete(session.partFile);
-          return const InboundFileChunkDecision.rejected('staging file corrupted');
-        }
+        if (!retryingPublish) {
+          final expectedOffset =
+              chunkIndex * ProtocolConstants.fileChunkSizeBytes;
+          final currentLen = await session.partFile.exists()
+              ? await session.partFile.length()
+              : -1;
+          if (currentLen != expectedOffset) {
+            _sessions.remove(partitionKey);
+            await _safeDelete(session.partFile);
+            return const InboundFileChunkDecision.rejected(
+              'staging file corrupted',
+            );
+          }
 
-        final raf = await session.partFile.open(mode: FileMode.append);
-        try {
-          await raf.writeFrom(clearBytes);
-          await raf.flush();
-        } finally {
-          await raf.close();
+          final stagedPart = session.partFile;
+          await _retryTransientFs(() async {
+            final raf = await stagedPart.open(mode: FileMode.append);
+            try {
+              // Discard any bytes left behind by a failed earlier attempt so a
+              // retried append can never duplicate data.
+              if (await raf.length() != expectedOffset) {
+                await raf.truncate(expectedOffset);
+              }
+              await raf.setPosition(expectedOffset);
+              await raf.writeFrom(clearBytes);
+              await raf.flush();
+            } finally {
+              await raf.close();
+            }
+          });
+          session.nextChunkIndex++;
         }
-        session.nextChunkIndex++;
         session.updatedAt = now;
       }
 
@@ -693,6 +796,21 @@ class InboundFileCoordinator {
             now: now,
             dir: receiveDir,
             sanitizedName: session.sanitizedFileName,
+          );
+        } on FileSystemException catch (e) {
+          // Transient lock (antivirus / indexer / sync client): keep the fully
+          // staged session so the sender's retried final chunk re-publishes.
+          await _safeDelete(commitJournalFile);
+          await _safeDelete(File('${commitJournalFile.path}.tmp'));
+          if (await partFile.exists()) {
+            session.awaitingPublish = true;
+            session.updatedAt = now;
+            _sessions[partitionKey] = session;
+          }
+          final code = e.osError?.errorCode;
+          return InboundFileChunkDecision.rejected(
+            'failed to publish file atomically'
+            '${code != null ? ' (os error $code)' : ''}',
           );
         } catch (_) {
           await _safeDelete(partFile);
@@ -782,7 +900,6 @@ class InboundFileCoordinator {
         await _safeDelete(commitJournalFile);
         return const InboundFileChunkDecision.rejected('file finalization error');
       }
-    });
   }
 
   String _buildBoundedCandidateName({
@@ -1107,13 +1224,18 @@ class _AtomicFilePublisher {
               FileSystemEntityType.notFound) {
             return false;
           }
-          // Retry once in case targetPath was transiently created and removed:
-          if (moveEx(pSrc, pDst, 0) != 0) {
-            return true;
-          }
-          if (await FileSystemEntity.type(targetPath, followLinks: false) !=
-              FileSystemEntityType.notFound) {
-            return false;
+          // Retry with backoff: antivirus scanners, the Windows Search indexer
+          // or cloud-sync clients commonly hold the freshly written staging
+          // file open for a moment, which makes MoveFileExW fail transiently.
+          for (var attempt = 1; attempt <= 8; attempt++) {
+            await Future<void>.delayed(Duration(milliseconds: 100 * attempt));
+            if (moveEx(pSrc, pDst, 0) != 0) {
+              return true;
+            }
+            if (await FileSystemEntity.type(targetPath, followLinks: false) !=
+                FileSystemEntityType.notFound) {
+              return false;
+            }
           }
           throw FileSystemException('MoveFileExW failed', targetPath);
         } finally {

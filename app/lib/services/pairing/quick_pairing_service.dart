@@ -1031,7 +1031,9 @@ class QuickPairingService {
     required AppSettings joinerSettings,
     required int? joinerBoundHttpPort,
   }) async {
-    final client = HttpClient()..connectionTimeout = httpTimeout;
+    final client = HttpClient()
+      ..findProxy = ((_) => 'DIRECT')
+      ..connectionTimeout = httpTimeout;
     try {
       final pVal = Spake2Modp3072Group.p;
       final yScalar = _sampleUniformScalar();

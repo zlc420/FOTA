@@ -116,7 +116,27 @@ jobs:
         run: flutter pub get
       - name: Run Windows unit, widget & Phase 1/2 reliability tests
         working-directory: app
-        run: flutter test test/lan_transfer_test.dart test/widget_test.dart test/p1_reliability_test.dart test/p2_file_and_desktop_test.dart
+        run: flutter test test/lan_transfer_test.dart test/widget_test.dart test/p1_reliability_test.dart test/p2_file_and_desktop_test.dart test/p3_ux_and_pairing_test.dart test/p4_realdevice_fixes_test.dart
       - name: Build Windows release executable
         working-directory: app
         run: flutter build windows --release
+      - name: Verify UTF-16 Chinese Win32 title and tray strings in fota_app.exe
+        working-directory: app
+        shell: pwsh
+        run: |
+          $exeBytes = [System.IO.File]::ReadAllBytes("build/windows/x64/runner/Release/fota_app.exe")
+          $hex = [System.BitConverter]::ToString($exeBytes).Replace("-", "")
+          $expected = @(
+            ("FOTA " + [char]0x9694 + [char]0x7A7A + [char]0x4F20 + [char]0x9001),
+            ("FOTA " + [char]0x9694 + [char]0x7A7A + [char]0x4F20 + [char]0x9001 + ".lnk"),
+            ("" + [char]0x6253 + [char]0x5F00 + " FOTA " + [char]0x4E3B + [char]0x754C + [char]0x9762),
+            ("" + [char]0x4E00 + [char]0x952E + [char]0x53D1 + [char]0x9001 + [char]0x526A + [char]0x8D34 + [char]0x677F),
+            ("" + [char]0x9000 + [char]0x51FA + " FOTA")
+          )
+          foreach ($s in $expected) {
+            $needle = [System.BitConverter]::ToString([System.Text.Encoding]::Unicode.GetBytes($s)).Replace("-", "")
+            if (-not $hex.Contains($needle)) {
+              throw "Missing UTF-16LE string in fota_app.exe: $s ($needle)"
+            }
+          }
+          Write-Host "Verified all UTF-16LE Win32 title & tray strings in fota_app.exe"

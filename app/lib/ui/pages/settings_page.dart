@@ -7,26 +7,271 @@ import '../../core/storage/settings_store.dart';
 import '../../services/router/transfer_router.dart';
 import '../theme/fota_theme.dart';
 
-/// Minimal inline preferences card merged directly into the main transfer page.
+Future<void> _applySettingsPatch(
+  BuildContext context,
+  TransferRouter router,
+  AppSettings Function(AppSettings current) updater,
+) async {
+  try {
+    await router.patchSettings(updater);
+  } on SettingsStorageException catch (e) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('保存失败：${e.message}')));
+  } catch (e) {
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text('保存失败：$e')));
+  }
+}
+
+/// Shows the modal dialog to rename this device. Shared between HomePage and
+/// the settings bottom sheet.
+Future<void> showRenameDeviceDialog(
+  BuildContext context,
+  TransferRouter router,
+) async {
+  final newName = await showDialog<String>(
+    context: context,
+    builder: (dialogCtx) => _RenameDeviceDialog(
+      initialName: router.settings.deviceName,
+    ),
+  );
+
+  if (newName == null || !context.mounted) return;
+  if (!AppSettings.isValidDisplayName(newName)) {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('设备名称不能为空且不超过 64 个字符')),
+    );
+    return;
+  }
+  if (newName == router.settings.deviceName) return;
+  await _applySettingsPatch(
+    context,
+    router,
+    (current) => current.copyWith(deviceName: newName),
+  );
+}
+
+class _RenameDeviceDialog extends StatefulWidget {
+  const _RenameDeviceDialog({required this.initialName});
+
+  final String initialName;
+
+  @override
+  State<_RenameDeviceDialog> createState() => _RenameDeviceDialogState();
+}
+
+class _RenameDeviceDialogState extends State<_RenameDeviceDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text(
+        '修改本机名称',
+        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+      ),
+      content: TextField(
+        key: const ValueKey('rename_device_text_field'),
+        controller: _controller,
+        autofocus: true,
+        maxLength: ProtocolConstants.maxDisplayNameRunes,
+        decoration: InputDecoration(
+          hintText: '输入本机显示名称',
+          counterText: '',
+          filled: true,
+          fillColor: FotaPalette.surfaceMuted,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(12),
+          ),
+        ),
+        onSubmitted: (v) => Navigator.of(context).pop(v.trim()),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const ValueKey('rename_device_confirm_btn'),
+          onPressed: () => Navigator.of(context).pop(_controller.text.trim()),
+          child: const Text('确定'),
+        ),
+      ],
+    );
+  }
+}
+
+/// Presents the unified preferences bottom sheet triggered from the AppBar
+/// settings icon button.
+Future<void> showSettingsBottomSheet(
+  BuildContext context,
+  TransferRouter router, {
+  bool? showDesktopOptionsOverride,
+  bool? showAndroidOptionsOverride,
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    builder: (sheetCtx) {
+      return Padding(
+        padding: EdgeInsets.only(
+          left: 20,
+          right: 20,
+          top: 12,
+          bottom: MediaQuery.of(sheetCtx).viewInsets.bottom + 24,
+        ),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: FotaPalette.borderSubtle,
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      '设置',
+                      style: TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                        color: FotaPalette.textPrimary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '关闭',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => Navigator.of(sheetCtx).pop(),
+                    icon: const Icon(Icons.close_rounded, size: 20),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              PreferencesSection(
+                router: router,
+                showDesktopOptionsOverride: showDesktopOptionsOverride,
+                showAndroidOptionsOverride: showAndroidOptionsOverride,
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+}
+
+/// Preferences panel rendered inside [showSettingsBottomSheet] and
+/// [SettingsPage].
 ///
 /// Channel routing (LAN-first, automatic Cloud fallback) and official Cloud
 /// service endpoints are managed automatically without user configuration.
-class PreferencesSection extends StatelessWidget {
+class PreferencesSection extends StatefulWidget {
   const PreferencesSection({
     super.key,
     required this.router,
     this.showDesktopOptionsOverride,
+    this.showAndroidOptionsOverride,
   });
 
   final TransferRouter router;
   final bool? showDesktopOptionsOverride;
+  final bool? showAndroidOptionsOverride;
 
-  Future<void> _applyPatch(
-    BuildContext context,
-    AppSettings Function(AppSettings current) updater,
-  ) async {
+  @override
+  State<PreferencesSection> createState() => _PreferencesSectionState();
+}
+
+class _PreferencesSectionState extends State<PreferencesSection> {
+  bool _showManualTileSteps = false;
+  bool _requestingTile = false;
+  bool _autoStartDenied = false;
+
+  Future<void> _handleAddQuickTile() async {
+    if (_requestingTile) return;
+    setState(() => _requestingTile = true);
     try {
-      await router.patchSettings(updater);
+      final ok = await widget.router.requestAddQuickSettingsTile();
+      if (!mounted) return;
+      if (ok) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(content: Text('已发起添加到控制中心请求，请在系统弹窗中确认')),
+          );
+      } else {
+        setState(() => _showManualTileSteps = true);
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            const SnackBar(content: Text('当前系统暂不支持一键添加，请按下方步骤手动添加')),
+          );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _requestingTile = false);
+      }
+    }
+  }
+
+  Future<void> _handleOpenAutoStartSettings() async {
+    final ok = await widget.router.openAppAutoStartSettings();
+    if (!mounted || ok) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(content: Text('未能打开系统设置，请在系统设置中手动开启自启动')),
+      );
+  }
+
+  Future<void> _handleToggleAutoStart(
+    BuildContext context,
+    bool enabled, {
+    required bool showAndroid,
+  }) async {
+    try {
+      final ok = await widget.router.setAutoStartOnBoot(enabled);
+      if (!mounted) return;
+      setState(() {
+        _autoStartDenied = enabled && !ok;
+      });
+      if (enabled && !ok && context.mounted) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                showAndroid
+                    ? '需要授予通知权限才能开启开机自启动，请在系统弹窗或应用设置中允许通知'
+                    : '开启开机自启动失败，请检查系统权限',
+              ),
+            ),
+          );
+      }
     } on SettingsStorageException catch (e) {
       if (!context.mounted) return;
       ScaffoldMessenger.of(context)
@@ -38,71 +283,20 @@ class PreferencesSection extends StatelessWidget {
     }
   }
 
-  Future<void> _showRenameDialog(BuildContext context) async {
-    final controller = TextEditingController(text: router.settings.deviceName);
-    final newName = await showDialog<String>(
-      context: context,
-      builder: (dialogCtx) {
-        return AlertDialog(
-          title: const Text(
-            '修改本机名称',
-            style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
-          ),
-          content: TextField(
-            controller: controller,
-            autofocus: true,
-            maxLength: ProtocolConstants.maxDisplayNameRunes,
-            decoration: InputDecoration(
-              hintText: '输入本机显示名称',
-              counterText: '',
-              filled: true,
-              fillColor: FotaPalette.surfaceMuted,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(12),
-              ),
-            ),
-            onSubmitted: (v) => Navigator.of(dialogCtx).pop(v.trim()),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dialogCtx).pop(),
-              child: const Text('取消'),
-            ),
-            FilledButton(
-              onPressed: () =>
-                  Navigator.of(dialogCtx).pop(controller.text.trim()),
-              child: const Text('确定'),
-            ),
-          ],
-        );
-      },
-    );
-    controller.dispose();
-
-    if (newName == null || !context.mounted) return;
-    if (!AppSettings.isValidDisplayName(newName)) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('设备名称不能为空且不超过 64 个字符')),
-      );
-      return;
-    }
-    if (newName == router.settings.deviceName) return;
-    await _applyPatch(
-      context,
-      (current) => current.copyWith(deviceName: newName),
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
+    final router = widget.router;
     return ListenableBuilder(
       listenable: router,
       builder: (context, _) {
         final s = router.settings;
         final storageErr = router.storageError;
         final hasStorageErr = storageErr != null;
-        final showDesktop = showDesktopOptionsOverride ??
+        final showDesktop = widget.showDesktopOptionsOverride ??
             (PlatformAdapter.currentPlatform == DevicePlatform.windows);
+        final showAndroid = widget.showAndroidOptionsOverride ??
+            (!showDesktop &&
+                PlatformAdapter.currentPlatform == DevicePlatform.android);
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -168,8 +362,9 @@ class PreferencesSection extends StatelessWidget {
                       ),
                     ),
                     trailing: TextButton(
-                      onPressed:
-                          hasStorageErr ? null : () => _showRenameDialog(context),
+                      onPressed: hasStorageErr
+                          ? null
+                          : () => showRenameDeviceDialog(context, router),
                       child: const Text('修改'),
                     ),
                   ),
@@ -178,22 +373,129 @@ class PreferencesSection extends StatelessWidget {
                     contentPadding: EdgeInsets.zero,
                     dense: true,
                     title: const Text(
-                      '收到文字后自动写入剪贴板',
+                      '剪贴板自动同步',
                       style: TextStyle(
                         fontSize: 14,
                         fontWeight: FontWeight.w500,
                         color: FotaPalette.textPrimary,
                       ),
                     ),
-                    value: s.autoCopyIncomingText,
+                    subtitle: Text(
+                      showDesktop
+                          ? '复制文字后自动发送到已配对设备'
+                          : '复制后切回 FOTA 即自动发送（系统限制）',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: FotaPalette.textSecondary,
+                      ),
+                    ),
+                    value: s.clipboardSync,
                     onChanged: hasStorageErr
                         ? null
-                        : (v) => _applyPatch(
+                        : (v) => _applySettingsPatch(
                               context,
-                              (current) =>
-                                  current.copyWith(autoCopyIncomingText: v),
+                              router,
+                              (current) => current.copyWith(clipboardSync: v),
                             ),
                   ),
+                  const Divider(height: 1, color: FotaPalette.borderSubtle),
+                  SwitchListTile(
+                    key: const ValueKey('settings_auto_start_switch'),
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: const Text(
+                      '开机自启动',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: FotaPalette.textPrimary,
+                      ),
+                    ),
+                    subtitle: Text(
+                      showDesktop
+                          ? '开机后静默最小化到系统托盘启动'
+                          : (showAndroid
+                              ? '手机重启后自动在后台待命接收'
+                              : '系统启动时自动运行 FOTA'),
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: FotaPalette.textSecondary,
+                      ),
+                    ),
+                    value: s.autoStartOnBoot,
+                    onChanged: hasStorageErr
+                        ? null
+                        : (v) => _handleToggleAutoStart(
+                              context,
+                              v,
+                              showAndroid: showAndroid,
+                            ),
+                  ),
+                  if (_autoStartDenied && !s.autoStartOnBoot) ...[
+                    Container(
+                      key: const ValueKey('settings_autostart_denied_hint'),
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(10),
+                      decoration: BoxDecoration(
+                        color: FotaPalette.warningSoft,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text(
+                        showAndroid
+                            ? '需要授予通知权限才能开启开机自启动，请在系统弹窗或应用设置中允许通知'
+                            : '开启开机自启动失败，请检查系统权限',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: FotaPalette.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                  if (showAndroid && s.autoStartOnBoot) ...[
+                    Container(
+                      margin: const EdgeInsets.only(bottom: 10),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: FotaPalette.surfaceMuted,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: FotaPalette.borderSubtle),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text(
+                            '部分国产机型（小米、华为、OPPO、vivo 等）需在系统「应用启动管理」中允许 FOTA 自启动。',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: FotaPalette.textSecondary,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: OutlinedButton.icon(
+                              key: const ValueKey(
+                                'settings_open_autostart_btn',
+                              ),
+                              style: OutlinedButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                              ),
+                              onPressed: _handleOpenAutoStartSettings,
+                              icon: const Icon(
+                                Icons.open_in_new_rounded,
+                                size: 15,
+                              ),
+                              label: const Text('前往应用启动管理'),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                   if (showDesktop) ...[
                     const Divider(height: 1, color: FotaPalette.borderSubtle),
                     SwitchListTile(
@@ -210,8 +512,9 @@ class PreferencesSection extends StatelessWidget {
                       value: s.minimizeToTray,
                       onChanged: hasStorageErr
                           ? null
-                          : (v) => _applyPatch(
+                          : (v) => _applySettingsPatch(
                                 context,
+                                router,
                                 (current) => current.copyWith(minimizeToTray: v),
                               ),
                     ),
@@ -230,8 +533,9 @@ class PreferencesSection extends StatelessWidget {
                       value: s.enableGlobalHotkey,
                       onChanged: hasStorageErr
                           ? null
-                          : (v) => _applyPatch(
+                          : (v) => _applySettingsPatch(
                                 context,
+                                router,
                                 (current) =>
                                     current.copyWith(enableGlobalHotkey: v),
                               ),
@@ -240,6 +544,94 @@ class PreferencesSection extends StatelessWidget {
                 ],
               ),
             ),
+            if (showAndroid) ...[
+              const SizedBox(height: 12),
+              FotaSurfaceCard(
+                key: const ValueKey('settings_android_qs_tile_card'),
+                padding: const EdgeInsets.all(14),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    const Row(
+                      children: [
+                        Icon(
+                          Icons.bolt_rounded,
+                          size: 18,
+                          color: FotaPalette.primary,
+                        ),
+                        SizedBox(width: 6),
+                        Expanded(
+                          child: Text(
+                            '下拉快捷发送开关',
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              color: FotaPalette.textPrimary,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      '在微信、浏览器复制文字后，下拉控制中心点一下「FOTA 发剪贴板」即可一键同步。',
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: FotaPalette.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    FilledButton.tonalIcon(
+                      key: const ValueKey('settings_add_qs_tile_btn'),
+                      onPressed: _requestingTile ? null : _handleAddQuickTile,
+                      icon: const Icon(Icons.add_box_outlined, size: 17),
+                      label: const Text('一键添加到控制中心'),
+                    ),
+                    if (_showManualTileSteps) ...[
+                      const SizedBox(height: 10),
+                      Container(
+                        key: const ValueKey('settings_qs_manual_steps'),
+                        padding: const EdgeInsets.all(12),
+                        decoration: BoxDecoration(
+                          color: FotaPalette.surfaceMuted,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: FotaPalette.borderSubtle),
+                        ),
+                        child: const Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '手动添加步骤',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: FotaPalette.textPrimary,
+                              ),
+                            ),
+                            SizedBox(height: 4),
+                            Text(
+                              '1. 顶部下滑拉出控制中心 → 点右上角编辑',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: FotaPalette.textSecondary,
+                              ),
+                            ),
+                            SizedBox(height: 2),
+                            Text(
+                              '2. 找到并拖入「FOTA 发剪贴板」开关即可',
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: FotaPalette.textSecondary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
           ],
         );
       },
@@ -248,16 +640,18 @@ class PreferencesSection extends StatelessWidget {
 }
 
 /// Standalone wrapper kept for widget test convenience; in the main app,
-/// [PreferencesSection] is integrated directly into [HomePage].
+/// preferences are opened via [showSettingsBottomSheet].
 class SettingsPage extends StatelessWidget {
   const SettingsPage({
     super.key,
     required this.router,
     this.showDesktopOptionsOverride,
+    this.showAndroidOptionsOverride,
   });
 
   final TransferRouter router;
   final bool? showDesktopOptionsOverride;
+  final bool? showAndroidOptionsOverride;
 
   @override
   Widget build(BuildContext context) {
@@ -267,6 +661,7 @@ class SettingsPage extends StatelessWidget {
         PreferencesSection(
           router: router,
           showDesktopOptionsOverride: showDesktopOptionsOverride,
+          showAndroidOptionsOverride: showAndroidOptionsOverride,
         ),
       ],
     );

@@ -2,13 +2,31 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/models.dart';
+import '../../core/platform/platform_adapter.dart';
 import '../../services/router/transfer_router.dart';
 import '../theme/fota_theme.dart';
 
+class _TimelineEntry {
+  const _TimelineEntry({
+    required this.timestamp,
+    this.record,
+    this.diskFile,
+  });
+
+  final DateTime timestamp;
+  final TransferRecord? record;
+  final ReceivedDiskFile? diskFile;
+}
+
 class HistoryPage extends StatelessWidget {
-  const HistoryPage({super.key, required this.router});
+  const HistoryPage({
+    super.key,
+    required this.router,
+    this.isAndroidOverride,
+  });
 
   final TransferRouter router;
+  final bool? isAndroidOverride;
 
   IconData _leadingIcon(TransferRecord item) {
     if (item.kind == TransferKind.file) {
@@ -18,6 +36,51 @@ class HistoryPage extends StatelessWidget {
     return item.direction == TransferDirection.sent
         ? Icons.north_east_rounded
         : Icons.south_west_rounded;
+  }
+
+  List<_TimelineEntry> _buildMergedTimeline(
+    List<TransferRecord> items,
+    List<ReceivedDiskFile> diskFiles,
+  ) {
+    final diskByPath = <String, ReceivedDiskFile>{
+      for (final f in diskFiles) f.filePath: f,
+    };
+    final matchedDiskPaths = <String>{};
+    final entries = <_TimelineEntry>[];
+
+    for (final item in items) {
+      ReceivedDiskFile? matchedDisk;
+      final savedPath = item.savedPath;
+      if (item.direction == TransferDirection.received &&
+          item.kind == TransferKind.file &&
+          savedPath != null &&
+          savedPath.isNotEmpty) {
+        matchedDisk = diskByPath[savedPath];
+        if (matchedDisk != null) {
+          matchedDiskPaths.add(savedPath);
+        }
+      }
+      entries.add(
+        _TimelineEntry(
+          timestamp: item.createdAt,
+          record: item,
+          diskFile: matchedDisk,
+        ),
+      );
+    }
+
+    for (final file in diskFiles) {
+      if (matchedDiskPaths.contains(file.filePath)) continue;
+      entries.add(
+        _TimelineEntry(
+          timestamp: file.modifiedAt,
+          diskFile: file,
+        ),
+      );
+    }
+
+    entries.sort((a, b) => b.timestamp.compareTo(a.timestamp));
+    return entries;
   }
 
   @override
@@ -31,8 +94,11 @@ class HistoryPage extends StatelessWidget {
   Widget _buildContent(BuildContext context) {
     final diskFiles = router.receivedFiles;
     final items = router.history;
+    final entries = _buildMergedTimeline(items, diskFiles);
+    final isAndroid = isAndroidOverride ??
+        (PlatformAdapter.currentPlatform == DevicePlatform.android);
 
-    if (items.isEmpty && diskFiles.isEmpty) {
+    if (entries.isEmpty) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.all(24),
@@ -77,177 +143,163 @@ class HistoryPage extends StatelessWidget {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
       children: [
-        if (diskFiles.isNotEmpty) ...[
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '已保存的接收文件 (${diskFiles.length}) · 重启保留',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: FotaPalette.textSecondary,
-                  ),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '传送记录 (${entries.length})',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: FotaPalette.textSecondary,
                 ),
-              ),
-              TextButton.icon(
-                style: TextButton.styleFrom(
-                  visualDensity: VisualDensity.compact,
-                ),
-                onPressed: router.refreshReceivedFiles,
-                icon: const Icon(Icons.refresh_rounded, size: 16),
-                label: const Text('刷新'),
-              ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          for (final file in diskFiles) ...[
-            FotaSurfaceCard(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              child: Row(
-                children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: FotaPalette.primarySoft,
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Icon(
-                      file.isImage
-                          ? Icons.image_outlined
-                          : Icons.folder_zip_outlined,
-                      size: 20,
-                      color: FotaPalette.primary,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          file.fileName,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 14,
-                            fontWeight: FontWeight.w600,
-                            color: FotaPalette.textPrimary,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          SharedFileAttachment.formatBytes(file.sizeBytes),
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: FotaPalette.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: '导出另存或打开所在文件夹',
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(
-                      Icons.save_alt,
-                      size: 20,
-                      color: FotaPalette.primary,
-                    ),
-                    onPressed: () async {
-                      final ok = await router.exportOrRevealDiskFile(file);
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            ok ? '已导出或打开已接收文件' : '未完成导出（已取消或文件不存在）',
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                  IconButton(
-                    tooltip: '从接收目录删除此文件',
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(
-                      Icons.delete_forever_outlined,
-                      size: 20,
-                      color: FotaPalette.textMuted,
-                    ),
-                    onPressed: () async {
-                      final ok = await router.deleteReceivedDiskFile(file);
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(
-                            ok ? '已从接收目录移除文件' : '删除文件失败',
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ],
               ),
             ),
-            const SizedBox(height: 8),
-          ],
-          if (items.isNotEmpty) const SizedBox(height: 8),
-        ],
-        if (items.isNotEmpty) ...[
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '最近 ${items.length} 条记录',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    fontWeight: FontWeight.w600,
-                    color: FotaPalette.textSecondary,
-                  ),
-                ),
+            IconButton(
+              tooltip: '刷新已收文件',
+              visualDensity: VisualDensity.compact,
+              onPressed: router.refreshReceivedFiles,
+              icon: const Icon(
+                Icons.refresh_rounded,
+                size: 18,
+                color: FotaPalette.textSecondary,
               ),
+            ),
+            if (items.isNotEmpty)
               TextButton.icon(
+                key: const ValueKey('history_clear_btn'),
                 style: TextButton.styleFrom(
                   visualDensity: VisualDensity.compact,
                 ),
                 onPressed: router.clearHistory,
                 icon: const Icon(Icons.delete_outline_rounded, size: 16),
-                label: const Text('清空'),
+                label: const Text('清空记录'),
               ),
-            ],
-          ),
-          const SizedBox(height: 6),
-          for (var index = 0; index < items.length; index++) ...[
-            if (index > 0) const SizedBox(height: 8),
-            _buildHistoryCard(
-              context,
-              items[index],
-              alreadyListedInDiskSection: diskFiles.any(
-                (f) => f.filePath == items[index].savedPath,
-              ),
-            ),
           ],
+        ),
+        const SizedBox(height: 6),
+        for (var index = 0; index < entries.length; index++) ...[
+          if (index > 0) const SizedBox(height: 8),
+          _buildTimelineCard(
+            context,
+            entries[index],
+            isAndroid: isAndroid,
+          ),
         ],
       ],
     );
   }
 
-  Widget _buildHistoryCard(
+  Widget _buildTimelineCard(
     BuildContext context,
-    TransferRecord item, {
-    required bool alreadyListedInDiskSection,
+    _TimelineEntry entry, {
+    required bool isAndroid,
   }) {
+    final record = entry.record;
+    final diskFile = entry.diskFile;
+    final revealTooltip = isAndroid ? '导出 / 分享' : '打开目录';
+
+    // Disk-only received file (persisted across restart or history clear).
+    if (record == null && diskFile != null) {
+      return FotaSurfaceCard(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+        child: Row(
+          children: [
+            Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: FotaPalette.successSoft,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(
+                diskFile.isImage
+                    ? Icons.image_outlined
+                    : Icons.insert_drive_file_outlined,
+                size: 19,
+                color: FotaPalette.success,
+              ),
+            ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    diskFile.fileName,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                      color: FotaPalette.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '已接收文件 · ${SharedFileAttachment.formatBytes(diskFile.sizeBytes)}',
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: FotaPalette.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: revealTooltip,
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(
+                Icons.save_alt,
+                size: 20,
+                color: FotaPalette.primary,
+              ),
+              onPressed: () async {
+                final ok = await router.exportOrRevealDiskFile(diskFile);
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      ok ? '已导出或打开已接收文件' : '未完成导出（已取消或文件不存在）',
+                    ),
+                  ),
+                );
+              },
+            ),
+            IconButton(
+              tooltip: '删除',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(
+                Icons.delete_forever_outlined,
+                size: 20,
+                color: FotaPalette.textMuted,
+              ),
+              onPressed: () async {
+                final ok = await router.deleteReceivedDiskFile(diskFile);
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(
+                      ok ? '已从接收目录移除文件' : '删除文件失败',
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
+      );
+    }
+
+    final item = record!;
     final isSent = item.direction == TransferDirection.sent;
     final isFile = item.kind == TransferKind.file;
     final hasSavedFile = !isSent &&
         isFile &&
-        item.savedPath != null &&
-        item.savedPath!.isNotEmpty;
+        ((item.savedPath != null && item.savedPath!.isNotEmpty) ||
+            diskFile != null);
     final statusSuffix = isSent ? ' · ${item.deliveryStatus.label}' : '';
     final chunkProgress = (isSent &&
             isFile &&
@@ -256,8 +308,6 @@ class HistoryPage extends StatelessWidget {
             item.deliveryStatus != DeliveryStatus.delivered)
         ? ' (${item.completedChunks}/${item.totalChunks})'
         : '';
-    final copyValue =
-        (isFile && item.savedPath != null) ? item.savedPath! : item.content;
 
     return FotaSurfaceCard(
       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
@@ -303,9 +353,9 @@ class HistoryPage extends StatelessWidget {
               ],
             ),
           ),
-          if (hasSavedFile && !alreadyListedInDiskSection)
+          if (hasSavedFile) ...[
             IconButton(
-              tooltip: '导出另存或打开所在文件夹',
+              tooltip: revealTooltip,
               visualDensity: VisualDensity.compact,
               icon: const Icon(
                 Icons.save_alt,
@@ -313,7 +363,9 @@ class HistoryPage extends StatelessWidget {
                 color: FotaPalette.primary,
               ),
               onPressed: () async {
-                final ok = await router.exportOrRevealReceivedFile(item);
+                final ok = diskFile != null
+                    ? await router.exportOrRevealDiskFile(diskFile)
+                    : await router.exportOrRevealReceivedFile(item);
                 if (!context.mounted) return;
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
@@ -324,29 +376,44 @@ class HistoryPage extends StatelessWidget {
                 );
               },
             ),
-          IconButton(
-            tooltip:
-                (isFile && item.savedPath != null) ? '复制文件保存路径' : '复制到剪贴板',
-            visualDensity: VisualDensity.compact,
-            icon: const Icon(
-              Icons.copy_rounded,
-              size: 18,
-              color: FotaPalette.textSecondary,
-            ),
-            onPressed: () async {
-              await Clipboard.setData(ClipboardData(text: copyValue));
-              if (!context.mounted) return;
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text(
-                    (isFile && item.savedPath != null)
-                        ? '已复制文件保存路径'
-                        : '已复制到剪贴板',
-                  ),
+            if (diskFile != null)
+              IconButton(
+                tooltip: '删除',
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(
+                  Icons.delete_forever_outlined,
+                  size: 20,
+                  color: FotaPalette.textMuted,
                 ),
-              );
-            },
-          ),
+                onPressed: () async {
+                  final ok = await router.deleteReceivedDiskFile(diskFile);
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        ok ? '已从接收目录移除文件' : '删除文件失败',
+                      ),
+                    ),
+                  );
+                },
+              ),
+          ] else
+            IconButton(
+              tooltip: '复制',
+              visualDensity: VisualDensity.compact,
+              icon: const Icon(
+                Icons.copy_rounded,
+                size: 18,
+                color: FotaPalette.textSecondary,
+              ),
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: item.content));
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('已复制到剪贴板')),
+                );
+              },
+            ),
         ],
       ),
     );

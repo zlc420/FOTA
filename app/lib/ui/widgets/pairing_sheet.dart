@@ -80,10 +80,12 @@ class QuickPairingBox extends StatefulWidget {
     super.key,
     required this.router,
     this.onPairedSuccess,
+    this.keyPrefix = 'pair',
   });
 
   final TransferRouter router;
   final VoidCallback? onPairedSuccess;
+  final String keyPrefix;
 
   @override
   State<QuickPairingBox> createState() => _QuickPairingBoxState();
@@ -240,7 +242,7 @@ class _QuickPairingBoxState extends State<QuickPairingBox> {
                   child: SizedBox(
                     height: 46,
                     child: TextField(
-                      key: const ValueKey('pair_code_input'),
+                      key: ValueKey('${widget.keyPrefix}_code_input'),
                       controller: _codeController,
                       enabled: !_connecting,
                       keyboardType: TextInputType.number,
@@ -291,7 +293,7 @@ class _QuickPairingBoxState extends State<QuickPairingBox> {
                 SizedBox(
                   height: 46,
                   child: FilledButton(
-                    key: const ValueKey('pair_connect_btn'),
+                    key: ValueKey('${widget.keyPrefix}_connect_btn'),
                     onPressed: _connecting ? null : _submitCode,
                     child: _connecting
                         ? const SizedBox(

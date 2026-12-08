@@ -1,8 +1,13 @@
 package com.fota.fota_app
 
+import android.Manifest
 import android.app.Activity
+import android.app.StatusBarManager
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -26,29 +31,71 @@ class MainActivity : FlutterActivity() {
         private const val MULTICAST_TAG = "fota_lan_discovery"
         private const val MAX_SHARED_TEXT_CHARS = 65536
         private const val MAX_FILE_BYTES = 20L * 1024L * 1024L // 20 MiB
+        private const val MAX_BATCH_FILES = 20
         private const val REQ_PICK_FILE = 49201
         private const val REQ_EXPORT_FILE = 49202
+        private const val REQ_POST_NOTIFICATIONS = 49203
+        const val EXTRA_QUICK_SEND_CLIPBOARD = "com.fota.fota_app.EXTRA_QUICK_SEND_CLIPBOARD"
     }
 
     private val intakeExecutor = Executors.newSingleThreadExecutor()
     private var methodChannel: MethodChannel? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var pendingSharedText: String? = null
-    private var pendingSharedFile: Map<String, Any>? = null
+    private val pendingSharedFiles = ArrayDeque<Map<String, Any>>()
+    private var pendingShareRejectionReason: String? = null
+    private var pendingQuickTileClipboard: Boolean = false
+    private var pendingAutoStartResult: MethodChannel.Result? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingExportResult: MethodChannel.Result? = null
     private var pendingExportSourceFile: File? = null
-    private var shareGeneration: Long = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        captureSendIntent(intent, notifyFlutter = false)
+        // Share intents are now auto-sent, so never replay one when the activity
+        // is merely recreated (config/process restore) or relaunched from Recents.
+        val launchedFromHistory =
+            ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (savedInstanceState == null && !launchedFromHistory) {
+            captureQuickTileIntent(intent)
+            captureSendIntent(intent, notifyFlutter = false)
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        captureQuickTileIntent(intent)
+        dispatchPendingQuickTileIfReady()
         captureSendIntent(intent, notifyFlutter = true)
+    }
+
+    /**
+     * Android 10+ only lets the focused foreground app read the clipboard, so
+     * Flutter is notified whenever FOTA's window gains focus to check for newly
+     * copied text and synchronize it to paired devices.
+     */
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            methodChannel?.invokeMethod("onWindowFocused", null)
+            dispatchPendingQuickTileIfReady()
+        }
+    }
+
+    private fun captureQuickTileIntent(incoming: Intent?) {
+        if (incoming == null) return
+        if (incoming.getBooleanExtra(EXTRA_QUICK_SEND_CLIPBOARD, false)) {
+            incoming.removeExtra(EXTRA_QUICK_SEND_CLIPBOARD)
+            pendingQuickTileClipboard = true
+        }
+    }
+
+    private fun dispatchPendingQuickTileIfReady() {
+        val ch = methodChannel ?: return
+        if (!pendingQuickTileClipboard || !hasWindowFocus()) return
+        pendingQuickTileClipboard = false
+        ch.invokeMethod("onQuickTileClipboardSend", null)
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -74,9 +121,16 @@ class MainActivity : FlutterActivity() {
                     result.success(text)
                 }
                 "consumeSharedFile" -> {
-                    val fileMap = pendingSharedFile
-                    pendingSharedFile = null
-                    result.success(fileMap)
+                    val next = if (pendingSharedFiles.isEmpty()) null else pendingSharedFiles.removeFirst()
+                    result.success(next)
+                }
+                "consumeSharedFiles" -> {
+                    val batch = ArrayList<Map<String, Any>>(pendingSharedFiles)
+                    pendingSharedFiles.clear()
+                    result.success(batch)
+                }
+                "showMainWindow" -> {
+                    result.success(true)
                 }
                 "pickFile" -> {
                     if (pendingPickResult != null) {
@@ -159,12 +213,172 @@ class MainActivity : FlutterActivity() {
                         }
                     }
                 }
+                "consumePendingQuickTileClipboard" -> {
+                    if (pendingQuickTileClipboard && hasWindowFocus()) {
+                        pendingQuickTileClipboard = false
+                        result.success(true)
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "requestAddQuickSettingsTile" -> {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        try {
+                            val statusBarManager =
+                                getSystemService(StatusBarManager::class.java)
+                            if (statusBarManager == null) {
+                                result.success(false)
+                                return@setMethodCallHandler
+                            }
+                            statusBarManager.requestAddTileService(
+                                ComponentName(this, FotaClipboardTileService::class.java),
+                                "FOTA 发剪贴板",
+                                Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                mainExecutor
+                            ) { _ ->
+                                // System dialog handles the user's confirmation.
+                            }
+                            result.success(true)
+                        } catch (_: Throwable) {
+                            result.success(false)
+                        }
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "openAppAutoStartSettings" -> {
+                    try {
+                        val settingsIntent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.fromParts("package", packageName, null)
+                        ).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(settingsIntent)
+                        result.success(true)
+                    } catch (_: Throwable) {
+                        result.success(false)
+                    }
+                }
+                "configureAutoStart" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    val requestPermission = call.argument<Boolean>("requestPermission") ?: false
+                    handleConfigureAutoStart(enabled, requestPermission, result)
+                }
                 else -> result.notImplemented()
             }
         }
 
-        if (pendingSharedFile != null) {
+        if (pendingSharedFiles.isNotEmpty()) {
             channel.invokeMethod("onSharedFileAvailable", null)
+        }
+        val rejection = pendingShareRejectionReason
+        if (rejection != null) {
+            pendingShareRejectionReason = null
+            channel.invokeMethod("onShareIntakeRejected", rejection)
+        }
+        dispatchPendingQuickTileIfReady()
+    }
+
+    private fun handleConfigureAutoStart(
+        enabled: Boolean,
+        requestPermission: Boolean,
+        result: MethodChannel.Result
+    ) {
+        if (!enabled) {
+            pendingAutoStartResult?.let { prev ->
+                pendingAutoStartResult = null
+                prev.success(false)
+            }
+            result.success(configureAndroidAutoStart(false))
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = checkSelfPermission(
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                pendingAutoStartResult?.let { prev ->
+                    pendingAutoStartResult = null
+                    prev.success(false)
+                }
+                result.success(configureAndroidAutoStart(true))
+                return
+            }
+            if (requestPermission) {
+                pendingAutoStartResult?.let { prev ->
+                    pendingAutoStartResult = null
+                    prev.success(false)
+                }
+                pendingAutoStartResult = result
+                try {
+                    requestPermissions(
+                        arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                        REQ_POST_NOTIFICATIONS
+                    )
+                } catch (_: Throwable) {
+                    pendingAutoStartResult = null
+                    configureAndroidAutoStart(false)
+                    result.success(false)
+                }
+                return
+            }
+            configureAndroidAutoStart(false)
+            result.success(false)
+            return
+        }
+
+        result.success(configureAndroidAutoStart(true))
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            val callback = pendingAutoStartResult
+            pendingAutoStartResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                val ok = configureAndroidAutoStart(true)
+                callback?.success(ok)
+            } else {
+                configureAndroidAutoStart(false)
+                callback?.success(false)
+            }
+        }
+    }
+
+    private fun configureAndroidAutoStart(enabled: Boolean): Boolean {
+        return try {
+            val prefs = applicationContext.getSharedPreferences(
+                BootCompletedReceiver.PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs.edit()
+                .putBoolean(BootCompletedReceiver.KEY_AUTO_START_ON_BOOT, enabled)
+                .apply()
+            val component = ComponentName(
+                applicationContext,
+                BootCompletedReceiver::class.java
+            )
+            val state = if (enabled) {
+                PackageManager.COMPONENT_ENABLED_STATE_ENABLED
+            } else {
+                PackageManager.COMPONENT_ENABLED_STATE_DISABLED
+            }
+            applicationContext.packageManager.setComponentEnabledSetting(
+                component,
+                state,
+                PackageManager.DONT_KILL_APP
+            )
+            true
+        } catch (_: Throwable) {
+            false
         }
     }
 
@@ -316,24 +530,63 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun captureSendIntent(incoming: Intent?, notifyFlutter: Boolean) {
-        if (incoming == null || incoming.action != Intent.ACTION_SEND) return
+        if (incoming == null) return
+        val action = incoming.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) {
+            return
+        }
         val mime = incoming.type ?: ""
 
-        // 1. Prefer EXTRA_STREAM when sharing an image or binary file:
-        val streamUri = extractStreamUri(incoming)
+        // 1. Prefer EXTRA_STREAM (single or multi-file share of any MIME type):
+        val rawUris = if (action == Intent.ACTION_SEND_MULTIPLE) {
+            extractStreamUris(incoming)
+        } else {
+            extractStreamUri(incoming)?.let { listOf(it) } ?: emptyList()
+        }
         incoming.removeExtra(Intent.EXTRA_STREAM)
-        if (streamUri != null) {
+        if (rawUris.isNotEmpty()) {
             incoming.removeExtra(Intent.EXTRA_TEXT)
-            val gen = ++shareGeneration
+            val cappedUris = rawUris.take(MAX_BATCH_FILES)
+            val truncatedCount = (rawUris.size - cappedUris.size).coerceAtLeast(0)
             intakeExecutor.execute {
-                val copied = copyExternalContentUriSafely(streamUri, "shared_intake", mime)
-                if (copied != null) {
-                    runOnUiThread {
-                        if (gen == shareGeneration && !isDestroyed) {
-                            pendingSharedFile = copied
-                            if (notifyFlutter || methodChannel != null) {
-                                methodChannel?.invokeMethod("onSharedFileAvailable", null)
+                val copiedBatch = ArrayList<Map<String, Any>>(cappedUris.size)
+                var rejectedCount = 0
+                for (uri in cappedUris) {
+                    val copied = copyExternalContentUriSafely(uri, "shared_intake", mime)
+                    if (copied != null) {
+                        copiedBatch.add(copied)
+                    } else {
+                        rejectedCount++
+                    }
+                }
+                runOnUiThread {
+                    if (isDestroyed) return@runOnUiThread
+                    if (copiedBatch.isNotEmpty()) {
+                        for (item in copiedBatch) {
+                            while (pendingSharedFiles.size >= MAX_BATCH_FILES) {
+                                pendingSharedFiles.removeFirst()
                             }
+                            pendingSharedFiles.addLast(item)
+                        }
+                        if (notifyFlutter || methodChannel != null) {
+                            methodChannel?.invokeMethod("onSharedFileAvailable", null)
+                        }
+                    }
+                    if (rejectedCount > 0 || truncatedCount > 0) {
+                        val msg = buildString {
+                            if (rejectedCount > 0) {
+                                append("${rejectedCount} 个文件超过 20 MB 上限或无法读取")
+                            }
+                            if (truncatedCount > 0) {
+                                if (isNotEmpty()) append("；")
+                                append("单次最多同时分享 ${MAX_BATCH_FILES} 个文件")
+                            }
+                        }
+                        val ch = methodChannel
+                        if (ch != null) {
+                            ch.invokeMethod("onShareIntakeRejected", msg)
+                        } else {
+                            pendingShareRejectionReason = msg
                         }
                     }
                 }
@@ -341,14 +594,14 @@ class MainActivity : FlutterActivity() {
             return
         }
 
-        // 2. Otherwise handle plain text sharing:
-        if (!mime.startsWith("text/", ignoreCase = true)) return
+        // 2. Otherwise handle shared text/link from any app (even if mime is */*):
+        if (action != Intent.ACTION_SEND) return
         val rawText = incoming.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
         incoming.removeExtra(Intent.EXTRA_TEXT)
         if (rawText.isNullOrBlank()) return
 
         pendingSharedText = truncateUtf16Safe(rawText, MAX_SHARED_TEXT_CHARS)
-        if (notifyFlutter) {
+        if (notifyFlutter || methodChannel != null) {
             methodChannel?.invokeMethod("onSharedTextAvailable", null)
         }
     }
@@ -360,6 +613,16 @@ class MainActivity : FlutterActivity() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra(Intent.EXTRA_STREAM)
         }
+    }
+
+    private fun extractStreamUris(intent: Intent): List<Uri> {
+        val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+        }
+        return list?.filterNotNull() ?: emptyList()
     }
 
     /**
@@ -402,9 +665,11 @@ class MainActivity : FlutterActivity() {
                 if (!intakeDir.exists()) {
                     intakeDir.mkdirs()
                 }
+                val nowMs = System.currentTimeMillis()
                 intakeDir.listFiles()
                     ?.sortedByDescending { it.lastModified() }
-                    ?.drop(3)
+                    ?.drop(MAX_BATCH_FILES + 5)
+                    ?.filter { nowMs - it.lastModified() > 120_000L }
                     ?.forEach { runCatching { it.delete() } }
 
                 val tempFile = File(intakeDir, "intake_${UUID.randomUUID()}.tmp")
@@ -543,9 +808,11 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        shareGeneration++
+        pendingSharedFiles.clear()
+        pendingShareRejectionReason = null
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
+        pendingAutoStartResult = null
         pendingPickResult = null
         pendingExportResult = null
         pendingExportSourceFile = null
