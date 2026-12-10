@@ -12,7 +12,7 @@ import '../theme/fota_theme.dart';
 ///
 /// Allows logging in with a 6-digit email verification code against the
 /// configured NAS / Cloud relay server, viewing devices registered under the
-/// same account with 6-digit visual safety codes, one-tap pairing, and logout.
+/// same account with 20-digit (4x5) visual safety codes, one-tap pairing, and logout.
 class AccountLoginTab extends StatefulWidget {
   const AccountLoginTab({
     super.key,
@@ -137,6 +137,11 @@ class _AccountLoginTabState extends State<AccountLoginTab> {
     });
     try {
       final list = await widget.router.listAccountDevices();
+      try {
+        await widget.router.syncAccountInvites();
+      } catch (_) {
+        // Best-effort invite sync; do not block rendering the device list.
+      }
       if (!mounted) return;
       setState(() => _devices = list);
     } catch (e) {
@@ -550,7 +555,7 @@ class _AccountLoginTabState extends State<AccountLoginTab> {
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  '请核对发送方设备上的 6 位安全码后再接受。',
+                  '请核对发送方设备上的安全码后再接受。',
                   style: TextStyle(
                     fontSize: 11.5,
                     color: FotaPalette.textSecondary,

@@ -874,12 +874,13 @@ class InboundFileCoordinator {
       }
 
       // Final chunk arrived: verify whole-file length & SHA-256 before publishing!
-      _sessions.remove(partitionKey);
-      _notifySessionCount();
+      // Keep the session active in `_sessions` until publication finishes so
+      // background low-power transitions cannot trigger mid-publish.
       final partFile = session.partFile;
       final commitJournalFile = File(
         '${partFile.path.substring(0, partFile.path.length - 5)}.commit.json',
       );
+      var keepSession = false;
 
       try {
         final assembledLen = await partFile.length();
@@ -923,7 +924,7 @@ class InboundFileCoordinator {
             session.awaitingPublish = true;
             session.updatedAt = now;
             _sessions[partitionKey] = session;
-            _notifySessionCount();
+            keepSession = true;
           }
           final code = e.osError?.errorCode;
           return InboundFileChunkDecision.rejected(
@@ -1018,6 +1019,11 @@ class InboundFileCoordinator {
         await _safeDelete(partFile);
         await _safeDelete(commitJournalFile);
         return const InboundFileChunkDecision.rejected('file finalization error');
+      } finally {
+        if (!keepSession) {
+          _sessions.remove(partitionKey);
+        }
+        _notifySessionCount();
       }
   }
 

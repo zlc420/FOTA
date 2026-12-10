@@ -91,6 +91,8 @@ class CloudRelayService {
     this.inboundFileCoordinator,
     this.isGenerationValid,
     this.httpClientFactory,
+    this.onInboundActivityStart,
+    this.onInboundActivityEnd,
     this.ackTimeout = ProtocolConstants.cloudAckTimeout,
     this.fileChunkAckTimeout = ProtocolConstants.cloudFileChunkAckTimeout,
     this.maxSendAttempts = ProtocolConstants.cloudMaxSendAttempts,
@@ -103,6 +105,8 @@ class CloudRelayService {
   final CloudIncomingCallback onIncomingTransfer;
   final CloudStatusCallback onStatusChanged;
   final InboundFileCoordinator? inboundFileCoordinator;
+  final void Function()? onInboundActivityStart;
+  final void Function()? onInboundActivityEnd;
   final bool Function(int capturedGen)? isGenerationValid;
   final HttpClient Function()? httpClientFactory;
   final Duration ackTimeout;
@@ -470,60 +474,65 @@ class CloudRelayService {
         if (frameKind == 'file_chunk') {
           final coordinator = inboundFileCoordinator;
           if (coordinator == null) return;
-          final fileDecision = await coordinator.verifyAndAcceptChunk(
-            message: payload,
-            settings: activeSettings,
-            channel: TransportChannel.cloud,
-            authenticatedOuterSenderId: outerFromDeviceId,
-            isGenerationCurrent: () =>
-                gen == _connectGen &&
-                _settings != null &&
-                _settingsGeneration == connGeneration &&
-                (genValid == null || genValid(connGeneration)),
-          );
-          switch (fileDecision.status) {
-            case InboundFileChunkStatus.chunkAccepted:
-              await _sendSignedCloudFileChunkAck(
-                ws: activeWs,
-                gen: gen,
-                connGeneration: connGeneration,
-                originalSenderId: fileDecision.senderId!,
-                transferId: fileDecision.transferId!,
-                chunkIndex: fileDecision.chunkIndex!,
-                totalChunks: fileDecision.totalChunks!,
-                fileSha256: fileDecision.fileSha256!,
-                status: 'chunk_received',
-              );
-              return;
-            case InboundFileChunkStatus.completed:
-              await onIncomingTransfer(fileDecision.record!, connGeneration);
-              await _sendSignedCloudFileChunkAck(
-                ws: activeWs,
-                gen: gen,
-                connGeneration: connGeneration,
-                originalSenderId: fileDecision.senderId!,
-                transferId: fileDecision.transferId!,
-                chunkIndex: fileDecision.chunkIndex!,
-                totalChunks: fileDecision.totalChunks!,
-                fileSha256: fileDecision.fileSha256!,
-                status: 'received',
-              );
-              return;
-            case InboundFileChunkStatus.duplicate:
-              await _sendSignedCloudFileChunkAck(
-                ws: activeWs,
-                gen: gen,
-                connGeneration: connGeneration,
-                originalSenderId: fileDecision.senderId!,
-                transferId: fileDecision.transferId!,
-                chunkIndex: fileDecision.chunkIndex!,
-                totalChunks: fileDecision.totalChunks!,
-                fileSha256: fileDecision.fileSha256!,
-                status: 'duplicate',
-              );
-              return;
-            case InboundFileChunkStatus.rejected:
-              return;
+          onInboundActivityStart?.call();
+          try {
+            final fileDecision = await coordinator.verifyAndAcceptChunk(
+              message: payload,
+              settings: activeSettings,
+              channel: TransportChannel.cloud,
+              authenticatedOuterSenderId: outerFromDeviceId,
+              isGenerationCurrent: () =>
+                  gen == _connectGen &&
+                  _settings != null &&
+                  _settingsGeneration == connGeneration &&
+                  (genValid == null || genValid(connGeneration)),
+            );
+            switch (fileDecision.status) {
+              case InboundFileChunkStatus.chunkAccepted:
+                await _sendSignedCloudFileChunkAck(
+                  ws: activeWs,
+                  gen: gen,
+                  connGeneration: connGeneration,
+                  originalSenderId: fileDecision.senderId!,
+                  transferId: fileDecision.transferId!,
+                  chunkIndex: fileDecision.chunkIndex!,
+                  totalChunks: fileDecision.totalChunks!,
+                  fileSha256: fileDecision.fileSha256!,
+                  status: 'chunk_received',
+                );
+                return;
+              case InboundFileChunkStatus.completed:
+                await onIncomingTransfer(fileDecision.record!, connGeneration);
+                await _sendSignedCloudFileChunkAck(
+                  ws: activeWs,
+                  gen: gen,
+                  connGeneration: connGeneration,
+                  originalSenderId: fileDecision.senderId!,
+                  transferId: fileDecision.transferId!,
+                  chunkIndex: fileDecision.chunkIndex!,
+                  totalChunks: fileDecision.totalChunks!,
+                  fileSha256: fileDecision.fileSha256!,
+                  status: 'received',
+                );
+                return;
+              case InboundFileChunkStatus.duplicate:
+                await _sendSignedCloudFileChunkAck(
+                  ws: activeWs,
+                  gen: gen,
+                  connGeneration: connGeneration,
+                  originalSenderId: fileDecision.senderId!,
+                  transferId: fileDecision.transferId!,
+                  chunkIndex: fileDecision.chunkIndex!,
+                  totalChunks: fileDecision.totalChunks!,
+                  fileSha256: fileDecision.fileSha256!,
+                  status: 'duplicate',
+                );
+                return;
+              case InboundFileChunkStatus.rejected:
+                return;
+            }
+          } finally {
+            onInboundActivityEnd?.call();
           }
         }
 

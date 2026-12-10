@@ -48,6 +48,7 @@ class MainActivity : FlutterActivity() {
         private const val REQ_EXPORT_FILE = 49202
         private const val REQ_POST_NOTIFICATIONS = 49203
         private const val REQ_PICK_TREE = 49204
+        private const val REQ_NOTIFICATION_PERMISSION = 49205
         private const val NOTIFICATION_CHANNEL_ID = "fota_transfer"
         const val EXTRA_QUICK_SEND_CLIPBOARD = "com.fota.fota_app.EXTRA_QUICK_SEND_CLIPBOARD"
         const val EXTRA_NOTIFICATION_ID = "com.fota.fota_app.EXTRA_NOTIFICATION_ID"
@@ -68,6 +69,7 @@ class MainActivity : FlutterActivity() {
     private var pendingQuickTileClipboard: Boolean = false
     private var pendingNotificationId: String? = null
     private var pendingAutoStartResult: MethodChannel.Result? = null
+    private var pendingNotificationPermissionResult: MethodChannel.Result? = null
     private var pendingPickResult: MethodChannel.Result? = null
     private var pendingPickTreeResult: MethodChannel.Result? = null
     private var pendingExportResult: MethodChannel.Result? = null
@@ -267,8 +269,11 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "clearNativeTempCache" -> {
+                    val protectedPaths = call.argument<List<*>>("protectedPaths")
+                        ?.filterIsInstance<String>()
+                        ?: emptyList()
                     intakeExecutor.execute {
-                        val freed = clearNativeTempCache()
+                        val freed = clearNativeTempCache(protectedPaths)
                         runOnUiThread {
                             result.success(freed)
                         }
@@ -410,6 +415,12 @@ class MainActivity : FlutterActivity() {
                     val requestPermission = call.argument<Boolean>("requestPermission") ?: false
                     handleConfigureAutoStart(enabled, requestPermission, result)
                 }
+                "hasNotificationPermission" -> {
+                    result.success(hasNotificationPermission())
+                }
+                "requestNotificationPermission" -> {
+                    handleRequestNotificationPermission(result)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -423,6 +434,36 @@ class MainActivity : FlutterActivity() {
             channel.invokeMethod("onShareIntakeRejected", rejection)
         }
         dispatchPendingQuickTileIfReady()
+    }
+
+    private fun hasNotificationPermission(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            return true
+        }
+        return checkSelfPermission(
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun handleRequestNotificationPermission(result: MethodChannel.Result) {
+        if (hasNotificationPermission()) {
+            result.success(true)
+            return
+        }
+        pendingNotificationPermissionResult?.let { prev ->
+            pendingNotificationPermissionResult = null
+            prev.success(false)
+        }
+        pendingNotificationPermissionResult = result
+        try {
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                REQ_NOTIFICATION_PERMISSION
+            )
+        } catch (_: Throwable) {
+            pendingNotificationPermissionResult = null
+            result.success(false)
+        }
     }
 
     private fun handleConfigureAutoStart(
@@ -495,6 +536,12 @@ class MainActivity : FlutterActivity() {
                 configureAndroidAutoStart(false)
                 callback?.success(false)
             }
+        } else if (requestCode == REQ_NOTIFICATION_PERMISSION) {
+            val callback = pendingNotificationPermissionResult
+            pendingNotificationPermissionResult = null
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            callback?.success(granted)
         }
     }
 
@@ -1188,9 +1235,16 @@ class MainActivity : FlutterActivity() {
         return total
     }
 
-    private fun clearNativeTempCache(): Long {
+    private fun clearNativeTempCache(protectedPaths: List<String> = emptyList()): Long {
         var freed = 0L
         val cutoffMs = System.currentTimeMillis() - TEMP_CACHE_MIN_AGE_MS
+        val protectedCanonicalPaths = HashSet<String>(protectedPaths.size)
+        for (raw in protectedPaths) {
+            if (raw.isBlank()) continue
+            runCatching { File(raw).canonicalFile.path }
+                .getOrNull()
+                ?.let { protectedCanonicalPaths.add(it) }
+        }
         for (subdir in TEMP_CACHE_SUBDIRS) {
             val dir = File(applicationContext.cacheDir, subdir)
             if (!dir.exists() || !dir.isDirectory) continue
@@ -1212,7 +1266,8 @@ class MainActivity : FlutterActivity() {
                 removeSelf = false,
                 depth = 0,
                 cutoffMs = cutoffMs,
-                preservePath = preservePath
+                preservePath = preservePath,
+                protectedPaths = protectedCanonicalPaths
             )
         }
         return freed
@@ -1241,7 +1296,8 @@ class MainActivity : FlutterActivity() {
         removeSelf: Boolean,
         depth: Int,
         cutoffMs: Long = Long.MAX_VALUE,
-        preservePath: String? = null
+        preservePath: String? = null,
+        protectedPaths: Set<String> = emptySet()
     ): Long {
         if (depth > 8) return 0L
         val basePrefix = baseRoot.path + File.separator
@@ -1251,6 +1307,7 @@ class MainActivity : FlutterActivity() {
             val canonical = runCatching { child.canonicalFile }.getOrNull() ?: continue
             if (!canonical.path.startsWith(basePrefix)) continue
             if (preservePath != null && canonical.path == preservePath) continue
+            if (protectedPaths.contains(canonical.path)) continue
             if (canonical.isDirectory) {
                 freed += clearDirContentsSafely(
                     baseRoot = baseRoot,
@@ -1258,7 +1315,8 @@ class MainActivity : FlutterActivity() {
                     removeSelf = true,
                     depth = depth + 1,
                     cutoffMs = cutoffMs,
-                    preservePath = preservePath
+                    preservePath = preservePath,
+                    protectedPaths = protectedPaths
                 )
             } else if (canonical.isFile) {
                 if (canonical.lastModified() > cutoffMs) continue

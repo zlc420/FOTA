@@ -212,6 +212,9 @@ class _PreferencesSectionState extends State<PreferencesSection> {
   bool _showManualTileSteps = false;
   bool _requestingTile = false;
   bool _autoStartDenied = false;
+  bool _notificationGranted = true;
+  bool _notificationDenied = false;
+  bool _requestingNotification = false;
   String _receiveDirLabel = '默认接收目录';
   int _tempCacheBytes = 0;
   bool _clearingCache = false;
@@ -221,6 +224,48 @@ class _PreferencesSectionState extends State<PreferencesSection> {
   void initState() {
     super.initState();
     unawaited(_refreshStorageInfo());
+    unawaited(_refreshNotificationPermission());
+  }
+
+  Future<void> _refreshNotificationPermission() async {
+    try {
+      final granted = await widget.router.hasNotificationPermission();
+      if (!mounted) return;
+      setState(() {
+        _notificationGranted = granted;
+        if (granted) {
+          _notificationDenied = false;
+        }
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _handleRequestNotificationPermission() async {
+    if (_requestingNotification) return;
+    setState(() => _requestingNotification = true);
+    try {
+      final granted = await widget.router.requestNotificationPermission();
+      if (!mounted) return;
+      setState(() {
+        _notificationGranted = granted;
+        _notificationDenied = !granted;
+      });
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              granted
+                  ? '已开启接收文件通知权限'
+                  : '通知权限未授予，请前往系统应用设置中允许 FOTA 发送通知',
+            ),
+          ),
+        );
+    } finally {
+      if (mounted) {
+        setState(() => _requestingNotification = false);
+      }
+    }
   }
 
   Future<void> _refreshStorageInfo() async {
@@ -525,6 +570,88 @@ class _PreferencesSectionState extends State<PreferencesSection> {
                             ),
                   ),
                   const Divider(height: 1, color: FotaPalette.borderSubtle),
+                  if (showAndroid) ...[
+                    Container(
+                      key: const ValueKey('settings_notification_perm_card'),
+                      margin: const EdgeInsets.only(top: 10, bottom: 4),
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: FotaPalette.surfaceMuted,
+                        borderRadius: BorderRadius.circular(12),
+                        border: Border.all(color: FotaPalette.borderSubtle),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              const Expanded(
+                                child: Text(
+                                  '接收文件通知提醒',
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                    color: FotaPalette.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              if (_notificationGranted)
+                                const FotaBadge(
+                                  label: '已开启',
+                                  foreground: FotaPalette.success,
+                                  background: FotaPalette.successSoft,
+                                )
+                              else
+                                FilledButton.tonal(
+                                  key: const ValueKey(
+                                    'settings_request_notification_btn',
+                                  ),
+                                  style: FilledButton.styleFrom(
+                                    visualDensity: VisualDensity.compact,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                    ),
+                                  ),
+                                  onPressed: _requestingNotification
+                                      ? null
+                                      : _handleRequestNotificationPermission,
+                                  child: _requestingNotification
+                                      ? const SizedBox(
+                                          width: 14,
+                                          height: 14,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                          ),
+                                        )
+                                      : const Text('开启通知权限'),
+                                ),
+                            ],
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            _notificationGranted
+                                ? '已授予通知权限，后台收到文字或文件时会在状态栏提醒（无需开启开机自启动）。'
+                                : '未授予通知权限，后台收到文件时无法在状态栏提醒。',
+                            style: const TextStyle(
+                              fontSize: 12,
+                              color: FotaPalette.textSecondary,
+                            ),
+                          ),
+                          if (_notificationDenied && !_notificationGranted) ...[
+                            const SizedBox(height: 6),
+                            const Text(
+                              '通知权限未授予，请前往系统应用设置中允许 FOTA 发送通知',
+                              key: ValueKey('settings_notification_denied_hint'),
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: Color(0xFFB91C1C),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ],
                   SwitchListTile(
                     key: const ValueKey('settings_auto_start_switch'),
                     contentPadding: EdgeInsets.zero,

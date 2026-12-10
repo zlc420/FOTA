@@ -44,12 +44,20 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _syncDraftProtectedPaths() {
+    widget.router.setDraftProtectedFilePaths(
+      _attachedFiles.map((f) => f.path),
+    );
+  }
+
   @override
   void didUpdateWidget(covariant HomePage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.router != widget.router) {
       oldWidget.router.removeListener(_onRouterChanged);
+      oldWidget.router.setDraftProtectedFilePaths(const <String>[]);
       widget.router.addListener(_onRouterChanged);
+      _syncDraftProtectedPaths();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _consumeSharedDraftsIfPresent();
       });
@@ -102,6 +110,7 @@ class _HomePageState extends State<HomePage> {
           ...fileDrafts,
         ]);
       });
+      _syncDraftProtectedPaths();
       final label = fileDrafts.length == 1
           ? '已载入文件「${fileDrafts.first.fileName}」，点击发送文件即可传送'
           : '已载入 ${fileDrafts.length} 个文件，点击发送文件即可传送';
@@ -114,6 +123,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     widget.router.removeListener(_onRouterChanged);
+    widget.router.setDraftProtectedFilePaths(const <String>[]);
     _textController.dispose();
     super.dispose();
   }
@@ -199,6 +209,7 @@ class _HomePageState extends State<HomePage> {
         picked,
       ]);
     });
+    _syncDraftProtectedPaths();
   }
 
   Future<void> _sendAttachedFiles({PeerDevice? target}) async {
@@ -209,6 +220,7 @@ class _HomePageState extends State<HomePage> {
         _fileDraftRevision++;
         _attachedFiles = const <SharedFileAttachment>[];
       });
+      _syncDraftProtectedPaths();
       await widget.router.quickDispatchFiles(attachments, waitForPeer: false);
       return;
     }
@@ -250,6 +262,7 @@ class _HomePageState extends State<HomePage> {
         ]);
       }
     });
+    _syncDraftProtectedPaths();
     final msg = attachments.length == 1
         ? lastResult.message
         : (remainingFailed.isEmpty
@@ -283,6 +296,7 @@ class _HomePageState extends State<HomePage> {
       _fileDraftRevision++;
       _attachedFiles = const <SharedFileAttachment>[];
     });
+    _syncDraftProtectedPaths();
     await widget.router.quickDispatchText(text, waitForPeer: false);
     await widget.router.quickDispatchFiles(files, waitForPeer: false);
   }
@@ -490,11 +504,14 @@ class _HomePageState extends State<HomePage> {
                         icon: const Icon(Icons.close_rounded, size: 18),
                         onPressed: _sending
                             ? null
-                            : () => setState(() {
+                            : () {
+                                setState(() {
                                   _fileDraftRevision++;
                                   _attachedFiles =
                                       const <SharedFileAttachment>[];
-                                }),
+                                });
+                                _syncDraftProtectedPaths();
+                              },
                       ),
                     ],
                   ),

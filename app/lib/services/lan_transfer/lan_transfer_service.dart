@@ -52,6 +52,8 @@ class LanTransferService {
     this.maxFileChunkAttempts = ProtocolConstants.lanFileChunkMaxAttempts,
     this.fileChunkRetryDelay = const Duration(milliseconds: 400),
     this.onInboundFileRejected,
+    this.onInboundActivityStart,
+    this.onInboundActivityEnd,
   });
 
   final PayloadCipher cipher;
@@ -75,6 +77,8 @@ class LanTransferService {
   /// Notified with the receiver-side rejection reason of an inbound file chunk
   /// so the receiving UI can show why a transfer failed.
   final void Function(String reason)? onInboundFileRejected;
+  final void Function()? onInboundActivityStart;
+  final void Function()? onInboundActivityEnd;
 
   HttpServer? _server;
   AppSettings? _settings;
@@ -321,96 +325,101 @@ class LanTransferService {
           await request.response.close();
           return;
         }
-        final genValid = isGenerationValid;
-        final rawBody = await _readBoundedBody(
-          request,
-          contentLength: request.contentLength,
-          maxBytes: maxBodyBytes,
-          timeout: fileChunkTimeout,
-        ).timeout(fileChunkTimeout);
+        onInboundActivityStart?.call();
+        try {
+          final genValid = isGenerationValid;
+          final rawBody = await _readBoundedBody(
+            request,
+            contentLength: request.contentLength,
+            maxBytes: maxBodyBytes,
+            timeout: fileChunkTimeout,
+          ).timeout(fileChunkTimeout);
 
-        final decoded = jsonDecode(rawBody);
-        if (decoded is! Map<String, dynamic>) {
-          request.response
-            ..statusCode = HttpStatus.badRequest
-            ..headers.contentType = ContentType.json
-            ..write(jsonEncode({'status': 'invalid_request'}));
-          await request.response.close();
-          return;
-        }
-
-        final decision = await coordinator.verifyAndAcceptChunk(
-          message: decoded,
-          settings: settings,
-          channel: TransportChannel.lan,
-          isGenerationCurrent: () =>
-              _settings != null &&
-              _settingsGeneration == connGen &&
-              (genValid == null || genValid(connGen)),
-        );
-
-        switch (decision.status) {
-          case InboundFileChunkStatus.chunkAccepted:
-            final ackBody = await _buildSignedFileChunkAck(
-              settings: settings,
-              senderId: decision.senderId!,
-              transferId: decision.transferId!,
-              chunkIndex: decision.chunkIndex!,
-              totalChunks: decision.totalChunks!,
-              fileSha256: decision.fileSha256!,
-              status: 'chunk_received',
-            );
+          final decoded = jsonDecode(rawBody);
+          if (decoded is! Map<String, dynamic>) {
             request.response
-              ..statusCode = HttpStatus.ok
+              ..statusCode = HttpStatus.badRequest
               ..headers.contentType = ContentType.json
-              ..write(jsonEncode(ackBody));
+              ..write(jsonEncode({'status': 'invalid_request'}));
             await request.response.close();
             return;
+          }
 
-          case InboundFileChunkStatus.completed:
-            await onIncomingTransfer(decision.record!, connGen);
-            final ackBody = await _buildSignedFileChunkAck(
-              settings: settings,
-              senderId: decision.senderId!,
-              transferId: decision.transferId!,
-              chunkIndex: decision.chunkIndex!,
-              totalChunks: decision.totalChunks!,
-              fileSha256: decision.fileSha256!,
-              status: 'received',
-            );
-            request.response
-              ..statusCode = HttpStatus.ok
-              ..headers.contentType = ContentType.json
-              ..write(jsonEncode(ackBody));
-            await request.response.close();
-            return;
+          final decision = await coordinator.verifyAndAcceptChunk(
+            message: decoded,
+            settings: settings,
+            channel: TransportChannel.lan,
+            isGenerationCurrent: () =>
+                _settings != null &&
+                _settingsGeneration == connGen &&
+                (genValid == null || genValid(connGen)),
+          );
 
-          case InboundFileChunkStatus.duplicate:
-            final ackBody = await _buildSignedFileChunkAck(
-              settings: settings,
-              senderId: decision.senderId!,
-              transferId: decision.transferId!,
-              chunkIndex: decision.chunkIndex!,
-              totalChunks: decision.totalChunks!,
-              fileSha256: decision.fileSha256!,
-              status: 'duplicate',
-            );
-            request.response
-              ..statusCode = HttpStatus.ok
-              ..headers.contentType = ContentType.json
-              ..write(jsonEncode(ackBody));
-            await request.response.close();
-            return;
+          switch (decision.status) {
+            case InboundFileChunkStatus.chunkAccepted:
+              final ackBody = await _buildSignedFileChunkAck(
+                settings: settings,
+                senderId: decision.senderId!,
+                transferId: decision.transferId!,
+                chunkIndex: decision.chunkIndex!,
+                totalChunks: decision.totalChunks!,
+                fileSha256: decision.fileSha256!,
+                status: 'chunk_received',
+              );
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentType = ContentType.json
+                ..write(jsonEncode(ackBody));
+              await request.response.close();
+              return;
 
-          case InboundFileChunkStatus.rejected:
-            final reason = decision.reason ?? 'rejected';
-            onInboundFileRejected?.call(reason);
-            request.response
-              ..statusCode = HttpStatus.forbidden
-              ..headers.contentType = ContentType.json
-              ..write(jsonEncode({'status': 'rejected', 'reason': reason}));
-            await request.response.close();
-            return;
+            case InboundFileChunkStatus.completed:
+              await onIncomingTransfer(decision.record!, connGen);
+              final ackBody = await _buildSignedFileChunkAck(
+                settings: settings,
+                senderId: decision.senderId!,
+                transferId: decision.transferId!,
+                chunkIndex: decision.chunkIndex!,
+                totalChunks: decision.totalChunks!,
+                fileSha256: decision.fileSha256!,
+                status: 'received',
+              );
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentType = ContentType.json
+                ..write(jsonEncode(ackBody));
+              await request.response.close();
+              return;
+
+            case InboundFileChunkStatus.duplicate:
+              final ackBody = await _buildSignedFileChunkAck(
+                settings: settings,
+                senderId: decision.senderId!,
+                transferId: decision.transferId!,
+                chunkIndex: decision.chunkIndex!,
+                totalChunks: decision.totalChunks!,
+                fileSha256: decision.fileSha256!,
+                status: 'duplicate',
+              );
+              request.response
+                ..statusCode = HttpStatus.ok
+                ..headers.contentType = ContentType.json
+                ..write(jsonEncode(ackBody));
+              await request.response.close();
+              return;
+
+            case InboundFileChunkStatus.rejected:
+              final reason = decision.reason ?? 'rejected';
+              onInboundFileRejected?.call(reason);
+              request.response
+                ..statusCode = HttpStatus.forbidden
+                ..headers.contentType = ContentType.json
+                ..write(jsonEncode({'status': 'rejected', 'reason': reason}));
+              await request.response.close();
+              return;
+          }
+        } finally {
+          onInboundActivityEnd?.call();
         }
       }
 

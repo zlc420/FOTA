@@ -411,7 +411,7 @@ class AccountService {
 
   /// Encrypts a [PairingInvite.encode] token for [toDeviceId] using
   /// X25519 + HKDF-SHA256 (`info="fota-account-invite-v1"`, `salt="$fromId|$toId"`)
-  /// + AES-256-GCM (`AAD="$fromId|$toId|$createdAtMs"`).
+  /// + AES-256-GCM (`AAD="$fromId|$toId|$fromAgreementKey|$toAgreementKey|$createdAtMs"`).
   Future<(String ciphertext, String nonce)> encryptInvite({
     required String agreementSeed,
     required String recipientAgreementKey,
@@ -424,6 +424,8 @@ class AccountService {
     final remotePubBytes =
         AppSettings.decodeBase64UrlUnpadded(recipientAgreementKey);
     final myKp = await _x25519.newKeyPairFromSeed(mySeed);
+    final myPub = await myKp.extractPublicKey();
+    final fromAgreementKey = base64UrlEncode(myPub.bytes).replaceAll('=', '');
     final shared = await _x25519.sharedSecretKey(
       keyPair: myKp,
       remotePublicKey: SimplePublicKey(remotePubBytes, type: KeyPairType.x25519),
@@ -434,7 +436,9 @@ class AccountService {
       info: utf8.encode('fota-account-invite-v1'),
     );
     final nonceBytes = List<int>.generate(12, (_) => _rng.nextInt(256));
-    final aad = utf8.encode('$fromDeviceId|$toDeviceId|$createdAtMs');
+    final aad = utf8.encode(
+      '$fromDeviceId|$toDeviceId|$fromAgreementKey|$recipientAgreementKey|$createdAtMs',
+    );
     final box = await _aesGcm.encrypt(
       utf8.encode(inviteToken),
       secretKey: key,
@@ -462,6 +466,8 @@ class AccountService {
     final remotePubBytes =
         AppSettings.decodeBase64UrlUnpadded(senderAgreementKey);
     final myKp = await _x25519.newKeyPairFromSeed(mySeed);
+    final myPub = await myKp.extractPublicKey();
+    final toAgreementKey = base64UrlEncode(myPub.bytes).replaceAll('=', '');
     final shared = await _x25519.sharedSecretKey(
       keyPair: myKp,
       remotePublicKey: SimplePublicKey(remotePubBytes, type: KeyPairType.x25519),
@@ -478,7 +484,9 @@ class AccountService {
     }
     final ctBytes = combined.sublist(0, combined.length - 16);
     final macBytes = combined.sublist(combined.length - 16);
-    final aad = utf8.encode('$fromDeviceId|$toDeviceId|$createdAtMs');
+    final aad = utf8.encode(
+      '$fromDeviceId|$toDeviceId|$senderAgreementKey|$toAgreementKey|$createdAtMs',
+    );
     final clear = await _aesGcm.decrypt(
       SecretBox(ctBytes, nonce: nonceBytes, mac: Mac(macBytes)),
       secretKey: key,
@@ -487,19 +495,37 @@ class AccountService {
     return utf8.decode(clear);
   }
 
-  /// Synchronous 6-digit visual safety code derived from
-  /// `SHA-256(lexicographically sorted pubA + pubB)` so both devices display
-  /// the identical code to guard against server device injection.
-  static String computeSafetyCode(String pubKeyA, String pubKeyB) {
-    final first = pubKeyA.compareTo(pubKeyB) <= 0 ? pubKeyA : pubKeyB;
-    final second = pubKeyA.compareTo(pubKeyB) <= 0 ? pubKeyB : pubKeyA;
-    final digest = _sha256Sync(utf8.encode('$first$second'));
-    final val = ((digest[0] << 24) |
-            (digest[1] << 16) |
-            (digest[2] << 8) |
-            digest[3]) &
-        0xFFFFFFFF;
-    return (val % 1000000).toString().padLeft(6, '0');
+  static const String safetyCodePlaceholder = '----- ----- ----- -----';
+
+  /// Synchronous 20-digit visual safety code (4 groups of 5 digits, ~66.4 bits
+  /// of entropy) derived from
+  /// `SHA-256(lexicographically sorted "$deviceId|$pub|$agree")` so both
+  /// devices display the identical code and authenticate deviceId, Ed25519
+  /// signing key, and X25519 agreement key against relay MITM key grinding.
+  static String computeSafetyCode({
+    required String deviceIdA,
+    required String pubKeyA,
+    required String agreementKeyA,
+    required String deviceIdB,
+    required String pubKeyB,
+    required String agreementKeyB,
+  }) {
+    final idA = '$deviceIdA|$pubKeyA|$agreementKeyA';
+    final idB = '$deviceIdB|$pubKeyB|$agreementKeyB';
+    final first = idA.compareTo(idB) <= 0 ? idA : idB;
+    final second = idA.compareTo(idB) <= 0 ? idB : idA;
+    final digest = _sha256Sync(utf8.encode('$first\n$second'));
+    var value = BigInt.zero;
+    for (final b in digest) {
+      value = (value << 8) | BigInt.from(b);
+    }
+    final digits = (value % BigInt.parse('100000000000000000000'))
+        .toString()
+        .padLeft(20, '0');
+    return '${digits.substring(0, 5)} '
+        '${digits.substring(5, 10)} '
+        '${digits.substring(10, 15)} '
+        '${digits.substring(15, 20)}';
   }
 
   static Uint8List _sha256Sync(List<int> input) {

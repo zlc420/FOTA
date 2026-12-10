@@ -82,8 +82,26 @@ class _TestTransferRouter extends TransferRouter {
   @override
   Future<int> getTempCacheBytes() async => fakeCacheBytes;
 
+  Future<int> Function()? onSyncAccountInvites;
+  int syncAccountInvitesCalls = 0;
+
   @override
-  Future<int> clearTempCache() async {
+  Future<int> syncAccountInvites() async {
+    syncAccountInvitesCalls++;
+    if (onSyncAccountInvites != null) {
+      final count = await onSyncAccountInvites!();
+      if (count > 0) {
+        notifyListeners();
+      }
+      return count;
+    }
+    return 0;
+  }
+
+  @override
+  Future<int> clearTempCache({
+    Iterable<String> protectedPaths = const <String>[],
+  }) async {
     clearTempCacheCalls++;
     final freed = fakeCacheBytes;
     fakeCacheBytes = 0;
@@ -721,7 +739,7 @@ void main() {
           fromDeviceName: 'Unknown-Tablet',
           platform: DevicePlatform.android,
           publicKey: invPub1,
-          safetyCode: '112233',
+          safetyCode: '11223 34455 66778 89900',
           inviteToken: 'fota2:dummy1',
           createdAtMs: DateTime.now().millisecondsSinceEpoch,
           willReplaceCurrentGroup: true,
@@ -731,7 +749,7 @@ void main() {
           fromDeviceName: 'Work-Desktop',
           platform: DevicePlatform.windows,
           publicKey: invPub2,
-          safetyCode: '654321',
+          safetyCode: '65432 10987 65432 10987',
           inviteToken: 'fota2:dummy2',
           createdAtMs: DateTime.now().millisecondsSinceEpoch,
           willReplaceCurrentGroup: true,
@@ -757,9 +775,9 @@ void main() {
       expect(find.byKey(const ValueKey('account_pending_invites_section')), findsOneWidget);
       expect(find.text('待确认的配对邀请'), findsOneWidget);
       expect(find.text('Unknown-Tablet'), findsOneWidget);
-      expect(find.text('安全码 112233'), findsOneWidget);
+      expect(find.text('安全码 11223 34455 66778 89900'), findsOneWidget);
       expect(find.text('Work-Desktop'), findsOneWidget);
-      expect(find.text('安全码 654321'), findsOneWidget);
+      expect(find.text('安全码 65432 10987 65432 10987'), findsOneWidget);
 
       // Reject first invite
       await tester.tap(find.byKey(const ValueKey('account_reject_invite_inv-reject-01')));
@@ -867,6 +885,123 @@ void main() {
         authenticatedOuterSenderId: senderId,
       );
       expect(second.status, equals(InboundStatus.duplicate));
+    });
+
+    testWidgets('C3: AccountLoginTab refresh pulls new pending account invites while foregrounded', (tester) async {
+      final base = await _makePairedSettings(
+        relayUrl: 'wss://relay.example.com/ws',
+      );
+      final settings = base.copyWith(
+        accountEmail: 'user@example.com',
+        accountToken: 'tok-c3',
+      );
+      final cipher = AesGcmPayloadCipher();
+      final invPub = await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+
+      final router = _TestTransferRouter(
+        settingsStore: InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(nativeDeviceName: 'Test-Phone'),
+      );
+      var allowNewInvite = false;
+      router.onSyncAccountInvites = () async {
+        if (allowNewInvite && router.seededPendingInvites.isEmpty) {
+          router.seededPendingInvites = [
+            PendingAccountInvite(
+              fromDeviceId: 'inv-live-01',
+              fromDeviceName: 'Studio-Mac',
+              platform: DevicePlatform.macos,
+              publicKey: invPub,
+              safetyCode: '98765 43210 98765 43210',
+              inviteToken: 'fota2:live',
+              createdAtMs: DateTime.now().millisecondsSinceEpoch,
+              willReplaceCurrentGroup: true,
+            ),
+          ];
+          return 1;
+        }
+        return 0;
+      };
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: false);
+
+      await tester.pumpWidget(
+        FotaApp(
+          router: router,
+          showDesktopOptionsOverride: false,
+          showAndroidOptionsOverride: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('配对码'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('pairing_tab_account')));
+      await tester.pumpAndSettle();
+
+      // Initial load synced with 0 invites.
+      expect(find.byKey(const ValueKey('account_pending_invites_section')), findsNothing);
+
+      // New invite arrives while both devices stay foregrounded; tapping refresh pulls and displays it.
+      final callsBeforeRefresh = router.syncAccountInvitesCalls;
+      allowNewInvite = true;
+      await tester.tap(find.byKey(const ValueKey('account_refresh_devices_btn')));
+      await tester.pumpAndSettle();
+      expect(router.syncAccountInvitesCalls, greaterThan(callsBeforeRefresh));
+      expect(find.byKey(const ValueKey('account_pending_invites_section')), findsOneWidget);
+      expect(find.text('Studio-Mac'), findsOneWidget);
+      expect(find.text('安全码 98765 43210 98765 43210'), findsOneWidget);
+    });
+
+    testWidgets('C4: SettingsPage exposes independent Android notification permission button without autoStartOnBoot and handles denial/grant', (tester) async {
+      final settings = await _makePairedSettings();
+      final bridge = NoopPlatformBridge(nativeDeviceName: 'Test-Phone')
+        ..notificationPermissionGranted = false
+        ..nextNotificationPermissionRequestResult = false;
+
+      final router = _TestTransferRouter(
+        settingsStore: InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+      );
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: false);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: SettingsPage(
+              router: router,
+              showDesktopOptionsOverride: false,
+              showAndroidOptionsOverride: true,
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.scrollUntilVisible(
+        find.byKey(const ValueKey('settings_request_notification_btn')),
+        200,
+      );
+      expect(router.settings.autoStartOnBoot, isFalse);
+      expect(find.byKey(const ValueKey('settings_request_notification_btn')), findsOneWidget);
+
+      // First tap: denied -> shows hint and does not touch autoStartOnBoot.
+      await tester.tap(find.byKey(const ValueKey('settings_request_notification_btn')));
+      await tester.pumpAndSettle();
+      expect(bridge.requestNotificationPermissionCallCount, 1);
+      expect(find.byKey(const ValueKey('settings_notification_denied_hint')), findsOneWidget);
+      expect(router.settings.autoStartOnBoot, isFalse);
+
+      // Second tap: granted -> button replaced with 已开启 badge.
+      bridge.nextNotificationPermissionRequestResult = true;
+      await tester.tap(find.byKey(const ValueKey('settings_request_notification_btn')));
+      await tester.pumpAndSettle();
+      expect(bridge.requestNotificationPermissionCallCount, 2);
+      expect(find.byKey(const ValueKey('settings_request_notification_btn')), findsNothing);
+      expect(find.text('已开启'), findsOneWidget);
+      expect(router.settings.autoStartOnBoot, isFalse);
     });
   });
 }

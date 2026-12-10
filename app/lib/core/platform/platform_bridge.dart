@@ -59,6 +59,8 @@ abstract class PlatformBridge {
   Stream<void> get clipboardCheckStream;
 
   // v0.4 presence & smart transfer notifications
+  Future<bool> hasNotificationPermission();
+  Future<bool> requestNotificationPermission();
   Future<bool> isUserScreenIdle();
   Future<bool> isMainWindowVisible();
   Future<bool> showTransferNotification({
@@ -80,7 +82,9 @@ abstract class PlatformBridge {
     required String treeUri,
   });
   Future<int> getNativeTempCacheBytes();
-  Future<int> clearNativeTempCache();
+  Future<int> clearNativeTempCache({
+    List<String> protectedPaths = const <String>[],
+  });
 
   // v0.4 file clipboard read/write
   Future<bool> writeFileToClipboard({
@@ -740,6 +744,32 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<bool> hasNotificationPermission() async {
+    if (_disposed) return false;
+    if (!_isAndroid) return true;
+    try {
+      final granted =
+          await _channel.invokeMethod<bool>('hasNotificationPermission');
+      return granted ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> requestNotificationPermission() async {
+    if (_disposed) return false;
+    if (!_isAndroid) return true;
+    try {
+      final granted =
+          await _channel.invokeMethod<bool>('requestNotificationPermission');
+      return granted ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
   Future<bool> isUserScreenIdle() async {
     if ((!_isAndroid && !_isWindows) || _disposed) return false;
     try {
@@ -894,10 +924,15 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<int> clearNativeTempCache() async {
+  Future<int> clearNativeTempCache({
+    List<String> protectedPaths = const <String>[],
+  }) async {
     if ((!_isAndroid && !_isWindows) || _disposed) return 0;
     try {
-      final freed = await _channel.invokeMethod<num>('clearNativeTempCache');
+      final freed = await _channel.invokeMethod<num>(
+        'clearNativeTempCache',
+        <String, dynamic>{'protectedPaths': protectedPaths},
+      );
       if (freed == null || freed < 0) return 0;
       return freed.toInt();
     } catch (_) {
@@ -1025,6 +1060,9 @@ class NoopPlatformBridge implements PlatformBridge {
   PickFileKind? lastPickFileKind;
 
   // v0.4 test hooks
+  bool notificationPermissionGranted = true;
+  bool nextNotificationPermissionRequestResult = true;
+  int requestNotificationPermissionCallCount = 0;
   bool nextUserScreenIdle = false;
   bool nextMainWindowVisible = true;
   bool nextShowTransferNotificationResult = true;
@@ -1040,6 +1078,7 @@ class NoopPlatformBridge implements PlatformBridge {
   String? lastMirroredTreeUri;
   int nativeTempCacheBytes = 0;
   int clearNativeTempCacheCallCount = 0;
+  List<String> lastClearedProtectedPaths = const <String>[];
   bool nextWriteFileToClipboardResult = true;
   int writeFileToClipboardCallCount = 0;
   String? lastWrittenClipboardFilePath;
@@ -1316,6 +1355,17 @@ class NoopPlatformBridge implements PlatformBridge {
   Stream<void> get clipboardCheckStream => _clipboardCheckController.stream;
 
   @override
+  Future<bool> hasNotificationPermission() async =>
+      notificationPermissionGranted;
+
+  @override
+  Future<bool> requestNotificationPermission() async {
+    requestNotificationPermissionCallCount++;
+    notificationPermissionGranted = nextNotificationPermissionRequestResult;
+    return notificationPermissionGranted;
+  }
+
+  @override
   Future<bool> isUserScreenIdle() async => nextUserScreenIdle;
 
   @override
@@ -1389,8 +1439,11 @@ class NoopPlatformBridge implements PlatformBridge {
   Future<int> getNativeTempCacheBytes() async => nativeTempCacheBytes;
 
   @override
-  Future<int> clearNativeTempCache() async {
+  Future<int> clearNativeTempCache({
+    List<String> protectedPaths = const <String>[],
+  }) async {
     clearNativeTempCacheCallCount++;
+    lastClearedProtectedPaths = List<String>.unmodifiable(protectedPaths);
     final freed = nativeTempCacheBytes;
     nativeTempCacheBytes = 0;
     return freed;

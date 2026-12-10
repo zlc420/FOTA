@@ -213,8 +213,11 @@ void main() {
       final pending = routerB.pendingAccountInvites.first;
       expect(pending.fromDeviceId, 'device-a-0001');
       expect(pending.fromDeviceName, 'Laptop A');
-      expect(pending.safetyCode.length, 6);
-      expect(pending.safetyCode, isNot('------'));
+      expect(
+        RegExp(r'^\d{5} \d{5} \d{5} \d{5}$').hasMatch(pending.safetyCode),
+        isTrue,
+      );
+      expect(pending.safetyCode, isNot(AccountService.safetyCodePlaceholder));
       expect(pending.willReplaceCurrentGroup, isTrue);
 
       // 3) Reject clears queue without modifying settings.
@@ -450,7 +453,7 @@ void main() {
         cipher: cipher,
         platformBridge: NoopPlatformBridge(defaultReceiveDirectory: tempDir.path),
         suspendCloudInBackground: true,
-        inboundFileSessionTtl: const Duration(milliseconds: 120),
+        inboundFileSessionTtl: const Duration(milliseconds: 400),
         autoStart: false,
       );
       addTearDown(router.dispose);
@@ -523,7 +526,7 @@ void main() {
       expect(router.isLowPowerIdle, isFalse);
 
       // After TTL elapses, one-shot timer evicts ghost session and enters low power.
-      await Future<void>.delayed(const Duration(milliseconds: 220));
+      await Future<void>.delayed(const Duration(milliseconds: 550));
       expect(router.debugInboundFileCoordinator.activeSessionCount, 0);
       expect(router.isLowPowerIdle, isTrue);
     });
@@ -634,6 +637,319 @@ void main() {
       router.requestClipboardSync();
       await Future<void>.delayed(const Duration(milliseconds: 30));
       expect(clipboardReadCalls, 0);
+    });
+
+    test('C1: safety code (>=64-bit 4x5 digits) and invite AAD authenticate deviceId, Ed25519 pubKey, and X25519 agreementKey against relay MITM', () async {
+      final cipher = AesGcmPayloadCipher();
+      final accountService = _FakeAccountService();
+
+      final pubA = await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      final pubB = await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      final pubMitm = await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+      final agreeSeedA = AppSettings.generateAgreementSeed();
+      final agreePubA = await accountService.deriveAgreementPublicKey(agreeSeedA);
+      final agreeSeedB = AppSettings.generateAgreementSeed();
+      final agreePubB = await accountService.deriveAgreementPublicKey(agreeSeedB);
+      final mitmSeed = AppSettings.generateAgreementSeed();
+      final mitmAgreePub = await accountService.deriveAgreementPublicKey(mitmSeed);
+
+      final codeAB = AccountService.computeSafetyCode(
+        deviceIdA: 'dev-a',
+        pubKeyA: pubA,
+        agreementKeyA: agreePubA,
+        deviceIdB: 'dev-b',
+        pubKeyB: pubB,
+        agreementKeyB: agreePubB,
+      );
+      final codeBA = AccountService.computeSafetyCode(
+        deviceIdA: 'dev-b',
+        pubKeyA: pubB,
+        agreementKeyA: agreePubB,
+        deviceIdB: 'dev-a',
+        pubKeyB: pubA,
+        agreementKeyB: agreePubA,
+      );
+      expect(codeAB, equals(codeBA));
+      expect(RegExp(r'^\d{5} \d{5} \d{5} \d{5}$').hasMatch(codeAB), isTrue);
+
+      // Substituting X25519 agreementKey while keeping Ed25519 publicKey identical must change safety code.
+      final codeWithMitmAgree = AccountService.computeSafetyCode(
+        deviceIdA: 'dev-a',
+        pubKeyA: pubA,
+        agreementKeyA: agreePubA,
+        deviceIdB: 'dev-b',
+        pubKeyB: pubB,
+        agreementKeyB: mitmAgreePub,
+      );
+      expect(codeWithMitmAgree, isNot(equals(codeAB)));
+
+      // Substituting Ed25519 publicKey must also change safety code.
+      final codeWithMitmPub = AccountService.computeSafetyCode(
+        deviceIdA: 'dev-a',
+        pubKeyA: pubA,
+        agreementKeyA: agreePubA,
+        deviceIdB: 'dev-b',
+        pubKeyB: pubMitm,
+        agreementKeyB: agreePubB,
+      );
+      expect(codeWithMitmPub, isNot(equals(codeAB)));
+
+      // Substituting deviceId must also change safety code.
+      final codeWithDiffId = AccountService.computeSafetyCode(
+        deviceIdA: 'dev-a',
+        pubKeyA: pubA,
+        agreementKeyA: agreePubA,
+        deviceIdB: 'dev-b-evil',
+        pubKeyB: pubB,
+        agreementKeyB: agreePubB,
+      );
+      expect(codeWithDiffId, isNot(equals(codeAB)));
+
+      // Invite encrypted to agreePubB must fail decryption if senderAgreementKey is substituted.
+      final nowMs = DateTime.utc(2026, 12, 10, 12, 0, 0).millisecondsSinceEpoch;
+      final (ct, nonce) = await accountService.encryptInvite(
+        agreementSeed: agreeSeedA,
+        recipientAgreementKey: agreePubB,
+        fromDeviceId: 'dev-a',
+        toDeviceId: 'dev-b',
+        inviteToken: 'fota2:test-token',
+        createdAtMs: nowMs,
+      );
+      final ok = await accountService.decryptInvite(
+        agreementSeed: agreeSeedB,
+        senderAgreementKey: agreePubA,
+        fromDeviceId: 'dev-a',
+        toDeviceId: 'dev-b',
+        ciphertext: ct,
+        nonce: nonce,
+        createdAtMs: nowMs,
+      );
+      expect(ok, 'fota2:test-token');
+
+      await expectLater(
+        accountService.decryptInvite(
+          agreementSeed: agreeSeedB,
+          senderAgreementKey: mitmAgreePub,
+          fromDeviceId: 'dev-a',
+          toDeviceId: 'dev-b',
+          ciphertext: ct,
+          nonce: nonce,
+          createdAtMs: nowMs,
+        ),
+        throwsA(anything),
+      );
+    });
+
+    test('C2: Android background Cloud inbound file transfer stays active through publication and final ACK before low-power idle', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_c2_test_');
+      addTearDown(() async {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+
+      final cipher = AesGcmPayloadCipher();
+      final roomId = AppSettings.generateRoomId();
+      final pairKey = AppSettings.generatePairKey();
+      final seedA = AppSettings.generateSigningSeed();
+      final pubA = await cipher.derivePublicKey(seedA);
+      final seedB = AppSettings.generateSigningSeed();
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async => server.close(force: true));
+
+      WebSocket? serverWs;
+      final authed = Completer<void>();
+      final chunk0Acked = Completer<Map<String, dynamic>>();
+      final finalAcked = Completer<Map<String, dynamic>>();
+
+      server.listen((req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        serverWs = ws;
+        ws.listen((raw) {
+          final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+          final type = frame['type'] as String?;
+          if (type == 'auth') {
+            ws.add(jsonEncode({'type': 'peers', 'peers': <dynamic>[]}));
+            if (!authed.isCompleted) authed.complete();
+          } else if (type == 'relay') {
+            final payload = frame['payload'] as Map<String, dynamic>;
+            if (payload['frameKind'] == 'file_ack') {
+              if (payload['status'] == 'chunk_received' && !chunk0Acked.isCompleted) {
+                chunk0Acked.complete(payload);
+              } else if (payload['status'] == 'received' && !finalAcked.isCompleted) {
+                finalAcked.complete(payload);
+              }
+            }
+          }
+        });
+      });
+
+      final settingsB = AppSettings(
+        deviceId: 'device-b-c2',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: seedB,
+        deviceName: 'Phone B',
+        roomId: roomId,
+        pairKey: pairKey,
+        relayUrl: 'ws://127.0.0.1:${server.port}/ws',
+        routePreference: TransferRoutePreference.cloudOnly,
+        trustedPeers: {
+          'device-a-c2': TrustedPeer(
+            deviceId: 'device-a-c2',
+            publicKey: pubA,
+            displayName: 'Laptop A',
+          ),
+        },
+      );
+
+      final routerB = TransferRouter(
+        initialSettings: settingsB,
+        settingsStore: _InMemorySettingsStore(settingsB),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: NoopPlatformBridge(defaultReceiveDirectory: tempDir.path),
+        suspendCloudInBackground: true,
+        autoStart: false,
+      );
+      addTearDown(routerB.dispose);
+
+      await routerB.initialize(startNetwork: true);
+      await authed.future.timeout(const Duration(seconds: 5));
+
+      final chunk0Bytes = Uint8List(ProtocolConstants.fileChunkSizeBytes);
+      final chunk1Bytes = Uint8List.fromList(utf8.encode('final-chunk-payload'));
+      final fullBytes = Uint8List(chunk0Bytes.length + chunk1Bytes.length)
+        ..setRange(0, chunk0Bytes.length, chunk0Bytes)
+        ..setRange(chunk0Bytes.length, chunk0Bytes.length + chunk1Bytes.length, chunk1Bytes);
+      final fullSha = await cipher.computeStreamSha256(
+        Stream<List<int>>.value(fullBytes),
+      );
+      final sentAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+
+      Future<String> buildChunkFrame(int index, Uint8List bytes) async {
+        final meta = FileChunkAuthMetadata(
+          protocolVersion: ProtocolConstants.protocolVersion,
+          roomId: roomId,
+          senderId: 'device-a-c2',
+          recipientId: 'device-b-c2',
+          transferId: 'cloud-bg-file-001',
+          fileName: 'bg_report.bin',
+          mimeType: 'application/octet-stream',
+          totalBytes: fullBytes.length,
+          totalChunks: 2,
+          fileSha256: fullSha,
+          chunkIndex: index,
+          chunkPlainBytes: bytes.length,
+          sentAtMs: sentAtMs,
+        );
+        final env = await cipher.encryptFileChunk(
+          clearBytes: bytes,
+          pairKey: pairKey,
+          metadata: meta,
+        );
+        final sig = await cipher.signFileChunk(
+          signingSeed: seedA,
+          metadata: meta,
+          envelope: env,
+        );
+        return jsonEncode({
+          'type': 'relay',
+          'fromDeviceId': 'device-a-c2',
+          'payload': {
+            'frameKind': 'file_chunk',
+            'protocolVersion': ProtocolConstants.protocolVersion,
+            'roomId': roomId,
+            'id': 'cloud-bg-file-001',
+            'senderId': 'device-a-c2',
+            'recipientId': 'device-b-c2',
+            'kind': 'file',
+            'fileName': 'bg_report.bin',
+            'mimeType': 'application/octet-stream',
+            'totalBytes': fullBytes.length,
+            'totalChunks': 2,
+            'fileSha256': fullSha,
+            'chunkIndex': index,
+            'chunkPlainBytes': bytes.length,
+            'sentAtMs': sentAtMs,
+            'encrypted': true,
+            'envelope': env.toJson(),
+            'senderSignature': sig,
+          },
+        });
+      }
+
+      // Send chunk 0 and wait for chunk_received ACK.
+      serverWs!.add(await buildChunkFrame(0, chunk0Bytes));
+      await chunk0Acked.future.timeout(const Duration(seconds: 5));
+      expect(routerB.debugInboundFileCoordinator.activeSessionCount, 1);
+
+      // Pause Android app mid-transfer: must NOT enter low-power idle while transfer is active.
+      await routerB.handleAppPaused();
+      expect(routerB.isLowPowerIdle, isFalse);
+
+      // Send final chunk 1: Cloud must remain connected until publish AND final ACK complete!
+      serverWs!.add(await buildChunkFrame(1, chunk1Bytes));
+      final ack = await finalAcked.future.timeout(const Duration(seconds: 5));
+      expect(ack['status'], 'received');
+      expect(ack['id'], 'cloud-bg-file-001');
+
+      // Published file exists on disk.
+      final published = File('${tempDir.path}${Platform.pathSeparator}bg_report.bin');
+      expect(await published.exists(), isTrue);
+      expect(await published.length(), fullBytes.length);
+
+      // Allow post-ACK _enterLowPower microtasks to settle, then verify low-power idle.
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(routerB.debugInboundFileCoordinator.activeSessionCount, 0);
+      expect(routerB.isLowPowerIdle, isTrue);
+    });
+
+    test('C4 & C5: independent notification permission API and protectedPaths propagation in clearTempCache', () async {
+      final bridge = NoopPlatformBridge()
+        ..notificationPermissionGranted = false
+        ..nextNotificationPermissionRequestResult = true
+        ..nativeTempCacheBytes = 8192;
+
+      final settings = AppSettings(
+        deviceId: 'device-c4-c5',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'Phone',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: '',
+        autoStartOnBoot: false,
+      );
+
+      final router = TransferRouter(
+        initialSettings: settings,
+        settingsStore: _InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+
+      // C4: independent notification permission does not modify autoStartOnBoot.
+      expect(await router.hasNotificationPermission(), isFalse);
+      expect(await router.requestNotificationPermission(), isTrue);
+      expect(bridge.requestNotificationPermissionCallCount, 1);
+      expect(await router.hasNotificationPermission(), isTrue);
+      expect(router.settings.autoStartOnBoot, isFalse);
+
+      // C5: clearTempCache merges UI draft paths + explicit protectedPaths + pending shared drafts.
+      router.setDraftProtectedFilePaths([
+        '/data/cache/picked_intake/old_draft.pdf',
+      ]);
+      await router.clearTempCache(
+        protectedPaths: ['/data/cache/shared_intake/extra_draft.jpg'],
+      );
+      expect(
+        bridge.lastClearedProtectedPaths,
+        containsAll([
+          '/data/cache/picked_intake/old_draft.pdf',
+          '/data/cache/shared_intake/extra_draft.jpg',
+        ]),
+      );
     });
   });
 }

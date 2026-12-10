@@ -248,6 +248,8 @@ class TransferRouter extends ChangeNotifier {
       onCommitHostPairing: _handleHostPairingCommit,
       onIncomingTransfer: _handleIncomingTransfer,
       onInboundFileRejected: _handleInboundFileRejected,
+      onInboundActivityStart: beginInboundActivity,
+      onInboundActivityEnd: endInboundActivity,
       requestTimeout: lanRequestTimeout,
       fileChunkTimeout: lanFileChunkTimeout,
       isGenerationValid: (capturedGen) =>
@@ -263,6 +265,8 @@ class TransferRouter extends ChangeNotifier {
       onPeersUpdated: _handleCloudPeersUpdated,
       onIncomingTransfer: _handleIncomingTransfer,
       onStatusChanged: _handleCloudStatusChanged,
+      onInboundActivityStart: beginInboundActivity,
+      onInboundActivityEnd: endInboundActivity,
       ackTimeout: cloudAckTimeout,
       fileChunkAckTimeout: cloudFileChunkAckTimeout,
       maxSendAttempts: cloudMaxSendAttempts,
@@ -358,6 +362,8 @@ class TransferRouter extends ChangeNotifier {
   int _powerTransitionGen = 0;
   Timer? _pausedSessionEvictTimer;
   String _cachedLocalPublicKey = '';
+  String _cachedLocalAgreementKey = '';
+  Set<String> _draftProtectedFilePaths = const <String>{};
   final Map<String, _PendingAccountInviteEntry> _pendingAccountInvites =
       <String, _PendingAccountInviteEntry>{};
   StreamSubscription<String>? _notificationTapSub;
@@ -1326,10 +1332,34 @@ class TransferRouter extends ChangeNotifier {
     return nativeBytes + stagingBytes;
   }
 
+  /// Tracks UI-held draft attachment file paths (e.g. HomePage `_attachedFiles`)
+  /// so [clearTempCache] never deletes files currently attached by the user.
+  void setDraftProtectedFilePaths(Iterable<String> paths) {
+    _draftProtectedFilePaths = paths
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .toSet();
+  }
+
   /// Clears FOTA-owned temporary caches and idle `.staging/` artifacts,
-  /// returning total bytes freed.
-  Future<int> clearTempCache() async {
-    final nativeFreed = await _platformBridge.clearNativeTempCache();
+  /// returning total bytes freed while protecting any referenced draft or
+  /// pending-selection source files.
+  Future<int> clearTempCache({
+    Iterable<String> protectedPaths = const <String>[],
+  }) async {
+    final merged = <String>{
+      for (final p in protectedPaths)
+        if (p.trim().isNotEmpty) p.trim(),
+      ..._draftProtectedFilePaths,
+      for (final f in _pendingSharedFileDrafts)
+        if (f.path.trim().isNotEmpty) f.path.trim(),
+      for (final sel in _pendingTargetSelections)
+        for (final f in sel.files)
+          if (f.path.trim().isNotEmpty) f.path.trim(),
+    };
+    final nativeFreed = await _platformBridge.clearNativeTempCache(
+      protectedPaths: merged.toList(growable: false),
+    );
     final stagingFreed = await _inboundFileCoordinator.purgeIdleStaging();
     return nativeFreed + stagingFreed;
   }
@@ -1499,6 +1529,14 @@ class TransferRouter extends ChangeNotifier {
       _cachedLocalPublicKey =
           await _cipher.derivePublicKey(_settings.deviceSigningSeed);
     } catch (_) {}
+    try {
+      if (AppSettings.isValidSecret256(_settings.accountAgreementSeed)) {
+        _cachedLocalAgreementKey = await _accountService
+            .deriveAgreementPublicKey(_settings.accountAgreementSeed);
+      } else {
+        _cachedLocalAgreementKey = '';
+      }
+    } catch (_) {}
   }
 
   Future<void> requestAccountCode(String email) {
@@ -1521,6 +1559,7 @@ class TransferRouter extends ChangeNotifier {
     _cachedLocalPublicKey = pubKey;
     final agreementKey =
         await _accountService.deriveAgreementPublicKey(agreementSeed);
+    _cachedLocalAgreementKey = agreementKey;
 
     final result = await _accountService.verify(
       relayUrl: _settings.relayUrl,
@@ -1551,7 +1590,7 @@ class TransferRouter extends ChangeNotifier {
     if (!isAccountLoggedIn) {
       return const <AccountDevice>[];
     }
-    if (_cachedLocalPublicKey.isEmpty) {
+    if (_cachedLocalPublicKey.isEmpty || _cachedLocalAgreementKey.isEmpty) {
       await _refreshCachedLocalPublicKey();
     }
     return _accountService.listDevices(
@@ -1654,7 +1693,7 @@ class TransferRouter extends ChangeNotifier {
       );
       if (invites.isEmpty || _disposed) return 0;
 
-      if (_cachedLocalPublicKey.isEmpty) {
+      if (_cachedLocalPublicKey.isEmpty || _cachedLocalAgreementKey.isEmpty) {
         await _refreshCachedLocalPublicKey();
       }
       final devices = await _accountService.listDevices(
@@ -1757,10 +1796,19 @@ class TransferRouter extends ChangeNotifier {
   }
 
   String accountSafetyCode(AccountDevice d) {
-    if (_cachedLocalPublicKey.isEmpty) {
-      return '------';
+    if (_cachedLocalPublicKey.isEmpty ||
+        _cachedLocalAgreementKey.isEmpty ||
+        d.agreementKey.isEmpty) {
+      return AccountService.safetyCodePlaceholder;
     }
-    return AccountService.computeSafetyCode(_cachedLocalPublicKey, d.publicKey);
+    return AccountService.computeSafetyCode(
+      deviceIdA: _settings.deviceId,
+      pubKeyA: _cachedLocalPublicKey,
+      agreementKeyA: _cachedLocalAgreementKey,
+      deviceIdB: d.deviceId,
+      pubKeyB: d.publicKey,
+      agreementKeyB: d.agreementKey,
+    );
   }
 
   /// Refreshes the directory-backed list of received files on disk so files in
@@ -2005,6 +2053,20 @@ class TransferRouter extends ChangeNotifier {
     } else if (remaining > 0) {
       _schedulePausedSessionEvictIfNeeded();
     }
+  }
+
+  Future<bool> hasNotificationPermission() =>
+      _platformBridge.hasNotificationPermission();
+
+  Future<bool> requestNotificationPermission() =>
+      _platformBridge.requestNotificationPermission();
+
+  void beginInboundActivity() {
+    _beginInFlightTransfer();
+  }
+
+  void endInboundActivity() {
+    _endInFlightTransfer();
   }
 
   void _beginInFlightTransfer() {
