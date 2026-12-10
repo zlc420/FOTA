@@ -317,6 +317,7 @@ class _InboundFileSession {
     required this.partitionKey,
     required this.senderId,
     required this.transferId,
+    required this.receiveRoot,
     required this.sanitizedFileName,
     required this.wireFileName,
     required this.mimeType,
@@ -330,6 +331,7 @@ class _InboundFileSession {
   final String partitionKey;
   final String senderId;
   final String transferId;
+  final String receiveRoot;
   final String sanitizedFileName;
   final String wireFileName;
   final String mimeType;
@@ -399,6 +401,7 @@ class InboundFileCoordinator {
     Duration dedupRetention = ProtocolConstants.dedupRetentionWindow,
     this.sessionTtl = ProtocolConstants.inboundFileSessionTtl,
     this.maxConcurrentSessions = ProtocolConstants.maxConcurrentInboundFiles,
+    this.onActiveSessionsChanged,
   })  : assert(dedupRetention > freshnessWindow),
         _clock = clock ?? DateTime.now,
         _freshnessWindow = freshnessWindow,
@@ -412,12 +415,17 @@ class InboundFileCoordinator {
   final Duration _dedupRetention;
   final Duration sessionTtl;
   final int maxConcurrentSessions;
+  final void Function(int activeCount)? onActiveSessionsChanged;
 
   final Map<String, _InboundFileSession> _sessions = {};
-  bool _didInitialSweep = false;
+  final Set<String> _sweptDirs = <String>{};
   Future<void> _serialLock = Future<void>.value();
 
   int get activeSessionCount => _sessions.length;
+
+  void _notifySessionCount() {
+    onActiveSessionsChanged?.call(_sessions.length);
+  }
 
   Future<T> _runSerialized<T>(Future<T> Function() action) {
     final completer = Completer<T>();
@@ -431,12 +439,107 @@ class InboundFileCoordinator {
     return completer.future;
   }
 
+  Set<String> _protectedStagingPaths() {
+    final protected = <String>{};
+    for (final s in _sessions.values) {
+      final p = s.partFile.path;
+      protected.add(p);
+      if (p.endsWith('.part')) {
+        final stem = p.substring(0, p.length - 5);
+        protected.add('$stem.commit.json');
+        protected.add('$stem.commit.json.tmp');
+      }
+    }
+    return protected;
+  }
+
+  static bool _isStagingArtifactName(String path) {
+    return path.endsWith('.part') ||
+        path.endsWith('.commit.json') ||
+        path.endsWith('.tmp');
+  }
+
+  Future<int> stagingBytes() => _runSerialized(() async {
+        var total = 0;
+        try {
+          final receiveRootPath = await receiveDirectoryProvider();
+          final stagingDir = Directory(
+            '$receiveRootPath${Platform.pathSeparator}.staging',
+          );
+          if (!await stagingDir.exists()) return 0;
+          final protected = _protectedStagingPaths();
+          await for (final entity in stagingDir.list(followLinks: false)) {
+            if (entity is! File) continue;
+            if (!_isStagingArtifactName(entity.path)) continue;
+            if (protected.contains(entity.path)) continue;
+            try {
+              total += await entity.length();
+            } catch (_) {}
+          }
+        } catch (_) {}
+        return total;
+      });
+
+  Future<int> purgeIdleStaging() => _runSerialized(() async {
+        var freed = 0;
+        try {
+          final receiveRootPath = await receiveDirectoryProvider();
+          final receiveDir = Directory(receiveRootPath);
+          final stagingDir = Directory(
+            '$receiveRootPath${Platform.pathSeparator}.staging',
+          );
+          if (!await stagingDir.exists()) return 0;
+          final protected = _protectedStagingPaths();
+          if (_sweptDirs.add(receiveRootPath)) {
+            freed += await _reconcileAndSweepStaging(
+              stagingDir,
+              receiveDir,
+              _clock(),
+              protectedPaths: protected,
+            );
+          }
+          await for (final entity in stagingDir.list(followLinks: false)) {
+            if (entity is! File) continue;
+            if (!_isStagingArtifactName(entity.path)) continue;
+            if (protected.contains(entity.path)) continue;
+            try {
+              final len = await entity.length();
+              await entity.delete();
+              freed += len;
+            } catch (_) {}
+          }
+        } catch (_) {}
+        return freed;
+      });
+
+  /// Evicts expired inbound file sessions under the serialized lock and
+  /// returns the remaining active session count.
+  Future<int> evictExpiredSessionsAndCount() => _runSerialized(() async {
+        await _evictExpiredSessions(_clock());
+        return _sessions.length;
+      });
+
+  /// Returns the earliest expiry timestamp (`updatedAt + sessionTtl`) across
+  /// active sessions, or `null` if no sessions are active.
+  DateTime? get earliestSessionExpiry {
+    if (_sessions.isEmpty) return null;
+    DateTime? earliest;
+    for (final s in _sessions.values) {
+      final exp = s.updatedAt.add(sessionTtl);
+      if (earliest == null || exp.isBefore(earliest)) {
+        earliest = exp;
+      }
+    }
+    return earliest;
+  }
+
   Future<void> abortAllSessions() => _runSerialized(() async {
         final entries = _sessions.values.toList(growable: false);
         _sessions.clear();
         for (final s in entries) {
           await _safeDelete(s.partFile);
         }
+        _notifySessionCount();
       });
 
   Future<InboundFileChunkDecision> verifyAndAcceptChunk({
@@ -612,16 +715,6 @@ class InboundFileCoordinator {
         return const InboundFileChunkDecision.rejected('stale pairing generation');
       }
 
-      final receiveRootPath = await receiveDirectoryProvider();
-      final receiveDir = Directory(receiveRootPath);
-      final stagingDir =
-          Directory('${receiveDir.path}${Platform.pathSeparator}.staging');
-      await stagingDir.create(recursive: true);
-
-      if (!_didInitialSweep) {
-        _didInitialSweep = true;
-        await _reconcileAndSweepStaging(stagingDir, receiveDir, now);
-      }
       await _evictExpiredSessions(now);
 
       final partitionKey = '$roomId|$keyEpoch|$senderId|$transferId';
@@ -633,6 +726,7 @@ class InboundFileCoordinator {
         final leftover = _sessions.remove(partitionKey);
         if (leftover != null) {
           await _safeDelete(leftover.partFile);
+          _notifySessionCount();
         }
         return InboundFileChunkDecision.duplicate(
           transferId: transferId,
@@ -644,6 +738,9 @@ class InboundFileCoordinator {
       }
 
       var session = _sessions[partitionKey];
+      final String receiveRootPath;
+      final Directory receiveDir;
+      final Directory stagingDir;
       if (session == null) {
         if (chunkIndex != 0) {
           return const InboundFileChunkDecision.rejected(
@@ -654,6 +751,16 @@ class InboundFileCoordinator {
           return const InboundFileChunkDecision.rejected(
             'too many concurrent inbound file transfers',
           );
+        }
+
+        receiveRootPath = await receiveDirectoryProvider();
+        receiveDir = Directory(receiveRootPath);
+        stagingDir =
+            Directory('${receiveDir.path}${Platform.pathSeparator}.staging');
+        await stagingDir.create(recursive: true);
+
+        if (_sweptDirs.add(receiveRootPath)) {
+          await _reconcileAndSweepStaging(stagingDir, receiveDir, now);
         }
 
         final safePartName = await _stagingStemFor(cipher, partitionKey);
@@ -671,6 +778,7 @@ class InboundFileCoordinator {
           partitionKey: partitionKey,
           senderId: senderId,
           transferId: transferId,
+          receiveRoot: receiveRootPath,
           sanitizedFileName: sanitizedName,
           wireFileName: fileName,
           mimeType: safeMime,
@@ -681,7 +789,13 @@ class InboundFileCoordinator {
           updatedAt: now,
         )..nextChunkIndex = 1;
         _sessions[partitionKey] = session;
+        _notifySessionCount();
       } else {
+        receiveRootPath = session.receiveRoot;
+        receiveDir = Directory(receiveRootPath);
+        stagingDir =
+            Directory('${receiveDir.path}${Platform.pathSeparator}.staging');
+
         // Verify immutable manifest consistency across chunks:
         if (session.wireFileName != fileName ||
             session.totalBytes != totalBytes ||
@@ -689,6 +803,7 @@ class InboundFileCoordinator {
             session.fileSha256 != fileSha256) {
           _sessions.remove(partitionKey);
           await _safeDelete(session.partFile);
+          _notifySessionCount();
           return const InboundFileChunkDecision.rejected(
             'inconsistent file manifest across chunks',
           );
@@ -721,6 +836,7 @@ class InboundFileCoordinator {
           if (currentLen != expectedOffset) {
             _sessions.remove(partitionKey);
             await _safeDelete(session.partFile);
+            _notifySessionCount();
             return const InboundFileChunkDecision.rejected(
               'staging file corrupted',
             );
@@ -759,6 +875,7 @@ class InboundFileCoordinator {
 
       // Final chunk arrived: verify whole-file length & SHA-256 before publishing!
       _sessions.remove(partitionKey);
+      _notifySessionCount();
       final partFile = session.partFile;
       final commitJournalFile = File(
         '${partFile.path.substring(0, partFile.path.length - 5)}.commit.json',
@@ -806,6 +923,7 @@ class InboundFileCoordinator {
             session.awaitingPublish = true;
             session.updatedAt = now;
             _sessions[partitionKey] = session;
+            _notifySessionCount();
           }
           final code = e.osError?.errorCode;
           return InboundFileChunkDecision.rejected(
@@ -878,6 +996,7 @@ class InboundFileCoordinator {
           kind: TransferKind.file,
           channel: channel,
           peerName: trustedPeer.displayName,
+          peerDeviceId: senderId,
           content:
               '$savedFileName (${SharedFileAttachment.formatBytes(session.totalBytes)})',
           createdAt: now,
@@ -999,7 +1118,7 @@ class InboundFileCoordinator {
   Future<void> _evictExpiredSessions(DateTime now) async {
     final expiredKeys = <String>[];
     _sessions.forEach((key, session) {
-      if (now.difference(session.updatedAt) > sessionTtl) {
+      if (now.difference(session.updatedAt) >= sessionTtl) {
         expiredKeys.add(key);
       }
     });
@@ -1008,6 +1127,9 @@ class InboundFileCoordinator {
       if (removed != null) {
         await _safeDelete(removed.partFile);
       }
+    }
+    if (expiredKeys.isNotEmpty) {
+      _notifySessionCount();
     }
   }
 
@@ -1020,11 +1142,13 @@ class InboundFileCoordinator {
   /// - If the crash occurred before atomic publication completed, removes the
   ///   journal and staged `.part` file without recording replay state so sender
   ///   retries deliver the file cleanly.
-  Future<void> _reconcileAndSweepStaging(
+  Future<int> _reconcileAndSweepStaging(
     Directory stagingDir,
     Directory receiveDir,
-    DateTime now,
-  ) async {
+    DateTime now, {
+    Set<String> protectedPaths = const <String>{},
+  }) async {
+    var freed = 0;
     try {
       final canonicalReceiveDir =
           await receiveDir.exists() ? await receiveDir.resolveSymbolicLinks() : null;
@@ -1032,6 +1156,9 @@ class InboundFileCoordinator {
 
       for (final entity in entities) {
         if (entity is! File || !entity.path.endsWith('.commit.json')) {
+          continue;
+        }
+        if (protectedPaths.contains(entity.path)) {
           continue;
         }
         final basePrefix = entity.path.substring(0, entity.path.length - 12);
@@ -1082,17 +1209,31 @@ class InboundFileCoordinator {
         } catch (_) {
           // Ignore malformed journal and fall through to cleanup.
         } finally {
-          await _safeDelete(companionPart);
-          await _safeDelete(entity);
+          if (!protectedPaths.contains(companionPart.path)) {
+            freed += await _safeDeleteWithSize(companionPart);
+          }
+          freed += await _safeDeleteWithSize(entity);
         }
       }
 
       await for (final leftover in stagingDir.list(followLinks: false)) {
-        if (leftover is File) {
-          await _safeDelete(leftover);
+        if (leftover is File && !protectedPaths.contains(leftover.path)) {
+          freed += await _safeDeleteWithSize(leftover);
         }
       }
     } catch (_) {}
+    return freed;
+  }
+
+  Future<int> _safeDeleteWithSize(File file) async {
+    try {
+      if (await file.exists()) {
+        final len = await file.length();
+        await file.delete();
+        return len;
+      }
+    } catch (_) {}
+    return 0;
   }
 
   Future<void> _safeDelete(File file) async {

@@ -2,7 +2,14 @@ package com.fota.fota_app
 
 import android.Manifest
 import android.app.Activity
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.StatusBarManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -12,7 +19,10 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.os.Process
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.system.Os
@@ -32,10 +42,21 @@ class MainActivity : FlutterActivity() {
         private const val MAX_SHARED_TEXT_CHARS = 65536
         private const val MAX_FILE_BYTES = 20L * 1024L * 1024L // 20 MiB
         private const val MAX_BATCH_FILES = 20
+        private const val MAX_CLIP_SHARE_ENTRIES = 10
+        private const val TEMP_CACHE_MIN_AGE_MS = 120_000L
         private const val REQ_PICK_FILE = 49201
         private const val REQ_EXPORT_FILE = 49202
         private const val REQ_POST_NOTIFICATIONS = 49203
+        private const val REQ_PICK_TREE = 49204
+        private const val NOTIFICATION_CHANNEL_ID = "fota_transfer"
         const val EXTRA_QUICK_SEND_CLIPBOARD = "com.fota.fota_app.EXTRA_QUICK_SEND_CLIPBOARD"
+        const val EXTRA_NOTIFICATION_ID = "com.fota.fota_app.EXTRA_NOTIFICATION_ID"
+        private val TEMP_CACHE_SUBDIRS = arrayOf(
+            "shared_intake",
+            "picked_intake",
+            "clip_intake",
+            FotaClipProvider.CLIP_SHARE_DIR
+        )
     }
 
     private val intakeExecutor = Executors.newSingleThreadExecutor()
@@ -45,8 +66,10 @@ class MainActivity : FlutterActivity() {
     private val pendingSharedFiles = ArrayDeque<Map<String, Any>>()
     private var pendingShareRejectionReason: String? = null
     private var pendingQuickTileClipboard: Boolean = false
+    private var pendingNotificationId: String? = null
     private var pendingAutoStartResult: MethodChannel.Result? = null
     private var pendingPickResult: MethodChannel.Result? = null
+    private var pendingPickTreeResult: MethodChannel.Result? = null
     private var pendingExportResult: MethodChannel.Result? = null
     private var pendingExportSourceFile: File? = null
 
@@ -57,6 +80,7 @@ class MainActivity : FlutterActivity() {
         val launchedFromHistory =
             ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
         if (savedInstanceState == null && !launchedFromHistory) {
+            captureNotificationTapIntent(intent, notifyFlutter = false)
             captureQuickTileIntent(intent)
             captureSendIntent(intent, notifyFlutter = false)
         }
@@ -65,6 +89,7 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        captureNotificationTapIntent(intent, notifyFlutter = true)
         captureQuickTileIntent(intent)
         dispatchPendingQuickTileIfReady()
         captureSendIntent(intent, notifyFlutter = true)
@@ -80,6 +105,23 @@ class MainActivity : FlutterActivity() {
         if (hasFocus) {
             methodChannel?.invokeMethod("onWindowFocused", null)
             dispatchPendingQuickTileIfReady()
+        }
+    }
+
+    private fun captureNotificationTapIntent(incoming: Intent?, notifyFlutter: Boolean) {
+        if (incoming == null) return
+        val notificationId = incoming.getStringExtra(EXTRA_NOTIFICATION_ID)
+        if (!notificationId.isNullOrBlank()) {
+            incoming.removeExtra(EXTRA_NOTIFICATION_ID)
+            val ch = methodChannel
+            if (notifyFlutter && ch != null) {
+                ch.invokeMethod(
+                    "onNotificationTapped",
+                    mapOf("id" to notificationId)
+                )
+            } else {
+                pendingNotificationId = notificationId
+            }
         }
     }
 
@@ -107,6 +149,27 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "getNativeDeviceName" -> {
                     result.success(resolveAndroidDeviceName())
+                }
+                "isUserScreenIdle" -> {
+                    result.success(isUserScreenIdle())
+                }
+                "isMainWindowVisible" -> {
+                    result.success(true)
+                }
+                "showTransferNotification" -> {
+                    val id = call.argument<String>("id")
+                    val title = call.argument<String>("title") ?: ""
+                    val body = call.argument<String>("body") ?: ""
+                    if (id.isNullOrBlank()) {
+                        result.success(false)
+                    } else {
+                        result.success(showTransferNotification(id, title, body))
+                    }
+                }
+                "consumeNotificationTap" -> {
+                    val id = pendingNotificationId
+                    pendingNotificationId = null
+                    result.success(id)
                 }
                 "acquireMulticastLock" -> {
                     result.success(acquireMulticast())
@@ -136,11 +199,9 @@ class MainActivity : FlutterActivity() {
                     if (pendingPickResult != null) {
                         result.error("BUSY", "File picker is already active", null)
                     } else {
+                        val kind = runCatching { call.argument<String>("kind") }.getOrNull() ?: "any"
                         pendingPickResult = result
-                        val pickIntent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                            addCategory(Intent.CATEGORY_OPENABLE)
-                            type = "*/*"
-                        }
+                        val pickIntent = buildPickFileIntent(kind)
                         try {
                             @Suppress("DEPRECATION")
                             startActivityForResult(pickIntent, REQ_PICK_FILE)
@@ -149,6 +210,90 @@ class MainActivity : FlutterActivity() {
                             result.error("UNAVAILABLE", t.message, null)
                         }
                     }
+                }
+                "pickReceiveDirectory" -> {
+                    if (pendingPickTreeResult != null) {
+                        result.error("BUSY", "Directory picker is already active", null)
+                    } else {
+                        pendingPickTreeResult = result
+                        val treeIntent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                            addFlags(
+                                Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                                    Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                            )
+                        }
+                        try {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(treeIntent, REQ_PICK_TREE)
+                        } catch (_: Throwable) {
+                            pendingPickTreeResult = null
+                            result.success(null)
+                        }
+                    }
+                }
+                "describeReceiveDirectory" -> {
+                    val custom = runCatching { call.argument<String>("custom") }.getOrNull() ?: ""
+                    result.success(describeReceiveDirectory(custom))
+                }
+                "mirrorToCustomDirectory" -> {
+                    val sourcePath = call.argument<String>("sourcePath")
+                    val fileName = call.argument<String>("fileName")
+                    val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                    val treeUri = call.argument<String>("treeUri")
+                    if (sourcePath.isNullOrBlank() || fileName.isNullOrBlank() || treeUri.isNullOrBlank()) {
+                        result.success(null)
+                        return@setMethodCallHandler
+                    }
+                    intakeExecutor.execute {
+                        val mirrored = mirrorToCustomDirectorySafely(
+                            sourcePath = sourcePath,
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            treeUriStr = treeUri
+                        )
+                        runOnUiThread {
+                            result.success(mirrored)
+                        }
+                    }
+                }
+                "getNativeTempCacheBytes" -> {
+                    intakeExecutor.execute {
+                        val bytes = computeNativeTempCacheBytes()
+                        runOnUiThread {
+                            result.success(bytes)
+                        }
+                    }
+                }
+                "clearNativeTempCache" -> {
+                    intakeExecutor.execute {
+                        val freed = clearNativeTempCache()
+                        runOnUiThread {
+                            result.success(freed)
+                        }
+                    }
+                }
+                "writeFileToClipboard" -> {
+                    val path = call.argument<String>("path")
+                    if (path.isNullOrBlank()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    intakeExecutor.execute {
+                        val staged = stageFileForClipboardShare(path)
+                        runOnUiThread {
+                            if (staged == null || isDestroyed) {
+                                result.success(false)
+                                return@runOnUiThread
+                            }
+                            val ok = setClipboardUri(staged.first, staged.second)
+                            result.success(ok)
+                        }
+                    }
+                }
+                "readClipboardPayload" -> {
+                    handleReadClipboardPayload(result)
                 }
                 "exportReceivedFile" -> {
                     if (pendingExportResult != null) {
@@ -458,6 +603,57 @@ class MainActivity : FlutterActivity() {
                     callback.success(copied)
                 }
             }
+            return
+        }
+
+        if (requestCode == REQ_PICK_TREE) {
+            val callback = pendingPickTreeResult
+            pendingPickTreeResult = null
+            if (callback == null) return
+
+            val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+            if (uri == null) {
+                callback.success(null)
+                return
+            }
+
+            val resolver = applicationContext.contentResolver
+            val rwFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            try {
+                resolver.takePersistableUriPermission(uri, rwFlags)
+            } catch (_: SecurityException) {
+                // Persistable permission may not be granted by some providers or quota reached.
+            } catch (_: Throwable) {
+                // Ignore unexpected provider errors.
+            }
+
+            val persisted = runCatching { resolver.persistedUriPermissions }.getOrNull().orEmpty()
+            val hasCurrentRw = persisted.any { perm ->
+                perm.uri == uri && perm.isReadPermission && perm.isWritePermission
+            }
+            if (!hasCurrentRw) {
+                callback.success(null)
+                return
+            }
+
+            for (perm in persisted) {
+                if (perm.uri != uri) {
+                    val releaseFlags =
+                        (if (perm.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
+                            (if (perm.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+                    if (releaseFlags != 0) {
+                        try {
+                            resolver.releasePersistableUriPermission(perm.uri, releaseFlags)
+                        } catch (_: SecurityException) {
+                            // Ignore if already revoked.
+                        } catch (_: Throwable) {
+                            // Ignore unexpected provider errors.
+                        }
+                    }
+                }
+            }
+            callback.success(uri.toString())
             return
         }
 
@@ -807,13 +1003,421 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun isUserScreenIdle(): Boolean {
+        return try {
+            val powerManager = applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val keyguardManager = applicationContext.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val notInteractive = powerManager != null && !powerManager.isInteractive
+            val locked = keyguardManager != null && keyguardManager.isKeyguardLocked
+            notInteractive || locked
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun showTransferNotification(id: String, title: String, body: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) ==
+                    PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    return false
+                }
+            }
+            val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    NOTIFICATION_CHANNEL_ID,
+                    "FOTA 传输通知",
+                    NotificationManager.IMPORTANCE_DEFAULT
+                )
+                nm.createNotificationChannel(channel)
+            }
+            val clickIntent = Intent(applicationContext, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_NOTIFICATION_ID, id)
+            }
+            val piFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val pendingIntent = PendingIntent.getActivity(
+                applicationContext,
+                id.hashCode(),
+                clickIntent,
+                piFlags
+            )
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(applicationContext, NOTIFICATION_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(applicationContext)
+            }
+            val notification = builder
+                .setSmallIcon(R.drawable.ic_stat_fota)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(id.hashCode(), notification)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun buildPickFileIntent(kind: String): Intent {
+        if (kind == "image") {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val photoIntent = Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                    type = "image/*"
+                }
+                if (photoIntent.resolveActivity(packageManager) != null) {
+                    return photoIntent
+                }
+            }
+            return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "image/*"
+            }
+        }
+        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+    }
+
+    private fun defaultReceiveDirPath(): String {
+        return File(applicationContext.noBackupFilesDir, "received_files").absolutePath
+    }
+
+    private fun describeReceiveDirectory(custom: String): String {
+        val trimmed = custom.trim()
+        if (trimmed.isEmpty()) {
+            return defaultReceiveDirPath()
+        }
+        if (!trimmed.startsWith("content://", ignoreCase = true)) {
+            return trimmed
+        }
+        return try {
+            val uri = Uri.parse(trimmed)
+            val docId = DocumentsContract.getTreeDocumentId(uri)
+            if (docId.isNullOrBlank()) {
+                return defaultReceiveDirPath()
+            }
+            val colonIdx = docId.indexOf(':')
+            if (colonIdx < 0) {
+                return docId
+            }
+            val volume = docId.substring(0, colonIdx)
+            val relPath = docId.substring(colonIdx + 1).trimStart('/')
+            if (volume.equals("primary", ignoreCase = true)) {
+                if (relPath.isEmpty()) "内部存储" else "内部存储/$relPath"
+            } else if (volume.isNotEmpty()) {
+                if (relPath.isEmpty()) volume else "$volume/$relPath"
+            } else {
+                defaultReceiveDirPath()
+            }
+        } catch (_: Throwable) {
+            defaultReceiveDirPath()
+        }
+    }
+
+    private fun mirrorToCustomDirectorySafely(
+        sourcePath: String,
+        fileName: String,
+        mimeType: String,
+        treeUriStr: String
+    ): String? {
+        val sourceFile = validateReceivedFileForExport(sourcePath) ?: return null
+        val treeUri = runCatching { Uri.parse(treeUriStr) }.getOrNull() ?: return null
+        if (!isTrustedExternalContentUri(treeUri)) {
+            return null
+        }
+        val resolver = applicationContext.contentResolver
+        var createdUri: Uri? = null
+        return try {
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            if (treeDocId.isNullOrBlank()) {
+                return null
+            }
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            val effectiveMime = mimeType.ifBlank { "application/octet-stream" }
+            val safeName = sanitizeClipFileName(fileName)
+            createdUri = DocumentsContract.createDocument(
+                resolver,
+                parentDocUri,
+                effectiveMime,
+                safeName
+            ) ?: return null
+            val outStream = resolver.openOutputStream(createdUri, "w") ?: run {
+                runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+                return null
+            }
+            outStream.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+            }
+            createdUri.toString()
+        } catch (_: Throwable) {
+            if (createdUri != null) {
+                runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+            }
+            null
+        }
+    }
+
+    private fun computeNativeTempCacheBytes(): Long {
+        var total = 0L
+        for (subdir in TEMP_CACHE_SUBDIRS) {
+            val dir = File(applicationContext.cacheDir, subdir)
+            if (!dir.exists() || !dir.isDirectory) continue
+            val rootCanonical = runCatching { dir.canonicalFile }.getOrNull() ?: continue
+            total += computeDirSizeSafely(rootCanonical, rootCanonical, depth = 0)
+        }
+        return total
+    }
+
+    private fun clearNativeTempCache(): Long {
+        var freed = 0L
+        val cutoffMs = System.currentTimeMillis() - TEMP_CACHE_MIN_AGE_MS
+        for (subdir in TEMP_CACHE_SUBDIRS) {
+            val dir = File(applicationContext.cacheDir, subdir)
+            if (!dir.exists() || !dir.isDirectory) continue
+            val rootCanonical = runCatching { dir.canonicalFile }.getOrNull() ?: continue
+            val preservePath = if (subdir == FotaClipProvider.CLIP_SHARE_DIR) {
+                runCatching {
+                    rootCanonical.listFiles()
+                        ?.filter { it.isDirectory }
+                        ?.maxByOrNull { it.lastModified() }
+                        ?.canonicalFile
+                        ?.path
+                }.getOrNull()
+            } else {
+                null
+            }
+            freed += clearDirContentsSafely(
+                baseRoot = rootCanonical,
+                current = rootCanonical,
+                removeSelf = false,
+                depth = 0,
+                cutoffMs = cutoffMs,
+                preservePath = preservePath
+            )
+        }
+        return freed
+    }
+
+    private fun computeDirSizeSafely(baseRoot: File, current: File, depth: Int): Long {
+        if (depth > 8) return 0L
+        val basePrefix = baseRoot.path + File.separator
+        var sum = 0L
+        val children = runCatching { current.listFiles() }.getOrNull() ?: return 0L
+        for (child in children) {
+            val canonical = runCatching { child.canonicalFile }.getOrNull() ?: continue
+            if (!canonical.path.startsWith(basePrefix)) continue
+            if (canonical.isDirectory) {
+                sum += computeDirSizeSafely(baseRoot, canonical, depth + 1)
+            } else if (canonical.isFile) {
+                sum += canonical.length()
+            }
+        }
+        return sum
+    }
+
+    private fun clearDirContentsSafely(
+        baseRoot: File,
+        current: File,
+        removeSelf: Boolean,
+        depth: Int,
+        cutoffMs: Long = Long.MAX_VALUE,
+        preservePath: String? = null
+    ): Long {
+        if (depth > 8) return 0L
+        val basePrefix = baseRoot.path + File.separator
+        var freed = 0L
+        val children = runCatching { current.listFiles() }.getOrNull() ?: emptyArray()
+        for (child in children) {
+            val canonical = runCatching { child.canonicalFile }.getOrNull() ?: continue
+            if (!canonical.path.startsWith(basePrefix)) continue
+            if (preservePath != null && canonical.path == preservePath) continue
+            if (canonical.isDirectory) {
+                freed += clearDirContentsSafely(
+                    baseRoot = baseRoot,
+                    current = canonical,
+                    removeSelf = true,
+                    depth = depth + 1,
+                    cutoffMs = cutoffMs,
+                    preservePath = preservePath
+                )
+            } else if (canonical.isFile) {
+                if (canonical.lastModified() > cutoffMs) continue
+                val len = canonical.length()
+                if (runCatching { canonical.delete() }.getOrDefault(false)) {
+                    freed += len
+                }
+            }
+        }
+        if (removeSelf && current.lastModified() <= cutoffMs) {
+            runCatching { current.delete() }
+        }
+        return freed
+    }
+
+    private fun sanitizeClipFileName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        val cleaned = buildString(base.length) {
+            for (ch in base) {
+                if (ch.code >= 0x20 && ch != '/' && ch != '\\' && ch != '\u0000') {
+                    append(ch)
+                }
+            }
+        }.trim()
+        if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") {
+            return "shared_file"
+        }
+        return truncateUtf16Safe(cleaned, 128)
+    }
+
+    private fun stageFileForClipboardShare(rawPath: String): Pair<String, String>? {
+        val source = validateReceivedFileForExport(rawPath) ?: return null
+        return try {
+            if (source.length() > MAX_FILE_BYTES) {
+                return null
+            }
+            val clipShareRoot = File(applicationContext.cacheDir, FotaClipProvider.CLIP_SHARE_DIR)
+            if (!clipShareRoot.exists()) {
+                clipShareRoot.mkdirs()
+            }
+            // Keep cache bounded by pruning oldest staged clip directories.
+            val existing = clipShareRoot.listFiles()
+                ?.filter { it.isDirectory }
+                ?.sortedByDescending { it.lastModified() }
+                .orEmpty()
+            if (existing.size >= MAX_CLIP_SHARE_ENTRIES) {
+                val rootCanonical = clipShareRoot.canonicalFile
+                existing.drop(MAX_CLIP_SHARE_ENTRIES - 1).forEach { oldDir ->
+                    val oldCanonical = runCatching { oldDir.canonicalFile }.getOrNull()
+                    if (oldCanonical != null && oldCanonical.path.startsWith(rootCanonical.path + File.separator)) {
+                        clearDirContentsSafely(rootCanonical, oldCanonical, removeSelf = true, depth = 0)
+                    }
+                }
+            }
+
+            val uuid = UUID.randomUUID().toString()
+            val safeName = sanitizeClipFileName(source.name)
+            val entryDir = File(clipShareRoot, uuid)
+            if (!entryDir.mkdirs() && !entryDir.isDirectory) {
+                return null
+            }
+            val destFile = File(entryDir, safeName)
+            FileInputStream(source).use { input ->
+                FileOutputStream(destFile).use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                    }
+                    output.fd.sync()
+                }
+            }
+            Pair(uuid, safeName)
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun setClipboardUri(uuid: String, safeName: String): Boolean {
+        return try {
+            val uri = Uri.Builder()
+                .scheme("content")
+                .authority("$packageName.clip")
+                .appendPath(uuid)
+                .appendPath(safeName)
+                .build()
+            val cm = applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                ?: return false
+            val clip = ClipData.newUri(applicationContext.contentResolver, safeName, uri)
+            cm.setPrimaryClip(clip)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun handleReadClipboardPayload(result: MethodChannel.Result) {
+        try {
+            val cm = applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip
+            if (clip == null || clip.itemCount <= 0) {
+                result.success(null)
+                return
+            }
+            val item = clip.getItemAt(0)
+            val uri = item.uri
+            if (uri != null && "content".equals(uri.scheme, ignoreCase = true)) {
+                val authority = uri.authority?.substringAfterLast('@') ?: ""
+                if (authority.equals("$packageName.clip", ignoreCase = true)) {
+                    // Signal our own clipboard URI so Dart skips sync without falling back to Clipboard.getData.
+                    result.success(mapOf("type" to "self"))
+                    return
+                }
+                if (isTrustedExternalContentUri(uri)) {
+                    intakeExecutor.execute {
+                        val copied = copyExternalContentUriSafely(uri, "clip_intake")
+                        val payload = if (copied != null) {
+                            HashMap<String, Any>(copied).apply {
+                                put("type", "file")
+                            }
+                        } else {
+                            null
+                        }
+                        runOnUiThread {
+                            result.success(payload)
+                        }
+                    }
+                    return
+                }
+                result.success(null)
+                return
+            }
+
+            val text = item.coerceToText(applicationContext)?.toString()
+            if (!text.isNullOrEmpty()) {
+                result.success(
+                    mapOf(
+                        "type" to "text",
+                        "text" to truncateUtf16Safe(text, MAX_SHARED_TEXT_CHARS)
+                    )
+                )
+            } else {
+                result.success(null)
+            }
+        } catch (_: Throwable) {
+            result.success(null)
+        }
+    }
+
     override fun onDestroy() {
         pendingSharedFiles.clear()
         pendingShareRejectionReason = null
+        pendingNotificationId = null
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         pendingAutoStartResult = null
         pendingPickResult = null
+        pendingPickTreeResult = null
         pendingExportResult = null
         pendingExportSourceFile = null
         releaseMulticast()

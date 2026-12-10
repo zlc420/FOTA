@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/config/app_config.dart';
@@ -210,6 +212,129 @@ class _PreferencesSectionState extends State<PreferencesSection> {
   bool _showManualTileSteps = false;
   bool _requestingTile = false;
   bool _autoStartDenied = false;
+  String _receiveDirLabel = '默认接收目录';
+  int _tempCacheBytes = 0;
+  bool _clearingCache = false;
+  bool _changingDir = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refreshStorageInfo());
+  }
+
+  Future<void> _refreshStorageInfo() async {
+    try {
+      final results = await Future.wait<Object>([
+        widget.router.describeReceiveDirectory(),
+        widget.router.getTempCacheBytes(),
+      ]);
+      if (!mounted) return;
+      setState(() {
+        _receiveDirLabel = results[0] as String;
+        _tempCacheBytes = results[1] as int;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _handleChangeReceiveDirectory() async {
+    if (_changingDir) return;
+    setState(() => _changingDir = true);
+    try {
+      final picked = await widget.router.pickReceiveDirectory();
+      if (!mounted || picked == null || picked.trim().isEmpty) return;
+      await widget.router.setCustomReceiveDirectory(picked);
+      await _refreshStorageInfo();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('已更新文件存储位置')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('更新存储位置失败：$e')));
+    } finally {
+      if (mounted) {
+        setState(() => _changingDir = false);
+      }
+    }
+  }
+
+  Future<void> _handleResetReceiveDirectory() async {
+    if (_changingDir) return;
+    setState(() => _changingDir = true);
+    try {
+      await widget.router.setCustomReceiveDirectory('');
+      await _refreshStorageInfo();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(const SnackBar(content: Text('已恢复默认文件存储位置')));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('恢复默认失败：$e')));
+    } finally {
+      if (mounted) {
+        setState(() => _changingDir = false);
+      }
+    }
+  }
+
+  Future<void> _handleClearTempCache() async {
+    if (_clearingCache) return;
+    setState(() => _clearingCache = true);
+    try {
+      final freed = await widget.router.clearTempCache();
+      await _refreshStorageInfo();
+      if (!mounted) return;
+      final label = SharedFileAttachment.formatBytes(freed);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text('已清理临时缓存 $label（不影响配对设备与已收文件）')),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text('清理缓存失败：$e')));
+    } finally {
+      if (mounted) {
+        setState(() => _clearingCache = false);
+      }
+    }
+  }
+
+  Future<void> _handleEditRelayUrl(BuildContext context) async {
+    final nextUrl = await showDialog<String>(
+      context: context,
+      builder: (dialogCtx) => _EditRelayUrlDialog(
+        initialUrl: widget.router.settings.relayUrl,
+      ),
+    );
+    if (nextUrl == null || !context.mounted) return;
+    final trimmed = nextUrl.trim();
+    if (trimmed.isNotEmpty) {
+      final check = AppSettings.validateRelayUrl(trimmed);
+      if (!check.isValid) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(content: Text(check.error ?? '中转地址格式无效')),
+          );
+        return;
+      }
+    }
+    if (trimmed == widget.router.settings.relayUrl) return;
+    await _applySettingsPatch(
+      context,
+      widget.router,
+      (current) => current.copyWith(relayUrl: trimmed),
+    );
+  }
 
   Future<void> _handleAddQuickTile() async {
     if (_requestingTile) return;
@@ -297,6 +422,7 @@ class _PreferencesSectionState extends State<PreferencesSection> {
         final showAndroid = widget.showAndroidOptionsOverride ??
             (!showDesktop &&
                 PlatformAdapter.currentPlatform == DevicePlatform.android);
+        final cacheMb = (_tempCacheBytes / (1024 * 1024)).toStringAsFixed(2);
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -574,7 +700,7 @@ class _PreferencesSectionState extends State<PreferencesSection> {
                     ),
                     const SizedBox(height: 6),
                     const Text(
-                      '在微信、浏览器复制文字后，下拉控制中心点一下「FOTA 发剪贴板」即可一键同步。',
+                      '在任意位置复制文字或文件后，下拉控制中心点一下「FOTA 发剪贴板」即可一键同步。',
                       style: TextStyle(
                         fontSize: 12.5,
                         color: FotaPalette.textSecondary,
@@ -632,9 +758,273 @@ class _PreferencesSectionState extends State<PreferencesSection> {
                 ),
               ),
             ],
+            const SizedBox(height: 12),
+            FotaSurfaceCard(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  SwitchListTile(
+                    key: const ValueKey('settings_auto_copy_file_switch'),
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: const Text(
+                      '收到图片/文件自动写入剪贴板',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: FotaPalette.textPrimary,
+                      ),
+                    ),
+                    subtitle: const Text(
+                      '接收完成后可直接粘贴到其他应用',
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: FotaPalette.textSecondary,
+                      ),
+                    ),
+                    value: s.autoCopyFileToClipboard,
+                    onChanged: hasStorageErr
+                        ? null
+                        : (v) => _applySettingsPatch(
+                              context,
+                              router,
+                              (current) =>
+                                  current.copyWith(autoCopyFileToClipboard: v),
+                            ),
+                  ),
+                  const Divider(height: 1, color: FotaPalette.borderSubtle),
+                  ListTile(
+                    key: const ValueKey('settings_relay_url_tile'),
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: const Text(
+                      'NAS / 云端中转地址',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500,
+                        color: FotaPalette.textPrimary,
+                      ),
+                    ),
+                    subtitle: Text(
+                      s.relayUrl.trim().isEmpty
+                          ? '未配置（仅局域网直连）'
+                          : s.relayUrl.trim(),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: FotaPalette.textSecondary,
+                      ),
+                    ),
+                    trailing: TextButton(
+                      key: const ValueKey('settings_edit_relay_btn'),
+                      onPressed: hasStorageErr
+                          ? null
+                          : () => _handleEditRelayUrl(context),
+                      child: const Text('设置'),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            FotaSurfaceCard(
+              key: const ValueKey('settings_receive_dir_card'),
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(
+                        Icons.folder_outlined,
+                        size: 18,
+                        color: FotaPalette.primary,
+                      ),
+                      SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '文件存储位置',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: FotaPalette.textPrimary,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    '当前：$_receiveDirLabel',
+                    key: const ValueKey('settings_receive_dir_text'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 12.5,
+                      color: FotaPalette.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.tonal(
+                        key: const ValueKey('settings_change_dir_btn'),
+                        onPressed: (hasStorageErr || _changingDir)
+                            ? null
+                            : _handleChangeReceiveDirectory,
+                        child: const Text('更改'),
+                      ),
+                      if (s.customReceiveDirectory.trim().isNotEmpty)
+                        OutlinedButton(
+                          key: const ValueKey('settings_reset_dir_btn'),
+                          onPressed: (hasStorageErr || _changingDir)
+                              ? null
+                              : _handleResetReceiveDirectory,
+                          child: const Text('恢复默认'),
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            FotaSurfaceCard(
+              key: const ValueKey('settings_temp_cache_card'),
+              padding: const EdgeInsets.all(14),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.cleaning_services_outlined,
+                    size: 18,
+                    color: FotaPalette.primary,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        const Text(
+                          '临时缓存管理',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w700,
+                            color: FotaPalette.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '当前占用：$cacheMb MB（清理不影响配对与已收文件）',
+                          key: const ValueKey('settings_temp_cache_text'),
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: FotaPalette.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton(
+                    key: const ValueKey('settings_clear_cache_btn'),
+                    onPressed: _clearingCache ? null : _handleClearTempCache,
+                    child: const Text('一键清理'),
+                  ),
+                ],
+              ),
+            ),
           ],
         );
       },
+    );
+  }
+}
+
+class _EditRelayUrlDialog extends StatefulWidget {
+  const _EditRelayUrlDialog({required this.initialUrl});
+
+  final String initialUrl;
+
+  @override
+  State<_EditRelayUrlDialog> createState() => _EditRelayUrlDialogState();
+}
+
+class _EditRelayUrlDialogState extends State<_EditRelayUrlDialog> {
+  late final TextEditingController _controller;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialUrl);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final trimmed = _controller.text.trim();
+    if (trimmed.isNotEmpty) {
+      final check = AppSettings.validateRelayUrl(trimmed);
+      if (!check.isValid) {
+        setState(() => _errorText = check.error ?? '地址无效，请使用 wss://');
+        return;
+      }
+    }
+    Navigator.of(context).pop(trimmed);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text(
+        'NAS / 云端中转地址',
+        style: TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
+      ),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text(
+            '用于跨网传输、邮箱账号配对与离线消息暂存。请填写 wss:// 地址（留空则仅使用局域网）。',
+            style: TextStyle(fontSize: 12.5, color: FotaPalette.textSecondary),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            key: const ValueKey('relay_url_text_field'),
+            controller: _controller,
+            autofocus: true,
+            keyboardType: TextInputType.url,
+            decoration: InputDecoration(
+              hintText: 'wss://relay.example.com/ws',
+              errorText: _errorText,
+              filled: true,
+              fillColor: FotaPalette.surfaceMuted,
+              border: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(12),
+              ),
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const ValueKey('relay_url_confirm_btn'),
+          onPressed: _submit,
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }

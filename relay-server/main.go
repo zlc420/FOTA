@@ -12,9 +12,10 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -47,27 +48,87 @@ type HubConfig struct {
 	AuthBurst          float64
 	StateFilePath      string
 	AllowedOriginGlobs []string
-	onBeforeWrite      func(ctx context.Context, deviceID string)
+	TrustedProxyCIDRs  []string
+
+	AccountStateFile string
+	ServerKeyFile    string
+	SMTPHost         string
+	SMTPPort         string
+	SMTPUser         string
+	SMTPPass         string
+	SMTPFrom         string
+
+	InboxStateFile            string
+	InboxTTL                  time.Duration
+	InboxCleanupInterval      time.Duration
+	InboxFlushInterval        time.Duration
+	InboxMaxItemsPerRecipient int
+	InboxMaxBytesPerRecipient int64
+	InboxMaxBytesPerRoom      int64
+	InboxMaxGlobalBytes       int64
+	InboxMaxItemBytes         int
+
+	now           func() time.Time
+	sendMail      func(to, code string) error
+	onBeforeWrite func(ctx context.Context, deviceID string)
+}
+
+func parseEnvDuration(name string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
+}
+
+func parseEnvCSV(name string) []string {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return nil
+	}
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	return out
 }
 
 func DefaultHubConfig() HubConfig {
 	return HubConfig{
-		MaxRooms:          1000,
-		MaxMembersPerRoom: 32,
-		MaxClientsPerRoom: 32,
-		MaxTotalClients:   2000,
-		MaxPendingAuth:    128,
-		MaxMessageBytes:   1 * 1024 * 1024, // 1 MiB
-		SendQueueSize:     64,
-		SendQueueMaxBytes: 2 * 1024 * 1024, // 2 MiB queued per client
-		AuthTimeout:       5 * time.Second,
-		WriteTimeout:      5 * time.Second,
-		PingInterval:      25 * time.Second,
-		RateLimitPerSec:   30,
-		RateBurst:         60,
-		AuthRatePerSec:    20,
-		AuthBurst:         40,
-		StateFilePath:     os.Getenv("STATE_FILE"),
+		MaxRooms:           1000,
+		MaxMembersPerRoom:  32,
+		MaxClientsPerRoom:  32,
+		MaxTotalClients:    2000,
+		MaxPendingAuth:     128,
+		MaxMessageBytes:    1 * 1024 * 1024, // 1 MiB
+		SendQueueSize:      64,
+		SendQueueMaxBytes:  2 * 1024 * 1024, // 2 MiB queued per client
+		AuthTimeout:        5 * time.Second,
+		WriteTimeout:       5 * time.Second,
+		PingInterval:       25 * time.Second,
+		RateLimitPerSec:    30,
+		RateBurst:          60,
+		AuthRatePerSec:     20,
+		AuthBurst:          40,
+		StateFilePath:      os.Getenv("STATE_FILE"),
+		TrustedProxyCIDRs:  parseEnvCSV("TRUSTED_PROXY_CIDRS"),
+		AccountStateFile:   os.Getenv("ACCOUNT_STATE_FILE"),
+		ServerKeyFile:      os.Getenv("SERVER_KEY_FILE"),
+		SMTPHost:           os.Getenv("SMTP_HOST"),
+		SMTPPort:           os.Getenv("SMTP_PORT"),
+		SMTPUser:           os.Getenv("SMTP_USER"),
+		SMTPPass:           os.Getenv("SMTP_PASS"),
+		SMTPFrom:           os.Getenv("SMTP_FROM"),
+		InboxStateFile:     os.Getenv("INBOX_STATE_FILE"),
+		InboxTTL:           parseEnvDuration("INBOX_TTL", defaultInboxTTL),
+		InboxFlushInterval: defaultInboxFlushInterval,
 	}
 }
 
@@ -93,6 +154,9 @@ type Envelope struct {
 	Platform        string          `json:"platform,omitempty"`
 	FromDeviceID    string          `json:"fromDeviceId,omitempty"`
 	TargetDeviceID  string          `json:"targetDeviceId,omitempty"`
+	StoreIfOffline  bool            `json:"storeIfOffline,omitempty"`
+	InboxID         string          `json:"inboxId,omitempty"`
+	StoredAt        string          `json:"storedAt,omitempty"`
 	Peers           []PeerInfo      `json:"peers,omitempty"`
 	Payload         json.RawMessage `json:"payload,omitempty"`
 	Error           string          `json:"error,omitempty"`
@@ -104,14 +168,23 @@ type tokenBucket struct {
 	burst    float64
 	rate     float64
 	lastTime time.Time
+	now      func() time.Time
 }
 
 func newTokenBucket(rate, burst float64) *tokenBucket {
+	return newTokenBucketWithClock(rate, burst, time.Now)
+}
+
+func newTokenBucketWithClock(rate, burst float64, nowFn func() time.Time) *tokenBucket {
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &tokenBucket{
 		tokens:   burst,
 		burst:    burst,
 		rate:     rate,
-		lastTime: time.Now(),
+		lastTime: nowFn(),
+		now:      nowFn,
 	}
 }
 
@@ -119,12 +192,14 @@ func (tb *tokenBucket) allow() bool {
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
 
-	now := time.Now()
+	now := tb.now()
 	elapsed := now.Sub(tb.lastTime).Seconds()
 	tb.lastTime = now
-	tb.tokens += elapsed * tb.rate
-	if tb.tokens > tb.burst {
-		tb.tokens = tb.burst
+	if elapsed > 0 {
+		tb.tokens += elapsed * tb.rate
+		if tb.tokens > tb.burst {
+			tb.tokens = tb.burst
+		}
 	}
 	if tb.tokens < 1 {
 		return false
@@ -146,6 +221,7 @@ type Client struct {
 	qMu         sync.Mutex
 	queuedBytes int
 	maxQBytes   int
+	qNotify     chan struct{}
 
 	abortMu     sync.Mutex
 	abortCode   websocket.StatusCode
@@ -154,6 +230,13 @@ type Client struct {
 
 	onBeforeWrite func(ctx context.Context, deviceID string)
 	closeOnce     sync.Once
+}
+
+func (c *Client) notifyDrainLocked() {
+	if c.qNotify != nil {
+		close(c.qNotify)
+		c.qNotify = nil
+	}
 }
 
 // enqueue is strictly non-blocking and NEVER performs network I/O or waits for a
@@ -178,6 +261,50 @@ func (c *Client) enqueue(data []byte) bool {
 		c.qMu.Unlock()
 		c.abortAsync(websocket.StatusPolicyViolation, "slow consumer queue full")
 		return false
+	}
+}
+
+// enqueueWait blocks until queuedBytes+len(data) fits within maxQBytes/2
+// (or queuedBytes == 0 to allow a single large valid frame without deadlocking)
+// and sendCh has headroom (len(sendCh) < max(1, cap(sendCh)/2)), or c.ctx is
+// cancelled.
+func (c *Client) enqueueWait(data []byte) bool {
+	budget := c.maxQBytes / 2
+	if budget <= 0 {
+		budget = c.maxQBytes
+	}
+	slotBudget := cap(c.sendCh) / 2
+	if slotBudget < 1 {
+		slotBudget = 1
+	}
+
+	for {
+		c.qMu.Lock()
+		if c.ctx.Err() != nil {
+			c.qMu.Unlock()
+			return false
+		}
+		if len(c.sendCh) < slotBudget && (c.queuedBytes == 0 || c.queuedBytes+len(data) <= budget) {
+			select {
+			case c.sendCh <- data:
+				c.queuedBytes += len(data)
+				c.qMu.Unlock()
+				return true
+			default:
+			}
+		}
+		ch := c.qNotify
+		if ch == nil {
+			ch = make(chan struct{})
+			c.qNotify = ch
+		}
+		c.qMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-c.ctx.Done():
+			return false
+		}
 	}
 }
 
@@ -226,6 +353,7 @@ func (c *Client) writeLoop(writeTimeout, pingInterval time.Duration) {
 		case data := <-c.sendCh:
 			c.qMu.Lock()
 			c.queuedBytes -= len(data)
+			c.notifyDrainLocked()
 			c.qMu.Unlock()
 
 			if c.onBeforeWrite != nil {
@@ -283,6 +411,12 @@ type Hub struct {
 	totalSessions int
 	pendingSem    chan struct{}
 	authLimiter   *tokenBucket
+	accounts      *AccountStore
+	inbox         *InboxStore
+	now           func() time.Time
+	stopCh        chan struct{}
+	closeOnce     sync.Once
+	bgWG          sync.WaitGroup
 }
 
 func NewHub(cfg HubConfig) (*Hub, error) {
@@ -299,18 +433,86 @@ func NewHub(cfg HubConfig) (*Hub, error) {
 		cfg.AuthRatePerSec = 20
 		cfg.AuthBurst = 40
 	}
+	nowFn := cfg.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	accounts, err := newAccountStore(cfg)
+	if err != nil {
+		return nil, err
+	}
+	inbox, err := newInboxStore(cfg)
+	if err != nil {
+		return nil, err
+	}
 
 	h := &Hub{
 		cfg:         cfg,
 		registry:    make(map[string]*RoomRecord),
 		sessions:    make(map[string]*RoomSession),
 		pendingSem:  make(chan struct{}, cfg.MaxPendingAuth),
-		authLimiter: newTokenBucket(cfg.AuthRatePerSec, cfg.AuthBurst),
+		authLimiter: newTokenBucketWithClock(cfg.AuthRatePerSec, cfg.AuthBurst, nowFn),
+		accounts:    accounts,
+		inbox:       inbox,
+		now:         nowFn,
+		stopCh:      make(chan struct{}),
 	}
 	if err := h.loadState(); err != nil {
 		return nil, err
 	}
+	// P2-10: Reconcile inbox against any revoked members loaded from relay state.
+	for roomID, reg := range h.registry {
+		for devID, m := range reg.Members {
+			if m.Revoked {
+				h.inbox.PurgeMember(roomID, devID)
+			}
+		}
+	}
+	_ = h.inbox.Flush()
+
+	if cfg.InboxCleanupInterval > 0 {
+		h.bgWG.Add(1)
+		go func(interval time.Duration) {
+			defer h.bgWG.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-h.stopCh:
+					return
+				case <-ticker.C:
+					h.inbox.PruneExpired()
+					h.accounts.PruneExpired()
+				}
+			}
+		}(cfg.InboxCleanupInterval)
+	}
+	if cfg.InboxFlushInterval > 0 && strings.TrimSpace(cfg.InboxStateFile) != "" {
+		h.bgWG.Add(1)
+		go func(interval time.Duration) {
+			defer h.bgWG.Done()
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-h.stopCh:
+					return
+				case <-ticker.C:
+					_ = h.inbox.Flush()
+				}
+			}
+		}(cfg.InboxFlushInterval)
+	}
 	return h, nil
+}
+
+func (h *Hub) Close() {
+	h.closeOnce.Do(func() {
+		close(h.stopCh)
+	})
+	h.bgWG.Wait()
+	_ = h.inbox.Flush()
 }
 
 func (h *Hub) loadState() error {
@@ -364,14 +566,7 @@ func (h *Hub) saveStateLocked() error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(h.cfg.StateFilePath), 0o700); err != nil {
-		return err
-	}
-	tmp := h.cfg.StateFilePath + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, h.cfg.StateFilePath)
+	return atomicWriteFile0600(h.cfg.StateFilePath, raw)
 }
 
 var (
@@ -547,6 +742,9 @@ func (h *Hub) revokeMember(actor *Client, targetDeviceID string) error {
 			kicked = target
 		}
 	}
+	// Lock order: h.mu -> inbox.mu. Purging while holding h.mu.Lock prevents any
+	// concurrent relay() from storing an item for or from the revoked member.
+	h.inbox.PurgeMember(actor.roomID, targetDeviceID)
 	h.mu.Unlock()
 
 	if kicked != nil {
@@ -608,6 +806,40 @@ func (h *Hub) broadcastPeers(roomID string) {
 	}
 }
 
+func (h *Hub) sendInboxAckToSender(sender *Client, env Envelope) {
+	data, err := json.Marshal(env)
+	if err != nil {
+		return
+	}
+	sender.enqueue(data)
+}
+
+func (h *Hub) pushStoredInboxIfOnline(item InboxItem) {
+	h.mu.RLock()
+	var target *Client
+	if sess, ok := h.sessions[item.RoomID]; ok {
+		target = sess.clients[item.TargetDeviceID]
+	}
+	h.mu.RUnlock()
+	if target == nil {
+		return
+	}
+	inboxData, err := json.Marshal(Envelope{
+		Type:            "inbox",
+		ProtocolVersion: protocolVersion,
+		RoomID:          item.RoomID,
+		FromDeviceID:    item.FromDeviceID,
+		TargetDeviceID:  item.TargetDeviceID,
+		InboxID:         item.InboxID,
+		StoredAt:        item.StoredAt,
+		Payload:         item.Payload,
+	})
+	if err != nil {
+		return
+	}
+	target.enqueue(inboxData)
+}
+
 func (h *Hub) relay(sender *Client, env Envelope) {
 	out := Envelope{
 		Type:            "relay",
@@ -640,11 +872,117 @@ func (h *Hub) relay(sender *Client, env Envelope) {
 			}
 		}
 	}
+
+	if len(targets) > 0 {
+		h.mu.RUnlock()
+		for _, target := range targets {
+			target.enqueue(data)
+		}
+		return
+	}
+
+	if !env.StoreIfOffline {
+		h.mu.RUnlock()
+		return
+	}
+	if !validIdentifier(env.InboxID, 4, maxIDLen) {
+		h.mu.RUnlock()
+		h.sendInboxAckToSender(sender, Envelope{
+			Type:            "inbox_rejected",
+			ProtocolVersion: protocolVersion,
+			InboxID:         env.InboxID,
+			TargetDeviceID:  env.TargetDeviceID,
+			Error:           "invalid_inbox_id",
+		})
+		return
+	}
+
+	// Lock order: h.mu -> inbox.mu. Check both sender and target are active
+	// (non-revoked) room members and store while holding h.mu.RLock to eliminate TOCTOU.
+	canStoreOffline := false
+	if env.TargetDeviceID != "" && env.TargetDeviceID != sender.info.DeviceID {
+		if reg, regOk := h.registry[sender.roomID]; regOk {
+			senderMem, senderOk := reg.Members[sender.info.DeviceID]
+			targetMem, targetOk := reg.Members[env.TargetDeviceID]
+			if senderOk && !senderMem.Revoked && targetOk && !targetMem.Revoked {
+				canStoreOffline = true
+			}
+		}
+	}
+	if !canStoreOffline {
+		h.mu.RUnlock()
+		h.sendInboxAckToSender(sender, Envelope{
+			Type:            "inbox_rejected",
+			ProtocolVersion: protocolVersion,
+			InboxID:         env.InboxID,
+			TargetDeviceID:  env.TargetDeviceID,
+			Error:           errInboxNotMember.Error(),
+		})
+		return
+	}
+
+	storedAt, storeErr := h.inbox.Store(sender.roomID, sender.info.DeviceID, env.TargetDeviceID, env.InboxID, env.Payload)
 	h.mu.RUnlock()
 
-	for _, target := range targets {
-		target.enqueue(data)
+	if storeErr != nil {
+		h.sendInboxAckToSender(sender, Envelope{
+			Type:            "inbox_rejected",
+			ProtocolVersion: protocolVersion,
+			InboxID:         env.InboxID,
+			TargetDeviceID:  env.TargetDeviceID,
+			Error:           errInboxQuota.Error(),
+		})
+		return
 	}
+
+	// P2-9: Re-check if target came online right after Store and push immediately
+	// before acknowledging inbox_stored to the sender.
+	h.pushStoredInboxIfOnline(InboxItem{
+		RoomID:         sender.roomID,
+		FromDeviceID:   sender.info.DeviceID,
+		TargetDeviceID: env.TargetDeviceID,
+		InboxID:        env.InboxID,
+		StoredAt:       storedAt,
+		Payload:        env.Payload,
+	})
+
+	h.sendInboxAckToSender(sender, Envelope{
+		Type:            "inbox_stored",
+		ProtocolVersion: protocolVersion,
+		InboxID:         env.InboxID,
+		TargetDeviceID:  env.TargetDeviceID,
+	})
+}
+
+func (h *Hub) deliverInbox(c *Client) {
+	items := h.inbox.Snapshot(c.roomID, c.info.DeviceID)
+	if len(items) == 0 {
+		return
+	}
+	go func() {
+		for _, item := range items {
+			data, err := json.Marshal(Envelope{
+				Type:            "inbox",
+				ProtocolVersion: protocolVersion,
+				RoomID:          item.RoomID,
+				FromDeviceID:    item.FromDeviceID,
+				TargetDeviceID:  item.TargetDeviceID,
+				InboxID:         item.InboxID,
+				StoredAt:        item.StoredAt,
+				Payload:         item.Payload,
+			})
+			if err != nil {
+				continue
+			}
+			if !c.enqueueWait(data) {
+				return
+			}
+		}
+	}()
+}
+
+func (h *Hub) ackInbox(c *Client, inboxID string) {
+	h.inbox.Ack(c.roomID, c.info.DeviceID, inboxID)
 }
 
 func validIdentifier(s string, minLen, maxLen int) bool {
@@ -671,9 +1009,11 @@ func newMux(hub *Hub) *http.ServeMux {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":          "ok",
 			"protocolVersion": protocolVersion,
-			"time":            time.Now().UTC().Format(time.RFC3339),
+			"time":            hub.now().UTC().Format(time.RFC3339),
 		})
 	})
+
+	hub.accounts.registerRoutes(mux)
 
 	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.RawQuery != "" {
@@ -770,14 +1110,14 @@ func newMux(hub *Hub) *http.ServeMux {
 				DeviceName: deviceName,
 				Platform:   platform,
 				PublicKey:  publicKey,
-				JoinedAt:   time.Now().UTC().Format(time.RFC3339),
+				JoinedAt:   hub.now().UTC().Format(time.RFC3339),
 			},
 			deviceAuthHash: sha256.Sum256([]byte(deviceAuth)),
 			conn:           conn,
 			sendCh:         make(chan []byte, hub.cfg.SendQueueSize),
 			ctx:            clientCtx,
 			cancel:         clientCancel,
-			limiter:        newTokenBucket(hub.cfg.RateLimitPerSec, hub.cfg.RateBurst),
+			limiter:        newTokenBucketWithClock(hub.cfg.RateLimitPerSec, hub.cfg.RateBurst, hub.now),
 			maxQBytes:      hub.cfg.SendQueueMaxBytes,
 			onBeforeWrite:  hub.cfg.onBeforeWrite,
 		}
@@ -806,6 +1146,7 @@ func newMux(hub *Hub) *http.ServeMux {
 		conn.SetReadLimit(hub.cfg.MaxMessageBytes)
 
 		go client.writeLoop(hub.cfg.WriteTimeout, hub.cfg.PingInterval)
+		hub.deliverInbox(client)
 		defer hub.unregister(client)
 
 		for {
@@ -832,6 +1173,10 @@ func newMux(hub *Hub) *http.ServeMux {
 			case "relay":
 				if len(env.Payload) > 0 && (env.TargetDeviceID == "" || validIdentifier(env.TargetDeviceID, 4, maxIDLen)) {
 					hub.relay(client, env)
+				}
+			case "inbox_ack":
+				if validIdentifier(env.InboxID, 4, maxIDLen) {
+					hub.ackInbox(client, env.InboxID)
 				}
 			case "revoke":
 				if validIdentifier(env.RevokeDeviceID, 4, maxIDLen) {
@@ -915,11 +1260,13 @@ func main() {
 	hubCfg := DefaultHubConfig()
 	hubCfg.StateFilePath = rtCfg.StateFilePath
 	hubCfg.AllowedOriginGlobs = rtCfg.AllowedOrigins
+	hubCfg.InboxCleanupInterval = 10 * time.Minute
 
 	hub, err := NewHub(hubCfg)
 	if err != nil {
 		log.Fatal(err)
 	}
+	defer hub.Close()
 
 	srv := &http.Server{
 		Addr:              rtCfg.ListenAddr,
@@ -928,16 +1275,30 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 	}
 
-	if rtCfg.TLSCertFile != "" {
-		log.Printf("FOTA relay server (TLS/WSS) listening on %s", srv.Addr)
-		if err := srv.ListenAndServeTLS(rtCfg.TLSCertFile, rtCfg.TLSKeyFile); err != nil {
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if rtCfg.TLSCertFile != "" {
+			log.Printf("FOTA relay server (TLS/WSS) listening on %s", srv.Addr)
+			errCh <- srv.ListenAndServeTLS(rtCfg.TLSCertFile, rtCfg.TLSKeyFile)
+			return
+		}
+		log.Printf("FOTA relay server listening on %s (plaintext behind local/private TLS terminator)", srv.Addr)
+		errCh <- srv.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			hub.Close()
 			log.Fatal(err)
 		}
-		return
-	}
-
-	log.Printf("FOTA relay server listening on %s (plaintext behind local/private TLS terminator)", srv.Addr)
-	if err := srv.ListenAndServe(); err != nil {
-		log.Fatal(err)
+	case <-sigCtx.Done():
+		log.Printf("FOTA relay server shutting down...")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
 	}
 }

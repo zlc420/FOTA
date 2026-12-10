@@ -290,6 +290,7 @@ class QuickPairingService {
 
   ActivePairingCode? _activeSession;
   Timer? _expiryTimer;
+  bool _autoRefreshSuspended = false;
   int _nextSessionId = 0;
   bool _disposed = false;
   final Map<String, _PendingSpake2Handshake> _pendingHandshakes = {};
@@ -319,6 +320,34 @@ class QuickPairingService {
   }
 
   bool get hasActiveSession => activeSession != null;
+  bool get hasExpiryTimer => _expiryTimer != null;
+
+  void suspendAutoRefresh() {
+    _autoRefreshSuspended = true;
+    _expiryTimer?.cancel();
+    _expiryTimer = null;
+  }
+
+  void resumeAutoRefresh() {
+    if (!_autoRefreshSuspended) return;
+    _autoRefreshSuspended = false;
+    if (_disposed) return;
+    final session = _activeSession;
+    if (session != null) {
+      final now = DateTime.now();
+      if (session.isValidAt(now, maxFailures: maxFailures)) {
+        _expiryTimer?.cancel();
+        _expiryTimer = Timer(
+          session.remainingAt(now),
+          () => _handleSessionExpired(session),
+        );
+      } else {
+        _handleSessionExpired(session);
+      }
+    } else if (shouldAutoRefreshOnExpiry?.call() ?? false) {
+      unawaited(refreshCode());
+    }
+  }
 
   Future<ActivePairingCode> ensureActiveCode() async {
     final current = activeSession;
@@ -338,7 +367,7 @@ class QuickPairingService {
       expiresAt: now.add(codeTtl),
     );
     _activeSession = session;
-    if (!_disposed) {
+    if (!_disposed && !_autoRefreshSuspended) {
       _expiryTimer = Timer(codeTtl, () => _handleSessionExpired(session));
     }
     onSessionChanged?.call();
@@ -353,7 +382,7 @@ class QuickPairingService {
     _activeSession = null;
     _expiryTimer = null;
     _pendingHandshakes.clear();
-    if (shouldAutoRefreshOnExpiry?.call() ?? false) {
+    if (!_autoRefreshSuspended && (shouldAutoRefreshOnExpiry?.call() ?? false)) {
       unawaited(refreshCode());
     } else {
       onSessionChanged?.call();

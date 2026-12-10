@@ -74,7 +74,7 @@ class TransferAuthMetadata {
         (recipientId.isNotEmpty && !AppSettings.isValidIdentifier(recipientId))) {
       throw const CipherAuthenticationException('Invalid identifier bounds or charset');
     }
-    if (kind != 'text') {
+    if (kind != 'text' && kind != 'inbox_text') {
       throw const CipherAuthenticationException('Unsupported kind');
     }
     if (sentAtMs <= 0) {

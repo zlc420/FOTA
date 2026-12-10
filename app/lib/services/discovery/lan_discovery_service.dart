@@ -180,10 +180,11 @@ class LanDiscoveryService {
       failed.close();
     } catch (_) {}
     _listenerSocket = null;
+    if (_backgroundMode) return;
     _rebindTimer?.cancel();
     _rebindTimer = Timer(const Duration(milliseconds: 30), () async {
       _rebindTimer = null;
-      if (gen != _runGen || _listenerSocket != null) return;
+      if (gen != _runGen || _listenerSocket != null || _backgroundMode) return;
       final s = _settings;
       if (s == null) return;
       try {
@@ -255,21 +256,19 @@ class LanDiscoveryService {
   }
 
   /// Switches LAN discovery between foreground (5s multi-NIC broadcast with
-  /// MulticastLock held) and background (60s unicast-only keepalive to known
-  /// paired peers with MulticastLock released for minimal battery drain).
+  /// MulticastLock held) and background (zero periodic timers, passive socket
+  /// listen only, MulticastLock released for zero background wakeups).
   Future<void> setBackgroundMode(bool background) async {
     if (_backgroundMode == background) return;
     _backgroundMode = background;
     if (background) {
+      _announceTimer?.cancel();
+      _announceTimer = null;
+      _cleanupTimer?.cancel();
+      _cleanupTimer = null;
+      _rebindTimer?.cancel();
+      _rebindTimer = null;
       await _releaseLockIfHeld();
-      if (_listenerSocket != null && _backgroundMode) {
-        final gen = _runGen;
-        _announceTimer?.cancel();
-        _announceTimer = Timer.periodic(
-          ProtocolConstants.backgroundAnnounceInterval,
-          (_) => unawaited(_broadcastAnnounce(gen)),
-        );
-      }
       return;
     }
 
@@ -282,12 +281,30 @@ class LanDiscoveryService {
         }
         return;
       }
+      final now = DateTime.now();
+      for (final id in _lastSeen.keys.toList(growable: false)) {
+        _lastSeen[id] = now;
+      }
       _announceTimer?.cancel();
       _announceTimer = Timer.periodic(
         ProtocolConstants.announceInterval,
         (_) => unawaited(_broadcastAnnounce(gen)),
       );
+      _cleanupTimer?.cancel();
+      _cleanupTimer = Timer.periodic(
+        const Duration(seconds: 5),
+        (_) => _evictExpiredPeers(),
+      );
       await triggerImmediateAnnounce();
+      if (_backgroundMode || gen != _runGen) {
+        if (_backgroundMode) {
+          _announceTimer?.cancel();
+          _announceTimer = null;
+          _cleanupTimer?.cancel();
+          _cleanupTimer = null;
+          await _releaseLockIfHeld();
+        }
+      }
     }
   }
 
@@ -308,6 +325,9 @@ class LanDiscoveryService {
         await _releaseLockIfHeld();
         return;
       }
+      if (_backgroundMode) {
+        await _releaseLockIfHeld();
+      }
     }
 
     try {
@@ -317,16 +337,21 @@ class LanDiscoveryService {
         return;
       }
 
-      await _broadcastAnnounce(gen);
-      if (gen != _runGen || _listenerSocket == null) {
+      if (_backgroundMode) {
+        await _releaseLockIfHeld();
         return;
       }
 
-      final interval = _backgroundMode
-          ? ProtocolConstants.backgroundAnnounceInterval
-          : ProtocolConstants.announceInterval;
+      await _broadcastAnnounce(gen);
+      if (gen != _runGen || _listenerSocket == null || _backgroundMode) {
+        if (_backgroundMode) {
+          await _releaseLockIfHeld();
+        }
+        return;
+      }
+
       _announceTimer = Timer.periodic(
-        interval,
+        ProtocolConstants.announceInterval,
         (_) => unawaited(_broadcastAnnounce(gen)),
       );
       _cleanupTimer = Timer.periodic(

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -13,6 +14,7 @@ import '../../core/platform/platform_bridge.dart';
 import '../../core/storage/clipboard_sync_store.dart';
 import '../../core/storage/replay_store.dart';
 import '../../core/storage/settings_store.dart';
+import '../account/account_service.dart';
 import '../cloud_relay/cloud_relay_service.dart';
 import '../discovery/lan_discovery_service.dart';
 import '../file_transfer/file_transfer_manager.dart';
@@ -65,6 +67,37 @@ class PendingTargetSelection {
   }
 }
 
+class _PeerSpeedTracker {
+  _PeerSpeedTracker(this.lastAt, this.lastBytes);
+
+  DateTime lastAt;
+  int lastBytes;
+}
+
+class _PendingAccountInviteEntry {
+  const _PendingAccountInviteEntry({
+    required this.fromDeviceId,
+    required this.fromDeviceName,
+    required this.platform,
+    required this.publicKey,
+    required this.safetyCode,
+    required this.inviteToken,
+    required this.roomId,
+    required this.pairKey,
+    required this.createdAtMs,
+  });
+
+  final String fromDeviceId;
+  final String fromDeviceName;
+  final DevicePlatform platform;
+  final String publicKey;
+  final String safetyCode;
+  final String inviteToken;
+  final String roomId;
+  final String pairKey;
+  final int createdAtMs;
+}
+
 /// Unified controller orchestrating LAN direct transfer + Cloud encrypted relay,
 /// 8-digit PAKE-grade mutual pairing, chunked E2EE file transfer, per-device
 /// delivery state machine, and platform lifecycle / desktop tray & hotkey hooks.
@@ -76,12 +109,16 @@ class TransferRouter extends ChangeNotifier {
     PayloadCipher? cipher,
     PlatformBridge? platformBridge,
     NetworkInterfaceLister? interfaceLister,
+    AccountService? accountService,
+    DateTime Function()? clock,
+    bool? suspendCloudInBackground,
     Duration cloudAckTimeout = ProtocolConstants.cloudAckTimeout,
     Duration cloudFileChunkAckTimeout =
         ProtocolConstants.cloudFileChunkAckTimeout,
     int cloudMaxSendAttempts = ProtocolConstants.cloudMaxSendAttempts,
     Duration lanRequestTimeout = ProtocolConstants.lanRequestTimeout,
     Duration lanFileChunkTimeout = ProtocolConstants.lanFileChunkTimeout,
+    Duration inboundFileSessionTtl = ProtocolConstants.inboundFileSessionTtl,
     Duration pairingCodeTtl = ProtocolConstants.pairingCodeTtl,
     this.pairingSeekTimeout = const Duration(milliseconds: 650),
     String? officialRelayUrl,
@@ -107,6 +144,10 @@ class TransferRouter extends ChangeNotifier {
         _replayStore = replayStore ?? PrefsReplayStore(),
         _ownsPlatformBridge = platformBridge == null,
         _platformBridge = platformBridge ?? MethodChannelPlatformBridge(),
+        _accountService = accountService ?? AccountService(),
+        _clock = clock ?? DateTime.now,
+        _suspendCloudInBackground = suspendCloudInBackground ??
+            (PlatformAdapter.currentPlatform == DevicePlatform.android),
         _hasExplicitSettings = initialSettings != null,
         _officialRelayUrl =
             (officialRelayUrl ?? ProtocolConstants.officialRelayUrl).trim(),
@@ -150,15 +191,35 @@ class TransferRouter extends ChangeNotifier {
         _platformBridge.quickTileClipboardStream.listen((_) {
       unawaited(_handleQuickTileClipboard());
     });
+    _notificationTapSub = _platformBridge.notificationTapStream.listen((id) {
+      if (_disposed || _notificationTapController.isClosed) return;
+      final trimmed = id.trim();
+      if (trimmed.isEmpty) return;
+      final now = _clock();
+      if (_lastNotificationTapId == trimmed &&
+          _lastNotificationTapAt != null &&
+          now.difference(_lastNotificationTapAt!) < const Duration(seconds: 2)) {
+        return;
+      }
+      _lastNotificationTapId = trimmed;
+      _lastNotificationTapAt = now;
+      _notificationTapController.add(trimmed);
+    });
 
     _inboundGuard = InboundTransferGuard(
       cipher: _cipher,
       replayStore: _replayStore,
+      clock: _clock,
     );
     _inboundFileCoordinator = InboundFileCoordinator(
       cipher: _cipher,
       replayStore: _replayStore,
-      receiveDirectoryProvider: _platformBridge.getDefaultReceiveDirectory,
+      clock: _clock,
+      sessionTtl: inboundFileSessionTtl,
+      receiveDirectoryProvider: () => _platformBridge.getEffectiveReceiveDirectory(
+        custom: _settings.customReceiveDirectory,
+      ),
+      onActiveSessionsChanged: _handleInboundSessionCountChanged,
     );
     _quickPairing = QuickPairingService(
       cipher: _cipher,
@@ -233,6 +294,8 @@ class TransferRouter extends ChangeNotifier {
   final SettingsStore _settingsStore;
   final ReplayStore _replayStore;
   final PlatformBridge _platformBridge;
+  final AccountService _accountService;
+  final bool _suspendCloudInBackground;
   final bool _ownsPlatformBridge;
   final bool _hasExplicitSettings;
   final Duration pairingSeekTimeout;
@@ -263,6 +326,14 @@ class TransferRouter extends ChangeNotifier {
   final Completer<void> _settingsReady = Completer<void>();
   final StreamController<String> _noticeController =
       StreamController<String>.broadcast();
+  final StreamController<TransferNotificationEvent>
+      _transferNotificationController =
+      StreamController<TransferNotificationEvent>.broadcast();
+  final LinkedHashSet<String> _emittedNotificationKeys =
+      LinkedHashSet<String>();
+  final Map<String, PeerLinkState> _peerLinkStates = {};
+  final Map<String, Timer> _peerLinkResetTimers = {};
+  final Map<String, _PeerSpeedTracker> _peerSpeedTrackers = {};
   final Map<String, (String, int)> _lastKnownLan = {};
   final Set<String> _probingPeers = <String>{};
   String? _lastClipboardDigest;
@@ -278,6 +349,22 @@ class TransferRouter extends ChangeNotifier {
   Future<void> _clipboardDigestWriteOp = Future<void>.value();
   int _autoSendInFlight = 0;
   String? _lastSendFailureReason;
+
+  // v0.4 power management & account state
+  final DateTime Function() _clock;
+  bool _appInBackground = false;
+  bool _inLowPower = false;
+  int _inFlightTransfers = 0;
+  int _powerTransitionGen = 0;
+  Timer? _pausedSessionEvictTimer;
+  String _cachedLocalPublicKey = '';
+  final Map<String, _PendingAccountInviteEntry> _pendingAccountInvites =
+      <String, _PendingAccountInviteEntry>{};
+  StreamSubscription<String>? _notificationTapSub;
+  final StreamController<String> _notificationTapController =
+      StreamController<String>.broadcast();
+  String? _lastNotificationTapId;
+  DateTime? _lastNotificationTapAt;
 
   AppSettings _settings;
   SettingsStorageException? _storageError;
@@ -341,10 +428,53 @@ class TransferRouter extends ChangeNotifier {
   List<PendingTargetSelection> get pendingTargetSelections =>
       List<PendingTargetSelection>.unmodifiable(_pendingTargetSelections);
   int get pairingGeneration => _pairingGeneration;
+  String get customReceiveDirectory => _settings.customReceiveDirectory;
+  bool get isAccountLoggedIn =>
+      _settings.accountToken.isNotEmpty && _settings.accountEmail.isNotEmpty;
+  String get accountEmail => _settings.accountEmail;
+
+  List<PendingAccountInvite> get pendingAccountInvites =>
+      List<PendingAccountInvite>.unmodifiable(
+        _pendingAccountInvites.values.map((entry) {
+          final sameGroup = entry.roomId == _settings.roomId &&
+              entry.pairKey == _settings.pairKey;
+          return PendingAccountInvite(
+            fromDeviceId: entry.fromDeviceId,
+            fromDeviceName: entry.fromDeviceName,
+            platform: entry.platform,
+            publicKey: entry.publicKey,
+            safetyCode: entry.safetyCode,
+            inviteToken: entry.inviteToken,
+            createdAtMs: entry.createdAtMs,
+            willReplaceCurrentGroup: !sameGroup && _settings.trustedPeers.isNotEmpty,
+          );
+        }),
+      );
+
+  @visibleForTesting
+  InboundFileCoordinator get debugInboundFileCoordinator =>
+      _inboundFileCoordinator;
+
+  @visibleForTesting
+  bool get isLowPowerIdle =>
+      !_lanDiscovery.hasActiveTimers &&
+      !_quickPairing.hasExpiryTimer &&
+      !_cloudRelay.hasReconnectTimer &&
+      _pausedSessionEvictTimer == null;
 
   /// Short user-facing notices (send results, clipboard sync, receive
   /// errors) that the UI surfaces as snackbars.
   Stream<String> get notices => _noticeController.stream;
+
+  /// Broadcast stream of smart transfer banner / OS notification events.
+  Stream<TransferNotificationEvent> get transferNotifications =>
+      _transferNotificationController.stream;
+
+  /// Stream of notification IDs tapped by the user from OS notifications.
+  Stream<String> get notificationTaps => _notificationTapController.stream;
+
+  /// Queries the platform bridge whether the user's screen is currently idle.
+  Future<bool> isUserScreenIdle() => _platformBridge.isUserScreenIdle();
 
   /// True while a picker-confirmed transfer batch is being transmitted.
   bool get isAutoSending => _autoSendInFlight > 0;
@@ -891,6 +1021,10 @@ class TransferRouter extends ChangeNotifier {
     }
     final gen = _pairingGeneration;
     final digestEpoch = _clipboardDigestEpoch;
+    final nativePayload = await _platformBridge.readClipboardPayload();
+    if (nativePayload != null && nativePayload.isSelf) {
+      return;
+    }
     final text = await _readClipboardSafely();
     if (!isEligible() ||
         gen != _pairingGeneration ||
@@ -1111,17 +1245,34 @@ class TransferRouter extends ChangeNotifier {
     return batch;
   }
 
-  /// Reads the current clipboard and dispatches it via [quickDispatchText]
-  /// (direct send when 1 client is online, target picker when >= 2 are online).
+  /// Reads the current clipboard (file URI on Android or text on all platforms)
+  /// and dispatches it via [quickDispatchFiles] or [quickDispatchText].
   /// Captures `_pairingGeneration` BEFORE reading the clipboard so a pairing
-  /// rotation during `_readClipboardSafely()` never transmits clipboard contents
-  /// to a replacement pairing.
+  /// rotation during clipboard reads never transmits to a replacement pairing.
   Future<void> quickDispatchClipboard() async {
     await _settingsReady.future;
     if (_disposed) return;
     final gen = _pairingGeneration;
     final digestEpoch = _clipboardDigestEpoch;
-    final text = await _readClipboardSafely() ?? '';
+    final payload = await _platformBridge.readClipboardPayload();
+    if (_disposed) return;
+    if (gen != _pairingGeneration) {
+      _emitNotice('发送已取消（配对组已变更）');
+      return;
+    }
+    if (payload != null && payload.isSelf) {
+      return;
+    }
+    if (payload != null && payload.hasFile) {
+      await quickDispatchFiles(
+        <SharedFileAttachment>[payload.file!],
+        waitForPeer: false,
+      );
+      return;
+    }
+    final text = (payload != null && payload.hasText)
+        ? payload.text!
+        : (await _readClipboardSafely() ?? '');
     if (_disposed) return;
     if (gen != _pairingGeneration) {
       _emitNotice('发送已取消（配对组已变更）');
@@ -1136,15 +1287,490 @@ class TransferRouter extends ChangeNotifier {
     );
   }
 
-  /// Opens the native OS file picker (Android `ACTION_OPEN_DOCUMENT` / Windows `GetOpenFileNameW`).
-  Future<SharedFileAttachment?> pickFile() => _platformBridge.pickFile();
+  /// Opens the native OS file picker (Android `ACTION_OPEN_DOCUMENT` /
+  /// `ACTION_PICK_IMAGES`, Windows `GetOpenFileNameW`).
+  Future<SharedFileAttachment?> pickFile({
+    PickFileKind kind = PickFileKind.any,
+  }) =>
+      _platformBridge.pickFile(kind: kind);
+
+  /// Prompts the user to pick a custom receive directory (Windows folder dialog
+  /// or Android SAF `ACTION_OPEN_DOCUMENT_TREE`).
+  Future<String?> pickReceiveDirectory() =>
+      _platformBridge.pickReceiveDirectory();
+
+  /// Returns a human-readable description of the active receive directory.
+  Future<String> describeReceiveDirectory() =>
+      _platformBridge.describeReceiveDirectory(
+        custom: _settings.customReceiveDirectory,
+      );
+
+  /// Persists a custom receive directory path or Android SAF tree URI (pass
+  /// `''` to restore the default receive directory).
+  Future<void> setCustomReceiveDirectory(String pathOrUri) =>
+      _runSettingsOp(() async {
+        if (_disposed || _storageError != null) return;
+        final trimmed = pathOrUri.trim();
+        await _updateSettingsUnlocked(
+          _settings.copyWith(customReceiveDirectory: trimmed),
+          false,
+        );
+        await refreshReceivedFiles();
+      });
+
+  /// Returns total temporary cache bytes across native intake/share caches and
+  /// idle `.staging/` artifacts (never includes formal received files).
+  Future<int> getTempCacheBytes() async {
+    final nativeBytes = await _platformBridge.getNativeTempCacheBytes();
+    final stagingBytes = await _inboundFileCoordinator.stagingBytes();
+    return nativeBytes + stagingBytes;
+  }
+
+  /// Clears FOTA-owned temporary caches and idle `.staging/` artifacts,
+  /// returning total bytes freed.
+  Future<int> clearTempCache() async {
+    final nativeFreed = await _platformBridge.clearNativeTempCache();
+    final stagingFreed = await _inboundFileCoordinator.purgeIdleStaging();
+    return nativeFreed + stagingFreed;
+  }
+
+  /// Returns transfer history records belonging to [deviceId], newest first.
+  List<TransferRecord> historyForPeer(String deviceId) {
+    return List<TransferRecord>.unmodifiable(
+      _history.where((r) => r.peerDeviceId == deviceId),
+    );
+  }
+
+  /// Returns the live [PeerDevice] for [deviceId], or an offline placeholder
+  /// when [deviceId] is an enrolled trusted peer that is currently unreachable.
+  PeerDevice? peerById(String deviceId) {
+    final live = _peers[deviceId];
+    if (live != null) return live;
+    final trusted = _settings.trustedPeers[deviceId];
+    if (trusted != null) {
+      return PeerDevice(
+        deviceId: trusted.deviceId,
+        deviceName: trusted.displayName,
+        platform: trusted.platform,
+        cloudOnline: false,
+      );
+    }
+    return null;
+  }
+
+  /// Returns the current transfer link state for [deviceId] (idle, transferring,
+  /// completed, failed, or offline) for `PeerTransferPage` & `GlassLinkBar`.
+  PeerLinkState linkStateFor(String deviceId) {
+    final active = _peerLinkStates[deviceId];
+    if (active != null) return active;
+    final peer = peerById(deviceId);
+    if (peer != null && (peer.isLanReachable || peer.cloudOnline)) {
+      return PeerLinkState.idle;
+    }
+    return PeerLinkState.offline;
+  }
+
+  void _setPeerLinkState(String deviceId, PeerLinkState state) {
+    if (_disposed) return;
+    _peerLinkResetTimers.remove(deviceId)?.cancel();
+    _peerLinkStates[deviceId] = state;
+    if (state.phase == PeerLinkPhase.completed ||
+        state.phase == PeerLinkPhase.failed) {
+      _peerSpeedTrackers.remove(deviceId);
+      _peerLinkResetTimers[deviceId] = Timer(
+        const Duration(milliseconds: 1500),
+        () {
+          _peerLinkResetTimers.remove(deviceId);
+          if (_disposed) return;
+          if (_peerLinkStates[deviceId] == state) {
+            _peerLinkStates.remove(deviceId);
+            notifyListeners();
+          }
+        },
+      );
+    }
+    notifyListeners();
+  }
+
+  void _updatePeerTransferProgress({
+    required String deviceId,
+    required int completedChunks,
+    required int totalChunks,
+    required int totalBytes,
+    required String? fileName,
+    required TransportChannel channel,
+  }) {
+    if (_disposed) return;
+    final now = DateTime.now();
+    final transferredBytes = totalChunks <= 0
+        ? totalBytes
+        : (completedChunks >= totalChunks
+            ? totalBytes
+            : completedChunks * ProtocolConstants.fileChunkSizeBytes);
+    var bps = 0;
+    final tracker = _peerSpeedTrackers[deviceId];
+    if (tracker == null) {
+      _peerSpeedTrackers[deviceId] = _PeerSpeedTracker(now, transferredBytes);
+    } else {
+      final elapsedMs = now.difference(tracker.lastAt).inMilliseconds;
+      final deltaBytes = transferredBytes - tracker.lastBytes;
+      if (elapsedMs > 0 && deltaBytes > 0) {
+        bps = ((deltaBytes * 1000) / elapsedMs).round();
+        tracker.lastAt = now;
+        tracker.lastBytes = transferredBytes;
+      } else {
+        bps = _peerLinkStates[deviceId]?.bytesPerSecond ?? 0;
+      }
+    }
+    final progress =
+        totalChunks > 0 ? (completedChunks / totalChunks).clamp(0.0, 1.0) : 0.0;
+    _setPeerLinkState(
+      deviceId,
+      PeerLinkState(
+        phase: PeerLinkPhase.transferring,
+        progress: progress,
+        bytesPerSecond: bps,
+        activeFileName: fileName,
+        channel: channel,
+      ),
+    );
+  }
+
+  /// Sends [text] directly to [deviceId] without opening `TargetDevicePickerSheet`
+  /// or mutating [activeTargetSelection].
+  Future<SendResult> sendTextToPeer(String deviceId, String text) async {
+    final peer = peerById(deviceId);
+    if (peer == null) {
+      return const SendResult(message: '目标设备尚未配对', failedCount: 1);
+    }
+    return sendText(text, target: peer);
+  }
+
+  /// Sends [files] directly to [deviceId] without opening `TargetDevicePickerSheet`
+  /// or mutating [activeTargetSelection].
+  Future<SendResult> sendFilesToPeer(
+    String deviceId,
+    List<SharedFileAttachment> files,
+  ) async {
+    if (files.isEmpty) {
+      return const SendResult(message: '未选择文件');
+    }
+    final peer = peerById(deviceId);
+    if (peer == null) {
+      return const SendResult(message: '目标设备尚未配对', failedCount: 1);
+    }
+    var delivered = 0;
+    var failed = 0;
+    SendResult lastResult = const SendResult(message: '');
+    for (final file in files) {
+      if (_disposed) break;
+      lastResult = await sendFile(
+        File(file.path),
+        preferredFileName: file.fileName,
+        mimeHint: file.mimeType,
+        target: peer,
+      );
+      if (lastResult.deliveredCount > 0 && lastResult.failedCount == 0) {
+        delivered++;
+      } else {
+        failed++;
+      }
+    }
+    if (files.length == 1) return lastResult;
+    if (failed == 0) {
+      return SendResult(
+        message: '已发送全部 $delivered 个文件给 ${peer.deviceName}',
+        deliveredCount: delivered,
+        deliveredPeerIds: <String>[deviceId],
+      );
+    }
+    return SendResult(
+      message: '已发送 $delivered/${files.length} 个文件，失败 $failed 个',
+      deliveredCount: delivered,
+      failedCount: failed,
+      deliveredPeerIds: delivered > 0 ? <String>[deviceId] : const <String>[],
+    );
+  }
+
+  // --- v0.4 Email Account & Cross-Device Pairing ---
+
+  Future<void> _refreshCachedLocalPublicKey() async {
+    try {
+      _cachedLocalPublicKey =
+          await _cipher.derivePublicKey(_settings.deviceSigningSeed);
+    } catch (_) {}
+  }
+
+  Future<void> requestAccountCode(String email) {
+    return _accountService.requestCode(
+      relayUrl: _settings.relayUrl,
+      email: email,
+    );
+  }
+
+  Future<void> verifyAccountCode(String email, String code) async {
+    await _settingsReady.future;
+    if (_disposed || _storageError != null) {
+      throw StateError('Router unavailable');
+    }
+    var agreementSeed = _settings.accountAgreementSeed;
+    if (!AppSettings.isValidSecret256(agreementSeed)) {
+      agreementSeed = AppSettings.generateAgreementSeed();
+    }
+    final pubKey = await _cipher.derivePublicKey(_settings.deviceSigningSeed);
+    _cachedLocalPublicKey = pubKey;
+    final agreementKey =
+        await _accountService.deriveAgreementPublicKey(agreementSeed);
+
+    final result = await _accountService.verify(
+      relayUrl: _settings.relayUrl,
+      email: email,
+      code: code,
+      deviceId: _settings.deviceId,
+      deviceName: _settings.deviceName,
+      platform: PlatformAdapter.currentPlatform,
+      publicKey: pubKey,
+      agreementKey: agreementKey,
+    );
+
+    await _runSettingsOp(() async {
+      if (_disposed || _storageError != null) return;
+      await _updateSettingsUnlocked(
+        _settings.copyWith(
+          accountEmail: email.trim().toLowerCase(),
+          accountToken: result.token,
+          accountAgreementSeed: agreementSeed,
+        ),
+        false,
+      );
+    });
+    unawaited(syncAccountInvites());
+  }
+
+  Future<List<AccountDevice>> listAccountDevices() async {
+    if (!isAccountLoggedIn) {
+      return const <AccountDevice>[];
+    }
+    if (_cachedLocalPublicKey.isEmpty) {
+      await _refreshCachedLocalPublicKey();
+    }
+    return _accountService.listDevices(
+      relayUrl: _settings.relayUrl,
+      token: _settings.accountToken,
+    );
+  }
+
+  static const int _accountInviteFreshnessWindowMs = 35 * 60 * 1000;
+
+  Future<TrustedPeer> pairWithAccountDevice(String deviceId) async {
+    if (!isAccountLoggedIn) {
+      throw const AccountServiceException('请先登录邮箱账号');
+    }
+    if (deviceId == _settings.deviceId) {
+      throw const FormatException('不能与本机配对');
+    }
+    final devices = await listAccountDevices();
+    AccountDevice? target;
+    for (final d in devices) {
+      if (d.deviceId == deviceId) {
+        target = d;
+        break;
+      }
+    }
+    if (target == null) {
+      throw const AccountServiceException('未在当前账号下找到目标设备');
+    }
+
+    final peer = TrustedPeer(
+      deviceId: target.deviceId,
+      publicKey: target.publicKey,
+      displayName: target.deviceName,
+      platform: target.platform,
+    );
+
+    var wasAlreadyTrusted = false;
+    await _runSettingsOp(() async {
+      if (_disposed || _storageError != null) return;
+      wasAlreadyTrusted = _settings.trustedPeers.containsKey(peer.deviceId);
+      final updatedPeers = <String, TrustedPeer>{
+        ..._settings.trustedPeers,
+        peer.deviceId: peer,
+      };
+      await _updateSettingsUnlocked(
+        _settings.copyWith(trustedPeers: Map.unmodifiable(updatedPeers)),
+        true,
+      );
+    });
+
+    try {
+      final inviteToken = await exportPairingInvite();
+      final createdAtMs = _clock().toUtc().millisecondsSinceEpoch;
+      final (ciphertext, nonce) = await _accountService.encryptInvite(
+        agreementSeed: _settings.accountAgreementSeed,
+        recipientAgreementKey: target.agreementKey,
+        fromDeviceId: _settings.deviceId,
+        toDeviceId: target.deviceId,
+        inviteToken: inviteToken,
+        createdAtMs: createdAtMs,
+      );
+      await _accountService.sendInvite(
+        relayUrl: _settings.relayUrl,
+        token: _settings.accountToken,
+        toDeviceId: target.deviceId,
+        ciphertext: ciphertext,
+        nonce: nonce,
+        createdAtMs: createdAtMs,
+      );
+      return peer;
+    } catch (_) {
+      if (!wasAlreadyTrusted) {
+        await _runSettingsOp(() async {
+          if (_disposed || _storageError != null) return;
+          if (!_settings.trustedPeers.containsKey(peer.deviceId)) return;
+          final revertedPeers = <String, TrustedPeer>{
+            ..._settings.trustedPeers,
+          }..remove(peer.deviceId);
+          await _updateSettingsUnlocked(
+            _settings.copyWith(trustedPeers: Map.unmodifiable(revertedPeers)),
+            true,
+          );
+        });
+      }
+      rethrow;
+    }
+  }
+
+  Future<int> syncAccountInvites() async {
+    if (_disposed ||
+        !isAccountLoggedIn ||
+        !AppSettings.isValidSecret256(_settings.accountAgreementSeed) ||
+        _settings.relayUrl.trim().isEmpty) {
+      return 0;
+    }
+    try {
+      final invites = await _accountService.pullInvites(
+        relayUrl: _settings.relayUrl,
+        token: _settings.accountToken,
+      );
+      if (invites.isEmpty || _disposed) return 0;
+
+      if (_cachedLocalPublicKey.isEmpty) {
+        await _refreshCachedLocalPublicKey();
+      }
+      final devices = await _accountService.listDevices(
+        relayUrl: _settings.relayUrl,
+        token: _settings.accountToken,
+      );
+      if (_disposed) return 0;
+      final directory = <String, AccountDevice>{
+        for (final d in devices) d.deviceId: d,
+      };
+
+      final nowMs = _clock().toUtc().millisecondsSinceEpoch;
+      var queued = 0;
+      for (final invite in invites) {
+        if ((nowMs - invite.createdAtMs).abs() > _accountInviteFreshnessWindowMs) {
+          continue;
+        }
+        final sender = directory[invite.fromDeviceId];
+        if (sender == null || sender.deviceId == _settings.deviceId) {
+          continue;
+        }
+        try {
+          final decrypted = await _accountService.decryptInvite(
+            agreementSeed: _settings.accountAgreementSeed,
+            senderAgreementKey: sender.agreementKey,
+            fromDeviceId: invite.fromDeviceId,
+            toDeviceId: _settings.deviceId,
+            ciphertext: invite.ciphertext,
+            nonce: invite.nonce,
+            createdAtMs: invite.createdAtMs,
+          );
+          final parsed = PairingInvite.decode(decrypted);
+          if (parsed.deviceId != sender.deviceId ||
+              parsed.publicKey != sender.publicKey) {
+            continue;
+          }
+          _pendingAccountInvites[sender.deviceId] = _PendingAccountInviteEntry(
+            fromDeviceId: sender.deviceId,
+            fromDeviceName: sender.deviceName,
+            platform: sender.platform,
+            publicKey: sender.publicKey,
+            safetyCode: accountSafetyCode(sender),
+            inviteToken: decrypted,
+            roomId: parsed.roomId,
+            pairKey: parsed.pairKey,
+            createdAtMs: invite.createdAtMs,
+          );
+          queued++;
+        } catch (_) {
+          // Ignore tampered or expired invite entries.
+        }
+      }
+      if (queued > 0 && !_disposed) {
+        notifyListeners();
+      }
+      return queued;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<TrustedPeer> acceptAccountInvite(String fromDeviceId) async {
+    final entry = _pendingAccountInvites[fromDeviceId];
+    if (entry == null) {
+      throw const AccountServiceException('未找到待确认的配对邀请');
+    }
+    final peer = await importPairingInvite(entry.inviteToken);
+    _pendingAccountInvites.remove(fromDeviceId);
+    if (!_disposed) {
+      notifyListeners();
+    }
+    return peer;
+  }
+
+  void rejectAccountInvite(String fromDeviceId) {
+    if (_pendingAccountInvites.remove(fromDeviceId) != null && !_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> logoutAccount() async {
+    final relayUrl = _settings.relayUrl;
+    final token = _settings.accountToken;
+    final deviceId = _settings.deviceId;
+    _pendingAccountInvites.clear();
+    if (token.isNotEmpty && relayUrl.trim().isNotEmpty) {
+      await _accountService.logout(
+        relayUrl: relayUrl,
+        token: token,
+        deviceId: deviceId,
+      );
+    }
+    await _runSettingsOp(() async {
+      if (_disposed || _storageError != null) return;
+      await _updateSettingsUnlocked(
+        _settings.copyWith(accountEmail: '', accountToken: ''),
+        false,
+      );
+    });
+  }
+
+  String accountSafetyCode(AccountDevice d) {
+    if (_cachedLocalPublicKey.isEmpty) {
+      return '------';
+    }
+    return AccountService.computeSafetyCode(_cachedLocalPublicKey, d.publicKey);
+  }
 
   /// Refreshes the directory-backed list of received files on disk so files in
-  /// Android `noBackupFilesDir/received_files` or Windows `Downloads\FOTA`
+  /// Android `noBackupFilesDir/received_files` or Windows receive directory
   /// remain accessible across restarts, history clears, or capacity eviction.
   Future<void> refreshReceivedFiles() async {
     if (_disposed) return;
-    final files = await _platformBridge.listReceivedFiles();
+    final files = await _platformBridge.listReceivedFiles(
+      custom: _settings.customReceiveDirectory,
+    );
     if (_disposed) return;
     _receivedFiles = files;
     notifyListeners();
@@ -1173,7 +1799,10 @@ class TransferRouter extends ChangeNotifier {
 
   /// Deletes a received file from the receive directory and synchronizes state.
   Future<bool> deleteReceivedDiskFile(ReceivedDiskFile file) async {
-    final deleted = await _platformBridge.deleteReceivedFile(file.filePath);
+    final deleted = await _platformBridge.deleteReceivedFile(
+      file.filePath,
+      custom: _settings.customReceiveDirectory,
+    );
     if (!deleted || _disposed) return deleted;
     for (var i = 0; i < _history.length; i++) {
       if (_history[i].savedPath == file.filePath) {
@@ -1305,12 +1934,17 @@ class TransferRouter extends ChangeNotifier {
           } catch (_) {}
           notifyListeners();
         }
+        await _refreshCachedLocalPublicKey();
         await _platformBridge.pollSharedText();
         await _platformBridge.pollSharedFile();
         await _platformBridge.pollQuickTileClipboard();
+        await _platformBridge.pollNotificationTap();
         await refreshReceivedFiles();
         if (startNetwork) {
           await startServices();
+        }
+        if (isAccountLoggedIn) {
+          unawaited(syncAccountInvites());
         }
       });
 
@@ -1342,22 +1976,120 @@ class TransferRouter extends ChangeNotifier {
         return ok || !enabled;
       });
 
-  /// Switches LAN discovery into low-power background mode (releasing Android's
-  /// MulticastLock and throttling broadcasts) when the app moves to background.
-  Future<void> handleAppPaused() async {
-    if (_disposed) return;
-    await _lanDiscovery.setBackgroundMode(true);
+  void _cancelPausedSessionEvictTimer() {
+    _pausedSessionEvictTimer?.cancel();
+    _pausedSessionEvictTimer = null;
   }
 
-  /// Re-evaluates LAN & Cloud channels and checks pending share intents when
-  /// the application returns to the foreground.
+  void _schedulePausedSessionEvictIfNeeded() {
+    _cancelPausedSessionEvictTimer();
+    if (_disposed || !_appInBackground || _inLowPower) return;
+    final earliest = _inboundFileCoordinator.earliestSessionExpiry;
+    if (earliest == null) return;
+    final remaining = earliest.difference(_clock());
+    final delay = remaining.isNegative ? Duration.zero : remaining;
+    _pausedSessionEvictTimer = Timer(delay, () {
+      _pausedSessionEvictTimer = null;
+      if (_disposed || !_appInBackground || _inLowPower) return;
+      unawaited(_checkPausedInboundSessions());
+    });
+  }
+
+  Future<void> _checkPausedInboundSessions() async {
+    if (_disposed || !_appInBackground || _inLowPower) return;
+    final remaining =
+        await _inboundFileCoordinator.evictExpiredSessionsAndCount();
+    if (_disposed || !_appInBackground || _inLowPower) return;
+    if (remaining == 0 && _inFlightTransfers == 0) {
+      await _enterLowPower();
+    } else if (remaining > 0) {
+      _schedulePausedSessionEvictIfNeeded();
+    }
+  }
+
+  void _beginInFlightTransfer() {
+    _inFlightTransfers++;
+  }
+
+  void _endInFlightTransfer() {
+    if (_inFlightTransfers > 0) {
+      _inFlightTransfers--;
+    }
+    if (_disposed || !_appInBackground || _inFlightTransfers != 0) return;
+    if (_inboundFileCoordinator.activeSessionCount == 0) {
+      unawaited(_enterLowPower());
+    } else {
+      _schedulePausedSessionEvictIfNeeded();
+    }
+  }
+
+  void _handleInboundSessionCountChanged(int activeCount) {
+    if (_disposed || !_appInBackground) return;
+    if (activeCount == 0 && _inFlightTransfers == 0) {
+      _cancelPausedSessionEvictTimer();
+      unawaited(_enterLowPower());
+    } else if (activeCount > 0 && !_inLowPower && _pausedSessionEvictTimer == null) {
+      _schedulePausedSessionEvictIfNeeded();
+    }
+  }
+
+  Future<void> _enterLowPower() async {
+    if (_disposed || !_appInBackground || _inLowPower) return;
+    _cancelPausedSessionEvictTimer();
+    _inLowPower = true;
+    final gen = ++_powerTransitionGen;
+    await _lanDiscovery.setBackgroundMode(true);
+    if (_disposed || !_appInBackground || gen != _powerTransitionGen) {
+      return;
+    }
+    _quickPairing.suspendAutoRefresh();
+    if (_suspendCloudInBackground) {
+      await _cloudRelay.suspend();
+    }
+  }
+
+  Future<void> _exitLowPower() async {
+    _cancelPausedSessionEvictTimer();
+    _inLowPower = false;
+    _powerTransitionGen++;
+    unawaited(_lanDiscovery.setBackgroundMode(false));
+    _quickPairing.resumeAutoRefresh();
+    if (_cloudRelay.isSuspended &&
+        _settings.routePreference != TransferRoutePreference.lanOnly) {
+      unawaited(_cloudRelay.resume());
+    }
+  }
+
+  /// Marks the app as backgrounded and enters zero-timer low-power mode once
+  /// all in-flight transfers complete.
+  Future<void> handleAppPaused() async {
+    if (_disposed) return;
+    _appInBackground = true;
+    final activeInbound =
+        await _inboundFileCoordinator.evictExpiredSessionsAndCount();
+    if (_disposed || !_appInBackground) return;
+    if (_inFlightTransfers == 0 && activeInbound == 0) {
+      await _enterLowPower();
+    } else if (activeInbound > 0) {
+      _schedulePausedSessionEvictIfNeeded();
+    }
+  }
+
+  /// Exits low-power mode, re-evaluates LAN & Cloud channels, syncs account
+  /// invites, and checks pending share/notification intents on foreground resume.
   Future<void> handleAppResumed() async {
     if (_disposed) return;
-    unawaited(_lanDiscovery.setBackgroundMode(false));
+    _appInBackground = false;
+    _cancelPausedSessionEvictTimer();
+    await _exitLowPower();
     await _platformBridge.pollSharedText();
     await _platformBridge.pollSharedFile();
     await _platformBridge.pollQuickTileClipboard();
+    await _platformBridge.pollNotificationTap();
     await refreshReceivedFiles();
+    if (isAccountLoggedIn) {
+      unawaited(syncAccountInvites());
+    }
     if (_storageError != null) return;
 
     _serviceOp = _serviceOp.then((_) async {
@@ -1424,6 +2156,7 @@ class TransferRouter extends ChangeNotifier {
           await _settingsStore.save(fresh);
         }
         _settings = fresh;
+        await _refreshCachedLocalPublicKey();
         _storageError = null;
         _pairingGeneration++;
         _cancelPendingTargetSelectionsToDraft();
@@ -2012,17 +2745,129 @@ class TransferRouter extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _emitTransferNotification(
+    TransferRecord record,
+    TransferNotificationKind kind,
+  ) {
+    if (_disposed || _transferNotificationController.isClosed) return;
+    final dedupKey = '${record.id}|${kind.name}';
+    if (!_emittedNotificationKeys.add(dedupKey)) return;
+    while (_emittedNotificationKeys.length > 256) {
+      _emittedNotificationKeys.remove(_emittedNotificationKeys.first);
+    }
+
+    final String preview;
+    if (record.kind == TransferKind.file) {
+      preview = record.fileName ?? record.content;
+    } else {
+      final compact = record.content.trim().replaceAll(RegExp(r'\s+'), ' ');
+      final runes = compact.runes;
+      preview = runes.length > 60
+          ? '${String.fromCharCodes(runes.take(60))}…'
+          : compact;
+    }
+
+    final event = TransferNotificationEvent(
+      id: record.id,
+      kind: kind,
+      transferKind: record.kind,
+      peerDeviceId: record.peerDeviceId ?? '',
+      peerName: record.peerName,
+      fileName: record.fileName,
+      savedPath: record.savedPath,
+      mimeType: record.mimeType,
+      preview: preview,
+      createdAt: record.createdAt,
+    );
+    _transferNotificationController.add(event);
+
+    if (kind == TransferNotificationKind.received) {
+      unawaited(_maybeShowSystemNotification(event));
+    }
+  }
+
+  Future<void> _maybeShowSystemNotification(
+    TransferNotificationEvent event,
+  ) async {
+    if (_disposed) return;
+    final platform = PlatformAdapter.currentPlatform;
+    var shouldShow = false;
+    if (platform == DevicePlatform.android) {
+      shouldShow = _appInBackground;
+    } else if (platform == DevicePlatform.windows) {
+      shouldShow = !await _platformBridge.isMainWindowVisible();
+    }
+    if (!shouldShow || _disposed) return;
+    final title = event.transferKind == TransferKind.file
+        ? '收到来自 ${event.peerName} 的文件'
+        : '收到来自 ${event.peerName} 的消息';
+    await _platformBridge.showTransferNotification(
+      id: event.id,
+      title: title,
+      body: event.preview,
+    );
+  }
+
   Future<void> _handleIncomingTransfer(
     TransferRecord record,
     int expectedGen,
   ) async {
     if (_disposed || expectedGen != _pairingGeneration) return;
     _appendHistory(record);
+    if (record.direction == TransferDirection.received) {
+      _emitTransferNotification(record, TransferNotificationKind.received);
+    }
     if (record.direction == TransferDirection.received &&
         record.kind == TransferKind.file) {
-      final files = await _platformBridge.listReceivedFiles();
+      final files = await _platformBridge.listReceivedFiles(
+        custom: _settings.customReceiveDirectory,
+      );
       if (!_disposed) {
         _receivedFiles = files;
+      }
+
+      final customDir = _settings.customReceiveDirectory.trim();
+      final savedPath = record.savedPath;
+      if (!_disposed &&
+          customDir.isNotEmpty &&
+          savedPath != null &&
+          savedPath.isNotEmpty &&
+          (PlatformAdapter.currentPlatform == DevicePlatform.android ||
+              customDir.startsWith('content://'))) {
+        final mirrored = await _platformBridge.mirrorToCustomDirectory(
+          sourcePath: savedPath,
+          fileName: record.fileName ?? 'received_file',
+          mimeType: record.mimeType ?? 'application/octet-stream',
+          treeUri: customDir,
+        );
+        if (mirrored == null && !_disposed) {
+          _emitNotice('自定义存储位置不可用，已保存到默认目录');
+        }
+      }
+
+      if (!_disposed &&
+          _settings.autoCopyFileToClipboard &&
+          savedPath != null &&
+          savedPath.isNotEmpty) {
+        final copyDone = Completer<void>();
+        _incomingClipboardOp = _incomingClipboardOp.then((_) async {
+          try {
+            if (_disposed ||
+                !_settings.autoCopyFileToClipboard ||
+                expectedGen != _pairingGeneration) {
+              return;
+            }
+            await _platformBridge.writeFileToClipboard(
+              path: savedPath,
+              mimeType: record.mimeType ?? 'application/octet-stream',
+            );
+          } catch (_) {
+            // Ignore clipboard errors in headless/test environments.
+          } finally {
+            copyDone.complete();
+          }
+        });
+        await copyDone.future;
       }
     }
     // `clipboardSync` replaces the legacy autoCopyIncomingText switch and is
@@ -2088,12 +2933,29 @@ class TransferRouter extends ChangeNotifier {
     if (_disposed) return;
     final idx = _history.indexWhere((r) => r.id == recordId);
     if (idx < 0) return;
-    _history[idx] = _history[idx].copyWith(
+    final prev = _history[idx];
+    final updated = prev.copyWith(
       channel: channel,
       deliveryStatus: status,
       completedChunks: completedChunks,
       totalChunks: totalChunks,
     );
+    _history[idx] = updated;
+    if (updated.direction == TransferDirection.sent && status != null) {
+      if (status == DeliveryStatus.delivered &&
+          prev.deliveryStatus != DeliveryStatus.delivered) {
+        _emitTransferNotification(
+          updated,
+          TransferNotificationKind.sendCompleted,
+        );
+      } else if (status == DeliveryStatus.failed &&
+          prev.deliveryStatus != DeliveryStatus.failed) {
+        _emitTransferNotification(
+          updated,
+          TransferNotificationKind.sendFailed,
+        );
+      }
+    }
     notifyListeners();
   }
 
@@ -2103,6 +2965,7 @@ class TransferRouter extends ChangeNotifier {
   }) {
     var lanDelivered = 0;
     var cloudDelivered = 0;
+    var submitted = 0;
     var failed = 0;
     final deliveredIds = <String>[];
     for (var i = 0; i < outcomes.length; i++) {
@@ -2116,13 +2979,15 @@ class TransferRouter extends ChangeNotifier {
         } else {
           cloudDelivered++;
         }
+      } else if (status == DeliveryStatus.submitted) {
+        submitted++;
       } else {
         failed++;
       }
     }
 
     final totalDelivered = lanDelivered + cloudDelivered;
-    if (totalDelivered > 0 && failed == 0) {
+    if (totalDelivered > 0 && failed == 0 && submitted == 0) {
       if (lanDelivered > 0 && cloudDelivered > 0) {
         return SendResult(
           message: '对端已接收：局域网直连 $lanDelivered 台 + 云端中转 $cloudDelivered 台',
@@ -2144,10 +3009,26 @@ class TransferRouter extends ChangeNotifier {
       );
     }
 
+    if (submitted > 0 && failed == 0) {
+      if (totalDelivered > 0) {
+        return SendResult(
+          message: '已送达 $totalDelivered 台，另 $submitted 台已存入离线收件箱',
+          deliveredCount: totalDelivered,
+          submittedCount: submitted,
+          deliveredPeerIds: List<String>.unmodifiable(deliveredIds),
+        );
+      }
+      return SendResult(
+        message: '已存入离线收件箱（$submitted 台设备上线后自动送达）',
+        submittedCount: submitted,
+      );
+    }
+
     if (totalDelivered > 0 && failed > 0) {
       return SendResult(
         message: '部分送达：成功 $totalDelivered 台，失败 $failed 台',
         deliveredCount: totalDelivered,
+        submittedCount: submitted,
         failedCount: failed,
         deliveredPeerIds: List<String>.unmodifiable(deliveredIds),
       );
@@ -2157,11 +3038,13 @@ class TransferRouter extends ChangeNotifier {
     if (reason != null) {
       return SendResult(
         message: '发送失败：${_friendlyFailureReason(reason)}（$reason）',
+        submittedCount: submitted,
         failedCount: failed,
       );
     }
     return SendResult(
       message: '发送失败（$failed 台设备均未确认接收），请检查网络状态',
+      submittedCount: submitted,
       failedCount: failed,
     );
   }
@@ -2177,78 +3060,90 @@ class TransferRouter extends ChangeNotifier {
       return const SendResult(message: '发送内容不能为空');
     }
 
-    final snapshotSettings = _settings;
-    final sendGen = _pairingGeneration;
-    final pref = snapshotSettings.routePreference;
+    _beginInFlightTransfer();
+    try {
+      final snapshotSettings = _settings;
+      final sendGen = _pairingGeneration;
+      final pref = snapshotSettings.routePreference;
 
-    if (target != null) {
-      final trusted = snapshotSettings.trustedPeers[target.deviceId];
-      if (trusted == null) {
-        return SendResult(
-          message: '设备「${target.deviceName}」尚未配对，请先输入 8 位配对码连接',
-        );
-      }
-      _lastSendFailureReason = null;
-      final outcome = await _deliverToSinglePeer(
-        snapshotSettings: snapshotSettings,
-        sendGen: sendGen,
-        text: text,
-        peer: target,
-        peerDisplayName: trusted.displayName,
-        pref: pref,
-      );
-      if (outcome.$1 == DeliveryStatus.delivered) {
-        return SendResult(
-          message: '已通过${outcome.$2.label}送达 ${trusted.displayName}',
-          deliveredCount: 1,
-          deliveredPeerIds: <String>[target.deviceId],
-        );
-      }
-      final reason = _lastSendFailureReason;
-      return SendResult(
-        message: reason != null
-            ? '发送给 ${trusted.displayName} 失败：${_friendlyFailureReason(reason)}（$reason）'
-            : '发送给 ${trusted.displayName} 失败（未收到对端确认），请检查网络连接',
-        failedCount: 1,
-      );
-    }
-
-    _lastSendFailureReason = null;
-    if (!_hasReachableTrustedPeer && snapshotSettings.trustedPeers.isNotEmpty) {
-      await _reviveTrustedPeersViaProbe();
-      if (_pairingGeneration != sendGen) {
-        return const SendResult(message: '发送已取消（配对组已变更）');
-      }
-    }
-    final peerSnapshot = _peers.values
-        .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
-        .toList(growable: false);
-    if (peerSnapshot.isEmpty) {
-      return SendResult(
-        message: snapshotSettings.trustedPeers.isEmpty
-            ? '尚未配对设备，请先输入 8 位数字配对码连接'
-            : '已配对设备暂不在线，请确认两台设备已打开 FOTA',
-      );
-    }
-
-    final outcomes = await Future.wait(
-      peerSnapshot.map((peer) {
-        final trusted = snapshotSettings.trustedPeers[peer.deviceId]!;
-        return _deliverToSinglePeer(
+      if (target != null) {
+        final trusted = snapshotSettings.trustedPeers[target.deviceId];
+        if (trusted == null) {
+          return SendResult(
+            message: '设备「${target.deviceName}」尚未配对，请先输入 8 位配对码连接',
+          );
+        }
+        _lastSendFailureReason = null;
+        final outcome = await _deliverToSinglePeer(
           snapshotSettings: snapshotSettings,
           sendGen: sendGen,
           text: text,
-          peer: peer,
+          peer: target,
           peerDisplayName: trusted.displayName,
           pref: pref,
         );
-      }),
-    );
+        if (outcome.$1 == DeliveryStatus.delivered) {
+          return SendResult(
+            message: '已通过${outcome.$2.label}送达 ${trusted.displayName}',
+            deliveredCount: 1,
+            deliveredPeerIds: <String>[target.deviceId],
+          );
+        }
+        if (outcome.$1 == DeliveryStatus.submitted) {
+          return SendResult(
+            message: '已存入离线收件箱，${trusted.displayName} 上线后将自动接收',
+            submittedCount: 1,
+          );
+        }
+        final reason = _lastSendFailureReason;
+        return SendResult(
+          message: reason != null
+              ? '发送给 ${trusted.displayName} 失败：${_friendlyFailureReason(reason)}（$reason）'
+              : '发送给 ${trusted.displayName} 失败（未收到对端确认），请检查网络连接',
+          failedCount: 1,
+        );
+      }
 
-    return _summarizeOutcomes(
-      outcomes,
-      peerIds: peerSnapshot.map((p) => p.deviceId).toList(growable: false),
-    );
+      _lastSendFailureReason = null;
+      if (!_hasReachableTrustedPeer &&
+          snapshotSettings.trustedPeers.isNotEmpty) {
+        await _reviveTrustedPeersViaProbe();
+        if (_pairingGeneration != sendGen) {
+          return const SendResult(message: '发送已取消（配对组已变更）');
+        }
+      }
+      final peerSnapshot = _peers.values
+          .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
+          .toList(growable: false);
+      if (peerSnapshot.isEmpty) {
+        return SendResult(
+          message: snapshotSettings.trustedPeers.isEmpty
+              ? '尚未配对设备，请先输入 8 位数字配对码连接'
+              : '已配对设备暂不在线，请确认两台设备已打开 FOTA',
+        );
+      }
+
+      final outcomes = await Future.wait(
+        peerSnapshot.map((peer) {
+          final trusted = snapshotSettings.trustedPeers[peer.deviceId]!;
+          return _deliverToSinglePeer(
+            snapshotSettings: snapshotSettings,
+            sendGen: sendGen,
+            text: text,
+            peer: peer,
+            peerDisplayName: trusted.displayName,
+            pref: pref,
+          );
+        }),
+      );
+
+      return _summarizeOutcomes(
+        outcomes,
+        peerIds: peerSnapshot.map((p) => p.deviceId).toList(growable: false),
+      );
+    } finally {
+      _endInFlightTransfer();
+    }
   }
 
   /// Streams [file] in 256 KiB E2EE chunks to [target] or all online trusted peers,
@@ -2264,111 +3159,116 @@ class TransferRouter extends ChangeNotifier {
       return SendResult(message: '存储异常：${_storageError!.message}');
     }
 
-    // Capture pairing generation, settings, and target peers BEFORE reading/hashing
-    // the file so changing groups during preparation never redirects the file to a new group!
-    final snapshotSettings = _settings;
-    final sendGen = _pairingGeneration;
-    final pref = snapshotSettings.routePreference;
+    _beginInFlightTransfer();
+    try {
+      // Capture pairing generation, settings, and target peers BEFORE reading/hashing
+      // the file so changing groups during preparation never redirects the file to a new group!
+      final snapshotSettings = _settings;
+      final sendGen = _pairingGeneration;
+      final pref = snapshotSettings.routePreference;
 
-    TrustedPeer? singleTrustedTarget;
-    List<PeerDevice> broadcastPeerSnapshot = const <PeerDevice>[];
-    if (target != null) {
-      singleTrustedTarget = snapshotSettings.trustedPeers[target.deviceId];
-      if (singleTrustedTarget == null) {
-        return SendResult(
-          message: '设备「${target.deviceName}」尚未配对，请先输入 8 位配对码连接',
-        );
-      }
-    } else {
-      _lastSendFailureReason = null;
-      if (!_hasReachableTrustedPeer &&
-          snapshotSettings.trustedPeers.isNotEmpty) {
-        await _reviveTrustedPeersViaProbe();
-        if (_pairingGeneration != sendGen) {
-          return const SendResult(message: '发送已取消（配对组已变更）');
+      TrustedPeer? singleTrustedTarget;
+      List<PeerDevice> broadcastPeerSnapshot = const <PeerDevice>[];
+      if (target != null) {
+        singleTrustedTarget = snapshotSettings.trustedPeers[target.deviceId];
+        if (singleTrustedTarget == null) {
+          return SendResult(
+            message: '设备「${target.deviceName}」尚未配对，请先输入 8 位配对码连接',
+          );
+        }
+      } else {
+        _lastSendFailureReason = null;
+        if (!_hasReachableTrustedPeer &&
+            snapshotSettings.trustedPeers.isNotEmpty) {
+          await _reviveTrustedPeersViaProbe();
+          if (_pairingGeneration != sendGen) {
+            return const SendResult(message: '发送已取消（配对组已变更）');
+          }
+        }
+        broadcastPeerSnapshot = _peers.values
+            .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
+            .toList(growable: false);
+        if (broadcastPeerSnapshot.isEmpty) {
+          return SendResult(
+            message: snapshotSettings.trustedPeers.isEmpty
+                ? '尚未配对设备，请先输入 8 位数字配对码连接'
+                : '已配对设备暂不在线，请确认两台设备已打开 FOTA',
+          );
         }
       }
-      broadcastPeerSnapshot = _peers.values
-          .where((p) => snapshotSettings.trustedPeers.containsKey(p.deviceId))
-          .toList(growable: false);
-      if (broadcastPeerSnapshot.isEmpty) {
+
+      final PreparedOutboundFile prepared;
+      try {
+        prepared = await PreparedOutboundFile.prepare(
+          file: file,
+          cipher: _cipher,
+          preferredFileName: preferredFileName,
+          mimeHint: mimeHint,
+        );
+      } on FileSystemException catch (e) {
+        return SendResult(message: e.message);
+      } catch (e) {
+        return SendResult(message: '准备文件失败：$e');
+      }
+
+      if (_disposed || _storageError != null || _pairingGeneration != sendGen) {
         return SendResult(
-          message: snapshotSettings.trustedPeers.isEmpty
-              ? '尚未配对设备，请先输入 8 位数字配对码连接'
-              : '已配对设备暂不在线，请确认两台设备已打开 FOTA',
+          message: '发送已取消（配对组或通道配置已变更）',
+          failedCount: target != null ? 1 : broadcastPeerSnapshot.length,
         );
       }
-    }
 
-    final PreparedOutboundFile prepared;
-    try {
-      prepared = await PreparedOutboundFile.prepare(
-        file: file,
-        cipher: _cipher,
-        preferredFileName: preferredFileName,
-        mimeHint: mimeHint,
-      );
-    } on FileSystemException catch (e) {
-      return SendResult(message: e.message);
-    } catch (e) {
-      return SendResult(message: '准备文件失败：$e');
-    }
-
-    if (_disposed || _storageError != null || _pairingGeneration != sendGen) {
-      return SendResult(
-        message: '发送已取消（配对组或通道配置已变更）',
-        failedCount: target != null ? 1 : broadcastPeerSnapshot.length,
-      );
-    }
-
-    if (target != null) {
-      final trusted = singleTrustedTarget!;
-      _lastSendFailureReason = null;
-      if (!_settings.trustedPeers.containsKey(target.deviceId)) {
-        return const SendResult(
-          message: '发送已取消（目标设备信任状态已变更）',
-          failedCount: 1,
-        );
-      }
-      final outcome = await _deliverFileToSinglePeer(
-        snapshotSettings: snapshotSettings,
-        sendGen: sendGen,
-        preparedFile: prepared,
-        peer: target,
-        peerDisplayName: trusted.displayName,
-        pref: pref,
-      );
-      if (outcome.$1 == DeliveryStatus.delivered) {
-        return SendResult(
-          message:
-              '文件「${prepared.sanitizedFileName}」已通过${outcome.$2.label}送达 ${trusted.displayName}',
-          deliveredCount: 1,
-        );
-      }
-      final reason = _lastSendFailureReason;
-      return SendResult(
-        message: reason != null
-            ? '发送文件给 ${trusted.displayName} 失败：${_friendlyFailureReason(reason)}（$reason）'
-            : '发送文件给 ${trusted.displayName} 失败，请检查网络连接',
-        failedCount: 1,
-      );
-    }
-
-    final outcomes = await Future.wait(
-      broadcastPeerSnapshot.map((peer) {
-        final trusted = snapshotSettings.trustedPeers[peer.deviceId]!;
-        return _deliverFileToSinglePeer(
+      if (target != null) {
+        final trusted = singleTrustedTarget!;
+        _lastSendFailureReason = null;
+        if (!_settings.trustedPeers.containsKey(target.deviceId)) {
+          return const SendResult(
+            message: '发送已取消（目标设备信任状态已变更）',
+            failedCount: 1,
+          );
+        }
+        final outcome = await _deliverFileToSinglePeer(
           snapshotSettings: snapshotSettings,
           sendGen: sendGen,
           preparedFile: prepared,
-          peer: peer,
+          peer: target,
           peerDisplayName: trusted.displayName,
           pref: pref,
         );
-      }),
-    );
+        if (outcome.$1 == DeliveryStatus.delivered) {
+          return SendResult(
+            message:
+                '文件「${prepared.sanitizedFileName}」已通过${outcome.$2.label}送达 ${trusted.displayName}',
+            deliveredCount: 1,
+          );
+        }
+        final reason = _lastSendFailureReason;
+        return SendResult(
+          message: reason != null
+              ? '发送文件给 ${trusted.displayName} 失败：${_friendlyFailureReason(reason)}（$reason）'
+              : '发送文件给 ${trusted.displayName} 失败，请检查网络连接',
+          failedCount: 1,
+        );
+      }
 
-    return _summarizeOutcomes(outcomes);
+      final outcomes = await Future.wait(
+        broadcastPeerSnapshot.map((peer) {
+          final trusted = snapshotSettings.trustedPeers[peer.deviceId]!;
+          return _deliverFileToSinglePeer(
+            snapshotSettings: snapshotSettings,
+            sendGen: sendGen,
+            preparedFile: prepared,
+            peer: peer,
+            peerDisplayName: trusted.displayName,
+            pref: pref,
+          );
+        }),
+      );
+
+      return _summarizeOutcomes(outcomes);
+    } finally {
+      _endInFlightTransfer();
+    }
   }
 
   bool _canContinueLanSend(int sendGen, String peerDeviceId) {
@@ -2400,12 +3300,20 @@ class TransferRouter extends ChangeNotifier {
         kind: TransferKind.text,
         channel: initialChannel,
         peerName: peerDisplayName,
+        peerDeviceId: peer.deviceId,
         content: text,
         createdAt: DateTime.now(),
         deliveryStatus: DeliveryStatus.pending,
       ),
     );
-    notifyListeners();
+    _setPeerLinkState(
+      peer.deviceId,
+      PeerLinkState(
+        phase: PeerLinkPhase.transferring,
+        progress: 0.0,
+        channel: initialChannel,
+      ),
+    );
 
     if (pref != TransferRoutePreference.cloudOnly && peer.isLanReachable) {
       final lanOk = await _lanTransfer.sendTextDirect(
@@ -2423,6 +3331,14 @@ class TransferRouter extends ChangeNotifier {
           channel: TransportChannel.lan,
           status: DeliveryStatus.delivered,
         );
+        _setPeerLinkState(
+          peer.deviceId,
+          const PeerLinkState(
+            phase: PeerLinkPhase.completed,
+            progress: 1.0,
+            channel: TransportChannel.lan,
+          ),
+        );
         return (DeliveryStatus.delivered, TransportChannel.lan);
       }
       _lastSendFailureReason =
@@ -2433,12 +3349,16 @@ class TransferRouter extends ChangeNotifier {
         _pairingGeneration == sendGen &&
         pref != TransferRoutePreference.lanOnly &&
         _cloudConnected) {
+      final livePeer = _peers[peer.deviceId];
+      final peerCloudOnline = peer.cloudOnline || (livePeer?.cloudOnline ?? false);
+      final useOfflineInbox = !peer.isLanReachable && !peerCloudOnline;
       final cloudOutcome = await _cloudRelay.sendTextRelayWithAck(
         settings: snapshotSettings,
         expectedGeneration: sendGen,
         transferId: transferId,
         text: text,
         targetDeviceId: peer.deviceId,
+        storeIfOffline: useOfflineInbox,
         onSubmitted: () {
           _updateRecordStatus(
             transferId,
@@ -2454,7 +3374,32 @@ class TransferRouter extends ChangeNotifier {
           channel: TransportChannel.cloud,
           status: DeliveryStatus.delivered,
         );
+        _setPeerLinkState(
+          peer.deviceId,
+          const PeerLinkState(
+            phase: PeerLinkPhase.completed,
+            progress: 1.0,
+            channel: TransportChannel.cloud,
+          ),
+        );
         return (DeliveryStatus.delivered, TransportChannel.cloud);
+      }
+
+      if (cloudOutcome == CloudSendOutcome.storedOffline) {
+        _updateRecordStatus(
+          transferId,
+          channel: TransportChannel.cloud,
+          status: DeliveryStatus.submitted,
+        );
+        _setPeerLinkState(
+          peer.deviceId,
+          const PeerLinkState(
+            phase: PeerLinkPhase.completed,
+            progress: 1.0,
+            channel: TransportChannel.cloud,
+          ),
+        );
+        return (DeliveryStatus.submitted, TransportChannel.cloud);
       }
 
       _updateRecordStatus(
@@ -2462,10 +3407,24 @@ class TransferRouter extends ChangeNotifier {
         channel: TransportChannel.cloud,
         status: DeliveryStatus.failed,
       );
+      _setPeerLinkState(
+        peer.deviceId,
+        const PeerLinkState(
+          phase: PeerLinkPhase.failed,
+          channel: TransportChannel.cloud,
+        ),
+      );
       return (DeliveryStatus.failed, TransportChannel.cloud);
     }
 
     _updateRecordStatus(transferId, status: DeliveryStatus.failed);
+    _setPeerLinkState(
+      peer.deviceId,
+      PeerLinkState(
+        phase: PeerLinkPhase.failed,
+        channel: initialChannel,
+      ),
+    );
     return (DeliveryStatus.failed, initialChannel);
   }
 
@@ -2490,6 +3449,7 @@ class TransferRouter extends ChangeNotifier {
         kind: TransferKind.file,
         channel: initialChannel,
         peerName: peerDisplayName,
+        peerDeviceId: peer.deviceId,
         content:
             '${preparedFile.sanitizedFileName} (${SharedFileAttachment.formatBytes(preparedFile.totalBytes)})',
         createdAt: DateTime.now(),
@@ -2501,7 +3461,17 @@ class TransferRouter extends ChangeNotifier {
         totalChunks: preparedFile.totalChunks,
       ),
     );
-    notifyListeners();
+    _peerSpeedTrackers[peer.deviceId] = _PeerSpeedTracker(DateTime.now(), 0);
+    _setPeerLinkState(
+      peer.deviceId,
+      PeerLinkState(
+        phase: PeerLinkPhase.transferring,
+        progress: 0.0,
+        bytesPerSecond: 0,
+        activeFileName: preparedFile.sanitizedFileName,
+        channel: initialChannel,
+      ),
+    );
 
     if (pref != TransferRoutePreference.cloudOnly && peer.isLanReachable) {
       final lanOk = await _lanTransfer.sendFileDirect(
@@ -2518,6 +3488,14 @@ class TransferRouter extends ChangeNotifier {
             completedChunks: done,
             totalChunks: total,
           );
+          _updatePeerTransferProgress(
+            deviceId: peer.deviceId,
+            completedChunks: done,
+            totalChunks: total,
+            totalBytes: preparedFile.totalBytes,
+            fileName: preparedFile.sanitizedFileName,
+            channel: TransportChannel.lan,
+          );
         },
       );
       if (lanOk) {
@@ -2528,6 +3506,15 @@ class TransferRouter extends ChangeNotifier {
           status: DeliveryStatus.delivered,
           completedChunks: preparedFile.totalChunks,
           totalChunks: preparedFile.totalChunks,
+        );
+        _setPeerLinkState(
+          peer.deviceId,
+          PeerLinkState(
+            phase: PeerLinkPhase.completed,
+            progress: 1.0,
+            activeFileName: preparedFile.sanitizedFileName,
+            channel: TransportChannel.lan,
+          ),
         );
         return (DeliveryStatus.delivered, TransportChannel.lan);
       }
@@ -2560,6 +3547,14 @@ class TransferRouter extends ChangeNotifier {
             completedChunks: done,
             totalChunks: total,
           );
+          _updatePeerTransferProgress(
+            deviceId: peer.deviceId,
+            completedChunks: done,
+            totalChunks: total,
+            totalBytes: preparedFile.totalBytes,
+            fileName: preparedFile.sanitizedFileName,
+            channel: TransportChannel.cloud,
+          );
         },
       );
 
@@ -2571,6 +3566,15 @@ class TransferRouter extends ChangeNotifier {
           completedChunks: preparedFile.totalChunks,
           totalChunks: preparedFile.totalChunks,
         );
+        _setPeerLinkState(
+          peer.deviceId,
+          PeerLinkState(
+            phase: PeerLinkPhase.completed,
+            progress: 1.0,
+            activeFileName: preparedFile.sanitizedFileName,
+            channel: TransportChannel.cloud,
+          ),
+        );
         return (DeliveryStatus.delivered, TransportChannel.cloud);
       }
 
@@ -2579,10 +3583,26 @@ class TransferRouter extends ChangeNotifier {
         channel: TransportChannel.cloud,
         status: DeliveryStatus.failed,
       );
+      _setPeerLinkState(
+        peer.deviceId,
+        PeerLinkState(
+          phase: PeerLinkPhase.failed,
+          activeFileName: preparedFile.sanitizedFileName,
+          channel: TransportChannel.cloud,
+        ),
+      );
       return (DeliveryStatus.failed, TransportChannel.cloud);
     }
 
     _updateRecordStatus(transferId, status: DeliveryStatus.failed);
+    _setPeerLinkState(
+      peer.deviceId,
+      PeerLinkState(
+        phase: PeerLinkPhase.failed,
+        activeFileName: preparedFile.sanitizedFileName,
+        channel: initialChannel,
+      ),
+    );
     return (DeliveryStatus.failed, initialChannel);
   }
 
@@ -2626,6 +3646,15 @@ class TransferRouter extends ChangeNotifier {
     if (_disposed) return;
     _disposed = true;
     _pairingGeneration++;
+    _powerTransitionGen++;
+    _cancelPausedSessionEvictTimer();
+    _pendingAccountInvites.clear();
+    for (final timer in _peerLinkResetTimers.values) {
+      timer.cancel();
+    }
+    _peerLinkResetTimers.clear();
+    _peerLinkStates.clear();
+    _peerSpeedTrackers.clear();
     _quickPairing.dispose();
     _pendingTargetSelections.clear();
     unawaited(_sharedTextSub?.cancel());
@@ -2635,7 +3664,10 @@ class TransferRouter extends ChangeNotifier {
     unawaited(_trayQuickSendSub?.cancel());
     unawaited(_quickTileClipboardSub?.cancel());
     unawaited(_clipboardCheckSub?.cancel());
+    unawaited(_notificationTapSub?.cancel());
     unawaited(_noticeController.close());
+    unawaited(_transferNotificationController.close());
+    unawaited(_notificationTapController.close());
     if (!_settingsReady.isCompleted) _settingsReady.complete();
     if (_ownsPlatformBridge) {
       _platformBridge.dispose();

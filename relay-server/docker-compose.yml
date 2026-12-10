@@ -11,6 +11,18 @@ services:
       # Caddy terminates public TLS 1.2+/1.3 (wss://) on ports 80/443.
       ALLOW_INSECURE_WS: "true"
       STATE_FILE: "/data/relay-state.json"
+      ACCOUNT_STATE_FILE: "/data/account-state.json"
+      SERVER_KEY_FILE: "/data/server-key.hex"
+      INBOX_STATE_FILE: "/data/inbox-state.json"
+      INBOX_TTL: "72h"
+      # Trust reverse-proxy X-Forwarded-For only from Docker/Caddy private networks & loopback:
+      TRUSTED_PROXY_CIDRS: "${TRUSTED_PROXY_CIDRS:-127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7}"
+      # Optional SMTP settings to enable email account login & device directory (STARTTLS required):
+      # SMTP_HOST: "${SMTP_HOST:-}"
+      # SMTP_PORT: "${SMTP_PORT:-587}"
+      # SMTP_USER: "${SMTP_USER:-}"
+      # SMTP_PASS: "${SMTP_PASS:-}"
+      # SMTP_FROM: "${SMTP_FROM:-}"
     volumes:
       - fota_relay_data:/data
     networks:

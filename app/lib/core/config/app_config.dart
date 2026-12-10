@@ -46,6 +46,12 @@ class ProtocolConstants {
   static const Duration dedupRetentionWindow = Duration(minutes: 10);
   static const Duration pairingCodeTtl = Duration(minutes: 5);
   static const int maxPairingCodeFailures = 3;
+  static const Duration transferBannerDuration = Duration(seconds: 10);
+  static const Duration userIdleThreshold = Duration(seconds: 15);
+  static const Duration presencePollInterval = Duration(seconds: 1);
+  static const Duration inboxFreshnessWindow = Duration(hours: 72, minutes: 5);
+  static const Duration inboxDedupRetentionWindow =
+      Duration(hours: 72, minutes: 10);
 }
 
 enum TransferRoutePreference {
@@ -226,6 +232,11 @@ class AppSettings {
     this.minimizeToTray = true,
     this.enableGlobalHotkey = true,
     this.autoStartOnBoot = false,
+    this.customReceiveDirectory = '',
+    this.autoCopyFileToClipboard = false,
+    this.accountEmail = '',
+    this.accountToken = '',
+    this.accountAgreementSeed = '',
     this.discoveryPort = ProtocolConstants.defaultDiscoveryPort,
     this.httpPort = ProtocolConstants.defaultHttpPort,
   });
@@ -247,6 +258,11 @@ class AppSettings {
   final bool minimizeToTray;
   final bool enableGlobalHotkey;
   final bool autoStartOnBoot;
+  final String customReceiveDirectory;
+  final bool autoCopyFileToClipboard;
+  final String accountEmail;
+  final String accountToken;
+  final String accountAgreementSeed;
   final int discoveryPort;
   final int httpPort;
 
@@ -365,6 +381,9 @@ class AppSettings {
   static String generateSigningSeed() =>
       base64UrlEncode(_randomBytes(32)).replaceAll('=', '');
 
+  static String generateAgreementSeed() =>
+      base64UrlEncode(_randomBytes(32)).replaceAll('=', '');
+
   static bool isLoopbackHost(String host) {
     final lower = host.toLowerCase();
     return lower == 'localhost' || lower == '127.0.0.1' || lower == '::1';
@@ -394,6 +413,20 @@ class AppSettings {
     return RelayUrlValidationResult.ok(uri);
   }
 
+  /// Derives the HTTP(S) API base URI from a validated WebSocket [rawRelayUrl]
+  /// (`wss://` -> `https://`, loopback `ws://` -> `http://`), clearing any path.
+  static Uri? deriveHttpApiBaseUri(String rawRelayUrl) {
+    final validation = validateRelayUrl(rawRelayUrl);
+    if (!validation.isValid) return null;
+    final wsUri = validation.uri!;
+    final scheme = wsUri.scheme == 'wss' ? 'https' : 'http';
+    return Uri(
+      scheme: scheme,
+      host: wsUri.host,
+      port: wsUri.hasPort ? wsUri.port : null,
+    );
+  }
+
   AppSettings copyWith({
     String? deviceId,
     String? deviceSecret,
@@ -409,6 +442,11 @@ class AppSettings {
     bool? minimizeToTray,
     bool? enableGlobalHotkey,
     bool? autoStartOnBoot,
+    String? customReceiveDirectory,
+    bool? autoCopyFileToClipboard,
+    String? accountEmail,
+    String? accountToken,
+    String? accountAgreementSeed,
     int? discoveryPort,
     int? httpPort,
   }) {
@@ -427,8 +465,21 @@ class AppSettings {
       minimizeToTray: minimizeToTray ?? this.minimizeToTray,
       enableGlobalHotkey: enableGlobalHotkey ?? this.enableGlobalHotkey,
       autoStartOnBoot: autoStartOnBoot ?? this.autoStartOnBoot,
+      customReceiveDirectory:
+          customReceiveDirectory ?? this.customReceiveDirectory,
+      autoCopyFileToClipboard:
+          autoCopyFileToClipboard ?? this.autoCopyFileToClipboard,
+      accountEmail: accountEmail ?? this.accountEmail,
+      accountToken: accountToken ?? this.accountToken,
+      accountAgreementSeed: accountAgreementSeed ?? this.accountAgreementSeed,
       discoveryPort: discoveryPort ?? this.discoveryPort,
       httpPort: httpPort ?? this.httpPort,
     );
   }
+
+  @override
+  String toString() =>
+      'AppSettings(deviceId: $deviceId, deviceName: $deviceName, roomId: $roomId, '
+      'relayUrl: $relayUrl, peers: ${trustedPeers.length}, '
+      'accountLoggedIn: ${accountToken.isNotEmpty})';
 }

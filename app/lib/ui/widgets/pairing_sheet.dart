@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/storage/settings_store.dart';
 import '../../services/router/transfer_router.dart';
 import '../theme/fota_theme.dart';
+import 'account_login_tab.dart';
 
 Future<void> showPairingBottomSheet(
   BuildContext context,
@@ -15,19 +16,50 @@ Future<void> showPairingBottomSheet(
     context: context,
     isScrollControlled: true,
     useSafeArea: true,
-    builder: (sheetCtx) {
-      return Padding(
-        padding: EdgeInsets.only(
-          left: 20,
-          right: 20,
-          top: 12,
-          bottom: MediaQuery.of(sheetCtx).viewInsets.bottom + 24,
-        ),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
+    builder: (sheetCtx) => _PairingBottomSheetBody(
+      router: router,
+      onClose: () {
+        if (Navigator.of(sheetCtx).canPop()) {
+          Navigator.of(sheetCtx).pop();
+        }
+      },
+    ),
+  );
+}
+
+class _PairingBottomSheetBody extends StatefulWidget {
+  const _PairingBottomSheetBody({
+    required this.router,
+    required this.onClose,
+  });
+
+  final TransferRouter router;
+  final VoidCallback onClose;
+
+  @override
+  State<_PairingBottomSheetBody> createState() =>
+      _PairingBottomSheetBodyState();
+}
+
+class _PairingBottomSheetBodyState extends State<_PairingBottomSheetBody> {
+  int _tabIndex = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: EdgeInsets.only(
+        left: 20,
+        right: 20,
+        top: 12,
+        bottom: MediaQuery.of(context).viewInsets.bottom + 24,
+      ),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Center(
+              child: Container(
                 width: 36,
                 height: 4,
                 decoration: BoxDecoration(
@@ -35,42 +67,120 @@ Future<void> showPairingBottomSheet(
                   borderRadius: BorderRadius.circular(999),
                 ),
               ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      '连接新设备',
-                      style: TextStyle(
-                        fontSize: 17,
-                        fontWeight: FontWeight.w700,
-                        color: FotaPalette.textPrimary,
-                      ),
+            ),
+            const SizedBox(height: 16),
+            Row(
+              children: [
+                const Expanded(
+                  child: Text(
+                    '连接新设备',
+                    style: TextStyle(
+                      fontSize: 17,
+                      fontWeight: FontWeight.w700,
+                      color: FotaPalette.textPrimary,
                     ),
                   ),
-                  IconButton(
-                    tooltip: '关闭',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => Navigator.of(sheetCtx).pop(),
-                    icon: const Icon(Icons.close_rounded, size: 20),
+                ),
+                IconButton(
+                  tooltip: '关闭',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: widget.onClose,
+                  icon: const Icon(Icons.close_rounded, size: 20),
+                ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            Container(
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(
+                color: FotaPalette.surfaceMuted,
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: FotaPalette.borderSubtle),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _PairingTabButton(
+                      key: const ValueKey('pairing_tab_code'),
+                      label: '8 位配对码',
+                      selected: _tabIndex == 0,
+                      onTap: () => setState(() => _tabIndex = 0),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Expanded(
+                    child: _PairingTabButton(
+                      key: const ValueKey('pairing_tab_account'),
+                      label: '邮箱账号',
+                      selected: _tabIndex == 1,
+                      onTap: () => setState(() => _tabIndex = 1),
+                    ),
                   ),
                 ],
               ),
-              const SizedBox(height: 8),
+            ),
+            const SizedBox(height: 14),
+            if (_tabIndex == 0)
               QuickPairingBox(
-                router: router,
-                onPairedSuccess: () {
-                  if (Navigator.of(sheetCtx).canPop()) {
-                    Navigator.of(sheetCtx).pop();
-                  }
-                },
+                router: widget.router,
+                onPairedSuccess: widget.onClose,
+              )
+            else
+              AccountLoginTab(
+                router: widget.router,
+                onPairedSuccess: widget.onClose,
               ),
-            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PairingTabButton extends StatelessWidget {
+  const _PairingTabButton({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 8),
+        alignment: Alignment.center,
+        decoration: BoxDecoration(
+          color: selected ? FotaPalette.surfaceCard : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
+          boxShadow: selected
+              ? const [
+                  BoxShadow(
+                    color: Color(0x120F172A),
+                    blurRadius: 6,
+                    offset: Offset(0, 2),
+                  ),
+                ]
+              : null,
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 13.5,
+            fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+            color: selected ? FotaPalette.primary : FotaPalette.textSecondary,
           ),
         ),
-      );
-    },
-  );
+      ),
+    );
+  }
 }
 
 /// Minimal WeChat / Doubao-style 8-digit pairing widget:

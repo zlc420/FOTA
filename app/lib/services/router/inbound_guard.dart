@@ -234,6 +234,160 @@ class InboundTransferGuard {
         kind: TransferKind.text,
         channel: channel,
         peerName: trustedPeer.displayName,
+        peerDeviceId: senderId,
+        content: plaintext,
+        createdAt: now,
+      );
+      return InboundDecision.accepted(record, senderId: senderId);
+    });
+  }
+
+  /// Verifies and accepts an Offline Inbox text message delivered over a
+  /// server `inbox` frame. Requires inner `kind == "inbox_text"` (bound in
+  /// AEAD AAD & Ed25519 signature), enforces a 72h+5m freshness window, and
+  /// isolates replay keys under the `inbox|` prefix for 72h+10m.
+  Future<InboundDecision> verifyAndAcceptInbox({
+    required Map<String, dynamic> message,
+    required AppSettings settings,
+    required String? authenticatedOuterSenderId,
+    bool Function()? isGenerationCurrent,
+  }) async {
+    final version = message['protocolVersion'];
+    if (version is! int || version != ProtocolConstants.protocolVersion) {
+      return const InboundDecision.rejected('unsupported protocol version');
+    }
+
+    if (message['encrypted'] == false) {
+      return const InboundDecision.rejected('plaintext payloads are forbidden');
+    }
+
+    final roomId = message['roomId'];
+    final transferId = message['id'];
+    final senderId = message['senderId'];
+    final recipientId = (message['recipientId'] as String?) ?? '';
+    final kind = message['kind'];
+    final sentAtMs = message['sentAtMs'];
+    final signature = message['senderSignature'];
+    final envelopeRaw = message['envelope'];
+
+    if (roomId is! String ||
+        !AppSettings.isValidIdentifier(roomId) ||
+        roomId != settings.roomId) {
+      return const InboundDecision.rejected('room mismatch');
+    }
+    if (transferId is! String || !AppSettings.isValidIdentifier(transferId)) {
+      return const InboundDecision.rejected('invalid transfer id');
+    }
+    if (senderId is! String ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        senderId == settings.deviceId) {
+      return const InboundDecision.rejected('invalid sender');
+    }
+    if (authenticatedOuterSenderId == null ||
+        authenticatedOuterSenderId != senderId) {
+      return const InboundDecision.rejected(
+        'inbox outer sender mismatch with inner sender',
+      );
+    }
+    if (recipientId.isEmpty ||
+        !AppSettings.isValidIdentifier(recipientId) ||
+        recipientId != settings.deviceId) {
+      return const InboundDecision.rejected('recipient mismatch');
+    }
+    if (kind is! String || kind != 'inbox_text') {
+      return const InboundDecision.rejected('unsupported inbox transfer kind');
+    }
+    if (sentAtMs is! int || sentAtMs <= 0) {
+      return const InboundDecision.rejected('invalid timestamp');
+    }
+    if (signature is! String || signature.isEmpty) {
+      return const InboundDecision.rejected('missing sender signature');
+    }
+    if (envelopeRaw is! Map<String, dynamic>) {
+      return const InboundDecision.rejected('missing encrypted envelope');
+    }
+
+    final trustedPeer = settings.trustedPeers[senderId];
+    if (trustedPeer == null) {
+      return const InboundDecision.rejected('sender device is not paired/trusted');
+    }
+
+    final now = _clock();
+    final sentAt = DateTime.fromMillisecondsSinceEpoch(sentAtMs, isUtc: true);
+    if (now.toUtc().difference(sentAt).abs() >
+        ProtocolConstants.inboxFreshnessWindow) {
+      return const InboundDecision.rejected('inbox message expired or clock skew');
+    }
+
+    final metadata = TransferAuthMetadata(
+      protocolVersion: version,
+      roomId: roomId,
+      senderId: senderId,
+      recipientId: recipientId,
+      transferId: transferId,
+      kind: kind,
+      sentAtMs: sentAtMs,
+    );
+
+    final String plaintext;
+    final String keyEpoch;
+    try {
+      final envelope = EncryptedEnvelope.fromJson(envelopeRaw);
+      await cipher.verifyTransferSignature(
+        publicKey: trustedPeer.publicKey,
+        signature: signature,
+        metadata: metadata,
+        envelope: envelope,
+      );
+      plaintext = await cipher.decryptText(
+        envelope: envelope,
+        pairKey: settings.pairKey,
+        metadata: metadata,
+      );
+      keyEpoch = await cipher.computeKeyEpoch(settings.pairKey);
+    } on CipherAuthenticationException {
+      return const InboundDecision.rejected('authentication failed');
+    }
+
+    return _runSerialized(() async {
+      if (isGenerationCurrent != null && !isGenerationCurrent()) {
+        return const InboundDecision.rejected('stale configuration or channel');
+      }
+
+      final partitionKey = 'inbox|$roomId|$keyEpoch|$senderId|$transferId';
+      final bool isFresh;
+      try {
+        isFresh = await replayStore.checkAndRecord(
+          partitionKey: partitionKey,
+          now: now,
+          retention: ProtocolConstants.inboxDedupRetentionWindow,
+        );
+      } on ReplayCapacityExceededException {
+        return const InboundDecision.rejected('replay capacity exceeded');
+      } catch (_) {
+        return const InboundDecision.rejected('replay store unavailable');
+      }
+
+      if (isGenerationCurrent != null && !isGenerationCurrent()) {
+        return const InboundDecision.rejected(
+          'stale configuration after replay persistence',
+        );
+      }
+
+      if (!isFresh) {
+        return InboundDecision.duplicate(
+          transferId: transferId,
+          senderId: senderId,
+        );
+      }
+
+      final record = TransferRecord(
+        id: transferId,
+        direction: TransferDirection.received,
+        kind: TransferKind.text,
+        channel: TransportChannel.cloud,
+        peerName: trustedPeer.displayName,
+        peerDeviceId: senderId,
         content: plaintext,
         createdAt: now,
       );

@@ -1,0 +1,639 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:fota_app/core/config/app_config.dart';
+import 'package:fota_app/core/crypto/payload_cipher.dart';
+import 'package:fota_app/core/models/models.dart';
+import 'package:fota_app/core/platform/platform_bridge.dart';
+import 'package:fota_app/services/account/account_service.dart';
+import 'package:fota_app/services/cloud_relay/cloud_relay_service.dart';
+import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
+import 'package:fota_app/services/router/inbound_guard.dart';
+import 'package:fota_app/core/storage/replay_store.dart';
+import 'package:fota_app/core/storage/settings_store.dart';
+import 'package:fota_app/services/router/transfer_router.dart';
+
+class _InMemorySettingsStore implements SettingsStore {
+  _InMemorySettingsStore(this._value);
+  AppSettings _value;
+
+  @override
+  Future<AppSettings> loadOrCreate() async => _value;
+
+  @override
+  Future<void> save(AppSettings settings) async {
+    _value = settings;
+  }
+
+  @override
+  Future<AppSettings> resetCredentials() async => _value;
+}
+
+class _FakeAccountService extends AccountService {
+  _FakeAccountService();
+
+  List<AccountDevice> devices = const <AccountDevice>[];
+  List<EncryptedAccountInvite> invites = const <EncryptedAccountInvite>[];
+  bool failSendInvite = false;
+  int sendInviteCalls = 0;
+
+  @override
+  Future<List<AccountDevice>> listDevices({
+    required String relayUrl,
+    required String token,
+  }) async =>
+      devices;
+
+  @override
+  Future<List<EncryptedAccountInvite>> pullInvites({
+    required String relayUrl,
+    required String token,
+  }) async =>
+      invites;
+
+  @override
+  Future<void> sendInvite({
+    required String relayUrl,
+    required String token,
+    required String toDeviceId,
+    required String ciphertext,
+    required String nonce,
+    required int createdAtMs,
+  }) async {
+    sendInviteCalls++;
+    if (failSendInvite) {
+      throw const AccountServiceException('simulated network failure');
+    }
+  }
+
+  @override
+  Future<void> logout({
+    required String relayUrl,
+    required String token,
+    required String deviceId,
+  }) async {}
+}
+
+void main() {
+  group('v0.4 backend review fixes', () {
+    test('D1: syncAccountInvites queues pending invites, rejects >35min replay, supports accept/reject', () async {
+      final cipher = AesGcmPayloadCipher();
+      final accountService = _FakeAccountService();
+      var now = DateTime.utc(2026, 12, 10, 12, 0, 0);
+
+      final seedA = AppSettings.generateSigningSeed();
+      final pubA = await cipher.derivePublicKey(seedA);
+      final agreeSeedA = AppSettings.generateDeviceSecret();
+      final agreePubA = await accountService.deriveAgreementPublicKey(agreeSeedA);
+
+      final seedB = AppSettings.generateSigningSeed();
+      final agreeSeedB = AppSettings.generateDeviceSecret();
+      final agreePubB = await accountService.deriveAgreementPublicKey(agreeSeedB);
+
+      final existingPeer = TrustedPeer(
+        deviceId: 'existing-peer-001',
+        publicKey: pubA,
+        displayName: 'Existing Peer',
+      );
+      final settingsB = AppSettings(
+        deviceId: 'device-b-0001',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: seedB,
+        deviceName: 'Phone B',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: 'wss://relay.example.com/ws',
+        accountEmail: 'user@example.com',
+        accountToken: 'token-b',
+        accountAgreementSeed: agreeSeedB,
+        trustedPeers: {existingPeer.deviceId: existingPeer},
+      );
+
+      final routerB = TransferRouter(
+        initialSettings: settingsB,
+        settingsStore: _InMemorySettingsStore(settingsB),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: NoopPlatformBridge(),
+        accountService: accountService,
+        clock: () => now,
+        autoStart: false,
+      );
+      addTearDown(routerB.dispose);
+
+      final roomA = AppSettings.generateRoomId();
+      final pairKeyA = AppSettings.generatePairKey();
+      final inviteToken = PairingInvite(
+        roomId: roomA,
+        pairKey: pairKeyA,
+        relayUrl: 'wss://relay.example.com/ws',
+        deviceId: 'device-a-0001',
+        publicKey: pubA,
+        displayName: 'Laptop A',
+      ).encode();
+
+      accountService.devices = <AccountDevice>[
+        AccountDevice(
+          deviceId: 'device-a-0001',
+          deviceName: 'Laptop A',
+          platform: DevicePlatform.windows,
+          publicKey: pubA,
+          agreementKey: agreePubA,
+        ),
+      ];
+
+      // 1) Stale invite (36 minutes old) must be rejected.
+      final staleTs = now.subtract(const Duration(minutes: 36)).millisecondsSinceEpoch;
+      final (staleCt, staleNonce) = await accountService.encryptInvite(
+        agreementSeed: agreeSeedA,
+        recipientAgreementKey: agreePubB,
+        fromDeviceId: 'device-a-0001',
+        toDeviceId: 'device-b-0001',
+        inviteToken: inviteToken,
+        createdAtMs: staleTs,
+      );
+      // Future invite (+36 minutes) must also be rejected.
+      final futureTs = now.add(const Duration(minutes: 36)).millisecondsSinceEpoch;
+      final (futureCt, futureNonce) = await accountService.encryptInvite(
+        agreementSeed: agreeSeedA,
+        recipientAgreementKey: agreePubB,
+        fromDeviceId: 'device-a-0001',
+        toDeviceId: 'device-b-0001',
+        inviteToken: inviteToken,
+        createdAtMs: futureTs,
+      );
+
+      accountService.invites = <EncryptedAccountInvite>[
+        EncryptedAccountInvite(
+          fromDeviceId: 'device-a-0001',
+          ciphertext: staleCt,
+          nonce: staleNonce,
+          createdAtMs: staleTs,
+        ),
+        EncryptedAccountInvite(
+          fromDeviceId: 'device-a-0001',
+          ciphertext: futureCt,
+          nonce: futureNonce,
+          createdAtMs: futureTs,
+        ),
+      ];
+
+      expect(await routerB.syncAccountInvites(), 0);
+      expect(routerB.pendingAccountInvites, isEmpty);
+
+      // 2) Fresh invite is queued (NOT silently imported).
+      final freshTs = now.millisecondsSinceEpoch;
+      final (freshCt, freshNonce) = await accountService.encryptInvite(
+        agreementSeed: agreeSeedA,
+        recipientAgreementKey: agreePubB,
+        fromDeviceId: 'device-a-0001',
+        toDeviceId: 'device-b-0001',
+        inviteToken: inviteToken,
+        createdAtMs: freshTs,
+      );
+      accountService.invites = <EncryptedAccountInvite>[
+        EncryptedAccountInvite(
+          fromDeviceId: 'device-a-0001',
+          ciphertext: freshCt,
+          nonce: freshNonce,
+          createdAtMs: freshTs,
+        ),
+      ];
+
+      expect(await routerB.syncAccountInvites(), 1);
+      // Existing group & peers remain untouched until user explicitly accepts.
+      expect(routerB.settings.roomId, settingsB.roomId);
+      expect(routerB.settings.trustedPeers.containsKey('existing-peer-001'), isTrue);
+      expect(routerB.settings.trustedPeers.containsKey('device-a-0001'), isFalse);
+
+      expect(routerB.pendingAccountInvites.length, 1);
+      final pending = routerB.pendingAccountInvites.first;
+      expect(pending.fromDeviceId, 'device-a-0001');
+      expect(pending.fromDeviceName, 'Laptop A');
+      expect(pending.safetyCode.length, 6);
+      expect(pending.safetyCode, isNot('------'));
+      expect(pending.willReplaceCurrentGroup, isTrue);
+
+      // 3) Reject clears queue without modifying settings.
+      routerB.rejectAccountInvite('device-a-0001');
+      expect(routerB.pendingAccountInvites, isEmpty);
+      expect(routerB.settings.roomId, settingsB.roomId);
+
+      // 4) Re-sync and accept imports group & clears queue.
+      expect(await routerB.syncAccountInvites(), 1);
+      final accepted = await routerB.acceptAccountInvite('device-a-0001');
+      expect(accepted.deviceId, 'device-a-0001');
+      expect(routerB.pendingAccountInvites, isEmpty);
+      expect(routerB.settings.roomId, roomA);
+      expect(routerB.settings.pairKey, pairKeyA);
+      expect(routerB.settings.trustedPeers.containsKey('device-a-0001'), isTrue);
+      expect(routerB.settings.trustedPeers.containsKey('existing-peer-001'), isFalse);
+    });
+
+    test('D5: pairWithAccountDevice rolls back trustedPeers when sendInvite fails', () async {
+      final cipher = AesGcmPayloadCipher();
+      final accountService = _FakeAccountService()..failSendInvite = true;
+
+      final seedA = AppSettings.generateSigningSeed();
+      final agreeSeedA = AppSettings.generateDeviceSecret();
+      final seedB = AppSettings.generateSigningSeed();
+      final pubB = await cipher.derivePublicKey(seedB);
+      final agreePubB = await accountService.deriveAgreementPublicKey(
+        AppSettings.generateDeviceSecret(),
+      );
+
+      final settingsA = AppSettings(
+        deviceId: 'device-a-0002',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: seedA,
+        deviceName: 'Laptop A',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: 'wss://relay.example.com/ws',
+        accountEmail: 'user@example.com',
+        accountToken: 'token-a',
+        accountAgreementSeed: agreeSeedA,
+      );
+
+      accountService.devices = <AccountDevice>[
+        AccountDevice(
+          deviceId: 'device-b-0002',
+          deviceName: 'Phone B',
+          platform: DevicePlatform.android,
+          publicKey: pubB,
+          agreementKey: agreePubB,
+        ),
+      ];
+
+      final routerA = TransferRouter(
+        initialSettings: settingsA,
+        settingsStore: _InMemorySettingsStore(settingsA),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: NoopPlatformBridge(),
+        accountService: accountService,
+        autoStart: false,
+      );
+      addTearDown(routerA.dispose);
+
+      await expectLater(
+        routerA.pairWithAccountDevice('device-b-0002'),
+        throwsA(isA<AccountServiceException>()),
+      );
+      expect(routerA.settings.trustedPeers.containsKey('device-b-0002'), isFalse);
+    });
+
+    test('D2: CloudRelayService accepts kind=inbox_text over realtime relay frame and sends signed ACK', () async {
+      final cipher = AesGcmPayloadCipher();
+      final roomId = AppSettings.generateRoomId();
+      final pairKey = AppSettings.generatePairKey();
+      final seedA = AppSettings.generateSigningSeed();
+      final pubA = await cipher.derivePublicKey(seedA);
+      final seedB = AppSettings.generateSigningSeed();
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async => server.close(force: true));
+
+      final ackReceived = Completer<Map<String, dynamic>>();
+      final dupAckReceived = Completer<Map<String, dynamic>>();
+      WebSocket? serverWs;
+      final registered = Completer<void>();
+
+      server.listen((req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        serverWs = ws;
+        ws.listen((raw) {
+          final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+          final type = frame['type'] as String?;
+          if (type == 'auth') {
+            ws.add(jsonEncode({'type': 'peers', 'peers': <dynamic>[]}));
+            if (!registered.isCompleted) registered.complete();
+          } else if (type == 'relay') {
+            final payload = frame['payload'] as Map<String, dynamic>;
+            if (payload['frameKind'] == 'ack') {
+              if (!ackReceived.isCompleted) {
+                ackReceived.complete(payload);
+              } else if (!dupAckReceived.isCompleted) {
+                dupAckReceived.complete(payload);
+              }
+            }
+          }
+        });
+      });
+
+      final settingsB = AppSettings(
+        deviceId: 'device-b-relay',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: seedB,
+        deviceName: 'Phone B',
+        roomId: roomId,
+        pairKey: pairKey,
+        relayUrl: 'ws://127.0.0.1:${server.port}/ws',
+        trustedPeers: {
+          'device-a-relay': TrustedPeer(
+            deviceId: 'device-a-relay',
+            publicKey: pubA,
+            displayName: 'Laptop A',
+          ),
+        },
+      );
+
+      final received = <TransferRecord>[];
+      final relayB = CloudRelayService(
+        cipher: cipher,
+        inboundGuard: InboundTransferGuard(
+          cipher: cipher,
+          replayStore: InMemoryReplayStore(),
+        ),
+        onPeersUpdated: (_) {},
+        onIncomingTransfer: (record, _) async {
+          received.add(record);
+        },
+        onStatusChanged: (_, _) {},
+        isGenerationValid: (_) => true,
+      );
+      addTearDown(relayB.stop);
+
+      await relayB.start(settingsB, settingsGeneration: 1);
+      await registered.future.timeout(const Duration(seconds: 5));
+
+      final sentAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+      final metadata = TransferAuthMetadata(
+        protocolVersion: ProtocolConstants.protocolVersion,
+        roomId: roomId,
+        senderId: 'device-a-relay',
+        recipientId: 'device-b-relay',
+        transferId: 'inbox-realtime-001',
+        kind: 'inbox_text',
+        sentAtMs: sentAtMs,
+      );
+      final envelope = await cipher.encryptText(
+        plaintext: 'hello via realtime inbox_text',
+        pairKey: pairKey,
+        metadata: metadata,
+      );
+      final sig = await cipher.signTransfer(
+        signingSeed: seedA,
+        metadata: metadata,
+        envelope: envelope,
+      );
+
+      final relayFrame = jsonEncode({
+        'type': 'relay',
+        'fromDeviceId': 'device-a-relay',
+        'payload': {
+          'frameKind': 'transfer',
+          'protocolVersion': ProtocolConstants.protocolVersion,
+          'roomId': roomId,
+          'id': 'inbox-realtime-001',
+          'senderId': 'device-a-relay',
+          'recipientId': 'device-b-relay',
+          'kind': 'inbox_text',
+          'sentAtMs': sentAtMs,
+          'encrypted': true,
+          'envelope': envelope.toJson(),
+          'senderSignature': sig,
+        },
+      });
+
+      serverWs!.add(relayFrame);
+      final ack1 = await ackReceived.future.timeout(const Duration(seconds: 5));
+      expect(ack1['status'], 'received');
+      expect(ack1['id'], 'inbox-realtime-001');
+      expect(received.length, 1);
+      expect(received.first.content, 'hello via realtime inbox_text');
+
+      // Re-sending same inbox_text over relay must be deduped and return duplicate ACK.
+      serverWs!.add(relayFrame);
+      final ack2 = await dupAckReceived.future.timeout(const Duration(seconds: 5));
+      expect(ack2['status'], 'duplicate');
+      expect(received.length, 1);
+    });
+
+    test('D3: ghost inbound file session is evicted after TTL on pause and enters low-power idle', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_d3_test_');
+      addTearDown(() async {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+
+      final cipher = AesGcmPayloadCipher();
+      final roomId = AppSettings.generateRoomId();
+      final pairKey = AppSettings.generatePairKey();
+      final seedA = AppSettings.generateSigningSeed();
+      final pubA = await cipher.derivePublicKey(seedA);
+
+      final settingsB = AppSettings(
+        deviceId: 'device-b-d3',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'Phone B',
+        roomId: roomId,
+        pairKey: pairKey,
+        relayUrl: '',
+        routePreference: TransferRoutePreference.lanOnly,
+        trustedPeers: {
+          'device-a-d3': TrustedPeer(
+            deviceId: 'device-a-d3',
+            publicKey: pubA,
+            displayName: 'Laptop A',
+          ),
+        },
+      );
+
+      final router = TransferRouter(
+        initialSettings: settingsB,
+        settingsStore: _InMemorySettingsStore(settingsB),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: NoopPlatformBridge(defaultReceiveDirectory: tempDir.path),
+        suspendCloudInBackground: true,
+        inboundFileSessionTtl: const Duration(milliseconds: 120),
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+
+      final chunk0Bytes = Uint8List(ProtocolConstants.fileChunkSizeBytes);
+      final chunk1Bytes = Uint8List.fromList(utf8.encode('chunk-1-data'));
+      final fullBytes = Uint8List(chunk0Bytes.length + chunk1Bytes.length)
+        ..setRange(0, chunk0Bytes.length, chunk0Bytes)
+        ..setRange(chunk0Bytes.length, chunk0Bytes.length + chunk1Bytes.length, chunk1Bytes);
+      final fullSha = await cipher.computeStreamSha256(
+        Stream<List<int>>.value(fullBytes),
+      );
+      final sentAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+      final meta = FileChunkAuthMetadata(
+        protocolVersion: ProtocolConstants.protocolVersion,
+        roomId: roomId,
+        senderId: 'device-a-d3',
+        recipientId: 'device-b-d3',
+        transferId: 'ghost-file-001',
+        fileName: 'ghost.bin',
+        mimeType: 'application/octet-stream',
+        totalBytes: fullBytes.length,
+        totalChunks: 2,
+        fileSha256: fullSha,
+        chunkIndex: 0,
+        chunkPlainBytes: chunk0Bytes.length,
+        sentAtMs: sentAtMs,
+      );
+      final env = await cipher.encryptFileChunk(
+        clearBytes: chunk0Bytes,
+        pairKey: pairKey,
+        metadata: meta,
+      );
+      final sig = await cipher.signFileChunk(
+        signingSeed: seedA,
+        metadata: meta,
+        envelope: env,
+      );
+
+      final decision = await router.debugInboundFileCoordinator.verifyAndAcceptChunk(
+        message: {
+          'frameKind': 'file_chunk',
+          'protocolVersion': ProtocolConstants.protocolVersion,
+          'roomId': roomId,
+          'id': 'ghost-file-001',
+          'senderId': 'device-a-d3',
+          'recipientId': 'device-b-d3',
+          'kind': 'file',
+          'fileName': 'ghost.bin',
+          'mimeType': 'application/octet-stream',
+          'totalBytes': fullBytes.length,
+          'totalChunks': 2,
+          'fileSha256': fullSha,
+          'chunkIndex': 0,
+          'chunkPlainBytes': chunk0Bytes.length,
+          'sentAtMs': sentAtMs,
+          'encrypted': true,
+          'envelope': env.toJson(),
+          'senderSignature': sig,
+        },
+        settings: settingsB,
+        channel: TransportChannel.lan,
+        authenticatedOuterSenderId: 'device-a-d3',
+      );
+      expect(decision.status, InboundFileChunkStatus.chunkAccepted);
+      expect(router.debugInboundFileCoordinator.activeSessionCount, 1);
+
+      await router.handleAppPaused();
+      // One-shot timer is pending while session is still within TTL.
+      expect(router.isLowPowerIdle, isFalse);
+
+      // After TTL elapses, one-shot timer evicts ghost session and enters low power.
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      expect(router.debugInboundFileCoordinator.activeSessionCount, 0);
+      expect(router.isLowPowerIdle, isTrue);
+    });
+
+    test('D4: purgeIdleStaging reconciles crash .commit.json before deleting', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_d4_test_');
+      addTearDown(() async {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+
+      final cipher = AesGcmPayloadCipher();
+      final replayStore = InMemoryReplayStore();
+      final now = DateTime.utc(2026, 12, 10, 12, 0, 0);
+      final coordinator = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: replayStore,
+        receiveDirectoryProvider: () async => tempDir.path,
+        clock: () => now,
+      );
+
+      final published = File('${tempDir.path}${Platform.pathSeparator}recovered.txt');
+      final content = utf8.encode('published before crash');
+      await published.writeAsBytes(content, flush: true);
+      final sha = await cipher.computeStreamSha256(
+        Stream<List<int>>.value(content),
+      );
+
+      final stagingDir = Directory('${tempDir.path}${Platform.pathSeparator}.staging');
+      await stagingDir.create(recursive: true);
+      final partitionKey = 'room1|epoch1|sender1|tx-crash-001';
+      final journal = File('${stagingDir.path}${Platform.pathSeparator}abc.commit.json');
+      await journal.writeAsString(
+        jsonEncode({
+          'partitionKey': partitionKey,
+          'targetPath': published.path,
+          'totalBytes': content.length,
+          'fileSha256': sha,
+          'expiresAtMs': now.add(const Duration(hours: 1)).millisecondsSinceEpoch,
+        }),
+        flush: true,
+      );
+
+      final freed = await coordinator.purgeIdleStaging();
+      expect(freed, greaterThan(0));
+      expect(await journal.exists(), isFalse);
+      expect(
+        await replayStore.contains(partitionKey: partitionKey, now: now),
+        isTrue,
+      );
+    });
+
+    test('N1 & N8 (Dart): deduplicates notification taps within 2s and skips self clipboard echo', () async {
+      var now = DateTime.utc(2026, 12, 10, 12, 0, 0);
+      var clipboardReadCalls = 0;
+      final bridge = NoopPlatformBridge();
+      final settings = AppSettings(
+        deviceId: 'device-n1-n8',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'Phone',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: '',
+        clipboardSync: true,
+        trustedPeers: {
+          'peer-1': const TrustedPeer(
+            deviceId: 'peer-1',
+            publicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+            displayName: 'Peer',
+          ),
+        },
+      );
+
+      final router = TransferRouter(
+        initialSettings: settings,
+        settingsStore: _InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+        clock: () => now,
+        clipboardReader: () async {
+          clipboardReadCalls++;
+          return 'should not be read on self';
+        },
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+
+      // N1: 2s notification tap deduplication.
+      final taps = <String>[];
+      final sub = router.notificationTaps.listen(taps.add);
+      addTearDown(sub.cancel);
+
+      bridge.pendingNotificationTap = 'rec-100';
+      await bridge.pollNotificationTap();
+      bridge.pendingNotificationTap = 'rec-100';
+      await bridge.pollNotificationTap();
+      await Future<void>.delayed(Duration.zero);
+      expect(taps, ['rec-100']);
+
+      now = now.add(const Duration(seconds: 3));
+      bridge.pendingNotificationTap = 'rec-100';
+      await bridge.pollNotificationTap();
+      await Future<void>.delayed(Duration.zero);
+      expect(taps, ['rec-100', 'rec-100']);
+
+      // N8: self clipboard payload skips clipboardReader.
+      bridge.nextClipboardPayload = const ClipboardPayload(isSelf: true);
+      router.requestClipboardSync();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(clipboardReadCalls, 0);
+    });
+  });
+}
