@@ -69,6 +69,17 @@ class _FakeAccountService extends AccountService {
     }
   }
 
+  final List<String> acknowledgedFromDeviceIds = <String>[];
+
+  @override
+  Future<void> acknowledgeInvite({
+    required String relayUrl,
+    required String token,
+    required String fromDeviceId,
+  }) async {
+    acknowledgedFromDeviceIds.add(fromDeviceId);
+  }
+
   @override
   Future<void> logout({
     required String relayUrl,
@@ -950,6 +961,468 @@ void main() {
           '/data/cache/shared_intake/extra_draft.jpg',
         ]),
       );
+    });
+
+    test('R1: acceptAccountInvite and rejectAccountInvite acknowledge invites on server', () async {
+      final cipher = AesGcmPayloadCipher();
+      final accountService = _FakeAccountService();
+      final now = DateTime.utc(2026, 12, 10, 12, 0, 0);
+
+      final seedA = AppSettings.generateSigningSeed();
+      final pubA = await cipher.derivePublicKey(seedA);
+      final agreeSeedA = AppSettings.generateAgreementSeed();
+      final agreePubA = await accountService.deriveAgreementPublicKey(agreeSeedA);
+
+      final seedB = AppSettings.generateSigningSeed();
+      final agreeSeedB = AppSettings.generateAgreementSeed();
+      final agreePubB = await accountService.deriveAgreementPublicKey(agreeSeedB);
+
+      final settingsB = AppSettings(
+        deviceId: 'device-b-r1',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: seedB,
+        deviceName: 'Phone B',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: 'wss://relay.example.com/ws',
+        accountEmail: 'user@example.com',
+        accountToken: 'token-b-r1',
+        accountAgreementSeed: agreeSeedB,
+      );
+
+      final routerB = TransferRouter(
+        initialSettings: settingsB,
+        settingsStore: _InMemorySettingsStore(settingsB),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: NoopPlatformBridge(),
+        accountService: accountService,
+        clock: () => now,
+        autoStart: false,
+      );
+      addTearDown(routerB.dispose);
+
+      final inviteToken = PairingInvite(
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: 'wss://relay.example.com/ws',
+        deviceId: 'device-a-r1',
+        publicKey: pubA,
+        displayName: 'Laptop A',
+      ).encode();
+
+      final ts = now.millisecondsSinceEpoch;
+      final (ct, nonce) = await accountService.encryptInvite(
+        agreementSeed: agreeSeedA,
+        recipientAgreementKey: agreePubB,
+        fromDeviceId: 'device-a-r1',
+        toDeviceId: 'device-b-r1',
+        inviteToken: inviteToken,
+        createdAtMs: ts,
+      );
+
+      accountService.devices = [
+        AccountDevice(
+          deviceId: 'device-a-r1',
+          deviceName: 'Laptop A',
+          platform: DevicePlatform.windows,
+          publicKey: pubA,
+          agreementKey: agreePubA,
+        ),
+      ];
+      accountService.invites = [
+        EncryptedAccountInvite(
+          fromDeviceId: 'device-a-r1',
+          ciphertext: ct,
+          nonce: nonce,
+          createdAtMs: ts,
+        ),
+      ];
+
+      expect(await routerB.syncAccountInvites(), 1);
+      expect(accountService.acknowledgedFromDeviceIds, isEmpty);
+
+      // Reject triggers acknowledgeInvite.
+      routerB.rejectAccountInvite('device-a-r1');
+      await Future<void>.delayed(Duration.zero);
+      expect(accountService.acknowledgedFromDeviceIds, ['device-a-r1']);
+
+      // Re-sync and accept triggers acknowledgeInvite.
+      expect(await routerB.syncAccountInvites(), 1);
+      await routerB.acceptAccountInvite('device-a-r1');
+      await Future<void>.delayed(Duration.zero);
+      expect(accountService.acknowledgedFromDeviceIds, ['device-a-r1', 'device-a-r1']);
+    });
+
+    test('R2: _syncClipboardIfChanged reads clipboard with materializeFile=false while quickDispatchClipboard uses materializeFile=true', () async {
+      final bridge = NoopPlatformBridge();
+      final settings = AppSettings(
+        deviceId: 'device-r2',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'Phone',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: '',
+        clipboardSync: true,
+        trustedPeers: {
+          'peer-1': const TrustedPeer(
+            deviceId: 'peer-1',
+            publicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+            displayName: 'Peer',
+          ),
+        },
+      );
+      final router = TransferRouter(
+        initialSettings: settings,
+        settingsStore: _InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+        clipboardReader: () async => null,
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+
+      // Automatic clipboard sync must NOT materialize external files to disk.
+      bridge.nextClipboardPayload = const ClipboardPayload(isSelf: true);
+      router.requestClipboardSync();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(bridge.lastReadClipboardMaterializeFile, isFalse);
+
+      // Explicit quick-tile / hotkey clipboard dispatch materializes files.
+      bridge.nextClipboardPayload = const ClipboardPayload(isSelf: true);
+      await router.quickDispatchClipboard();
+      expect(bridge.lastReadClipboardMaterializeFile, isTrue);
+    });
+
+    test('R3: resolveTargetSelection to offline peer via inbox_stored (submittedCount=1) does not retain pendingSharedDraft', () async {
+      final cipher = AesGcmPayloadCipher();
+      final roomId = AppSettings.generateRoomId();
+      final pairKey = AppSettings.generatePairKey();
+      final seedA = AppSettings.generateSigningSeed();
+      final seedB = AppSettings.generateSigningSeed();
+      final pubB = await cipher.derivePublicKey(seedB);
+
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() async => server.close(force: true));
+
+      final authed = Completer<void>();
+      server.listen((req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        ws.listen((raw) {
+          final frame = jsonDecode(raw as String) as Map<String, dynamic>;
+          final type = frame['type'] as String?;
+          if (type == 'auth') {
+            ws.add(jsonEncode({'type': 'peers', 'peers': <dynamic>[]}));
+            if (!authed.isCompleted) authed.complete();
+          } else if (type == 'relay' && frame['storeIfOffline'] == true) {
+            ws.add(jsonEncode({
+              'type': 'inbox_stored',
+              'inboxId': frame['inboxId'],
+              'storedAt': DateTime.now().toUtc().toIso8601String(),
+            }));
+          }
+        });
+      });
+
+      final settingsA = AppSettings(
+        deviceId: 'device-a-r3',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: seedA,
+        deviceName: 'Laptop A',
+        roomId: roomId,
+        pairKey: pairKey,
+        relayUrl: 'ws://127.0.0.1:${server.port}/ws',
+        routePreference: TransferRoutePreference.cloudOnly,
+        trustedPeers: {
+          'device-b-r3': TrustedPeer(
+            deviceId: 'device-b-r3',
+            publicKey: pubB,
+            displayName: 'Offline Phone B',
+          ),
+        },
+      );
+
+      final routerA = TransferRouter(
+        initialSettings: settingsA,
+        settingsStore: _InMemorySettingsStore(settingsA),
+        replayStore: InMemoryReplayStore(),
+        cipher: cipher,
+        platformBridge: NoopPlatformBridge(),
+        autoStart: false,
+      );
+      addTearDown(routerA.dispose);
+
+      await routerA.initialize(startNetwork: true);
+      await authed.future.timeout(const Duration(seconds: 5));
+
+      // Queue quick text selection and resolve it to the offline peer.
+      final dispatchFuture = routerA.quickDispatchText(
+        'Offline queued message',
+        waitForPeer: false,
+      );
+      await Future<void>.delayed(Duration.zero);
+      final selection = routerA.activeTargetSelection;
+      expect(selection, isNotNull);
+
+      final res = await routerA.resolveTargetSelection(
+        selection!.id,
+        target: routerA.peerById('device-b-r3'),
+      );
+      await dispatchFuture;
+
+      expect(res, isNotNull);
+      expect(res!.submittedCount, 1);
+      expect(res.deliveredCount, 0);
+      expect(res.failedCount, 0);
+      expect(routerA.pendingSharedDraft, isNull);
+    });
+
+    test('R4: crash .commit.json is reconciled before replayStore and chunk0 checks when final chunk (chunkIndex > 0) is retried after restart', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_r4_test_');
+      addTearDown(() async {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+
+      final cipher = AesGcmPayloadCipher();
+      final replayStore = InMemoryReplayStore();
+      final now = DateTime.utc(2026, 12, 10, 12, 0, 0);
+      final roomId = AppSettings.generateRoomId();
+      final pairKey = AppSettings.generatePairKey();
+      final keyEpoch = await cipher.computeKeyEpoch(pairKey);
+      final seedA = AppSettings.generateSigningSeed();
+      final pubA = await cipher.derivePublicKey(seedA);
+
+      final settingsB = AppSettings(
+        deviceId: 'device-b-r4',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'Phone B',
+        roomId: roomId,
+        pairKey: pairKey,
+        relayUrl: '',
+        trustedPeers: {
+          'device-a-r4': TrustedPeer(
+            deviceId: 'device-a-r4',
+            publicKey: pubA,
+            displayName: 'Laptop A',
+          ),
+        },
+      );
+
+      final chunk0Bytes = Uint8List(ProtocolConstants.fileChunkSizeBytes);
+      final chunk1Bytes = Uint8List.fromList(utf8.encode('chunk-1-recovered'));
+      final fullBytes = Uint8List(chunk0Bytes.length + chunk1Bytes.length)
+        ..setRange(0, chunk0Bytes.length, chunk0Bytes)
+        ..setRange(chunk0Bytes.length, chunk0Bytes.length + chunk1Bytes.length, chunk1Bytes);
+      final fullSha = await cipher.computeStreamSha256(
+        Stream<List<int>>.value(fullBytes),
+      );
+
+      // Simulate a crash right after publishing the file and writing .commit.json,
+      // BEFORE replayStore persisted the partitionKey.
+      final published = File('${tempDir.path}${Platform.pathSeparator}recovered_multi.bin');
+      await published.writeAsBytes(fullBytes, flush: true);
+      final stagingDir = Directory('${tempDir.path}${Platform.pathSeparator}.staging');
+      await stagingDir.create(recursive: true);
+      const transferId = 'tx-crash-multi-001';
+      final partitionKey = '$roomId|$keyEpoch|device-a-r4|$transferId';
+      final journal = File('${stagingDir.path}${Platform.pathSeparator}multi.commit.json');
+      await journal.writeAsString(
+        jsonEncode({
+          'partitionKey': partitionKey,
+          'targetPath': published.path,
+          'totalBytes': fullBytes.length,
+          'fileSha256': fullSha,
+          'expiresAtMs': now.add(const Duration(hours: 1)).millisecondsSinceEpoch,
+        }),
+        flush: true,
+      );
+
+      // Fresh coordinator after restart receives retried final chunk (chunkIndex == 1).
+      final coordinator = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: replayStore,
+        receiveDirectoryProvider: () async => tempDir.path,
+        clock: () => now,
+      );
+
+      final sentAtMs = now.millisecondsSinceEpoch;
+      final meta = FileChunkAuthMetadata(
+        protocolVersion: ProtocolConstants.protocolVersion,
+        roomId: roomId,
+        senderId: 'device-a-r4',
+        recipientId: 'device-b-r4',
+        transferId: transferId,
+        fileName: 'recovered_multi.bin',
+        mimeType: 'application/octet-stream',
+        totalBytes: fullBytes.length,
+        totalChunks: 2,
+        fileSha256: fullSha,
+        chunkIndex: 1,
+        chunkPlainBytes: chunk1Bytes.length,
+        sentAtMs: sentAtMs,
+      );
+      final env = await cipher.encryptFileChunk(
+        clearBytes: chunk1Bytes,
+        pairKey: pairKey,
+        metadata: meta,
+      );
+      final sig = await cipher.signFileChunk(
+        signingSeed: seedA,
+        metadata: meta,
+        envelope: env,
+      );
+
+      final decision = await coordinator.verifyAndAcceptChunk(
+        message: {
+          'frameKind': 'file_chunk',
+          'protocolVersion': ProtocolConstants.protocolVersion,
+          'roomId': roomId,
+          'id': transferId,
+          'senderId': 'device-a-r4',
+          'recipientId': 'device-b-r4',
+          'kind': 'file',
+          'fileName': 'recovered_multi.bin',
+          'mimeType': 'application/octet-stream',
+          'totalBytes': fullBytes.length,
+          'totalChunks': 2,
+          'fileSha256': fullSha,
+          'chunkIndex': 1,
+          'chunkPlainBytes': chunk1Bytes.length,
+          'sentAtMs': sentAtMs,
+          'encrypted': true,
+          'envelope': env.toJson(),
+          'senderSignature': sig,
+        },
+        settings: settingsB,
+        channel: TransportChannel.lan,
+        authenticatedOuterSenderId: 'device-a-r4',
+      );
+
+      expect(decision.status, InboundFileChunkStatus.duplicate);
+      expect(await journal.exists(), isFalse);
+      expect(
+        await replayStore.contains(partitionKey: partitionKey, now: now),
+        isTrue,
+      );
+    });
+
+    test('R4-a: multi-chunk inbound transfer invokes receiveDirectoryProvider only once on chunk 0', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_r4a_test_');
+      addTearDown(() async {
+        if (await tempDir.exists()) await tempDir.delete(recursive: true);
+      });
+
+      final cipher = AesGcmPayloadCipher();
+      final replayStore = InMemoryReplayStore();
+      final now = DateTime.utc(2026, 12, 10, 12, 0, 0);
+      final roomId = AppSettings.generateRoomId();
+      final pairKey = AppSettings.generatePairKey();
+      final seedA = AppSettings.generateSigningSeed();
+      final pubA = await cipher.derivePublicKey(seedA);
+
+      final settingsB = AppSettings(
+        deviceId: 'device-b-r4a',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'Phone B',
+        roomId: roomId,
+        pairKey: pairKey,
+        relayUrl: '',
+        trustedPeers: {
+          'device-a-r4a': TrustedPeer(
+            deviceId: 'device-a-r4a',
+            publicKey: pubA,
+            displayName: 'Laptop A',
+          ),
+        },
+      );
+
+      var providerCalls = 0;
+      final coordinator = InboundFileCoordinator(
+        cipher: cipher,
+        replayStore: replayStore,
+        receiveDirectoryProvider: () async {
+          providerCalls++;
+          return tempDir.path;
+        },
+        clock: () => now,
+      );
+
+      final c0 = Uint8List(ProtocolConstants.fileChunkSizeBytes);
+      final c1 = Uint8List(ProtocolConstants.fileChunkSizeBytes);
+      final c2 = Uint8List.fromList(utf8.encode('final-third-chunk'));
+      final full = Uint8List(c0.length + c1.length + c2.length)
+        ..setRange(0, c0.length, c0)
+        ..setRange(c0.length, c0.length + c1.length, c1)
+        ..setRange(c0.length + c1.length, c0.length + c1.length + c2.length, c2);
+      final fullSha = await cipher.computeStreamSha256(
+        Stream<List<int>>.value(full),
+      );
+      final chunks = [c0, c1, c2];
+      final sentAtMs = now.millisecondsSinceEpoch;
+
+      for (var i = 0; i < chunks.length; i++) {
+        final meta = FileChunkAuthMetadata(
+          protocolVersion: ProtocolConstants.protocolVersion,
+          roomId: roomId,
+          senderId: 'device-a-r4a',
+          recipientId: 'device-b-r4a',
+          transferId: 'tx-multi-hotpath-001',
+          fileName: 'hotpath.bin',
+          mimeType: 'application/octet-stream',
+          totalBytes: full.length,
+          totalChunks: chunks.length,
+          fileSha256: fullSha,
+          chunkIndex: i,
+          chunkPlainBytes: chunks[i].length,
+          sentAtMs: sentAtMs,
+        );
+        final env = await cipher.encryptFileChunk(
+          clearBytes: chunks[i],
+          pairKey: pairKey,
+          metadata: meta,
+        );
+        final sig = await cipher.signFileChunk(
+          signingSeed: seedA,
+          metadata: meta,
+          envelope: env,
+        );
+        final d = await coordinator.verifyAndAcceptChunk(
+          message: {
+            'frameKind': 'file_chunk',
+            'protocolVersion': ProtocolConstants.protocolVersion,
+            'roomId': roomId,
+            'id': 'tx-multi-hotpath-001',
+            'senderId': 'device-a-r4a',
+            'recipientId': 'device-b-r4a',
+            'kind': 'file',
+            'fileName': 'hotpath.bin',
+            'mimeType': 'application/octet-stream',
+            'totalBytes': full.length,
+            'totalChunks': chunks.length,
+            'fileSha256': fullSha,
+            'chunkIndex': i,
+            'chunkPlainBytes': chunks[i].length,
+            'sentAtMs': sentAtMs,
+            'encrypted': true,
+            'envelope': env.toJson(),
+            'senderSignature': sig,
+          },
+          settings: settingsB,
+          channel: TransportChannel.lan,
+          authenticatedOuterSenderId: 'device-a-r4a',
+        );
+        expect(
+          d.status,
+          i == chunks.length - 1
+              ? InboundFileChunkStatus.completed
+              : InboundFileChunkStatus.chunkAccepted,
+        );
+      }
+
+      expect(providerCalls, 1);
     });
   });
 }

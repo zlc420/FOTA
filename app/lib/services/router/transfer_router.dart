@@ -755,6 +755,8 @@ class TransferRouter extends ChangeNotifier {
       } else {
         _emitNotice('已发送：${result.message}');
       }
+    } else if (result.submittedCount > 0 && result.failedCount == 0) {
+      _emitNotice(result.message);
     } else {
       if (!fromClipboard) {
         _retainTextDraft(text);
@@ -1027,7 +1029,9 @@ class TransferRouter extends ChangeNotifier {
     }
     final gen = _pairingGeneration;
     final digestEpoch = _clipboardDigestEpoch;
-    final nativePayload = await _platformBridge.readClipboardPayload();
+    final nativePayload = await _platformBridge.readClipboardPayload(
+      materializeFile: false,
+    );
     if (nativePayload != null && nativePayload.isSelf) {
       return;
     }
@@ -1755,13 +1759,39 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
+  Future<void> _acknowledgeAccountInviteBestEffort(
+    String fromDeviceId, {
+    required String relayUrl,
+    required String token,
+  }) async {
+    if (relayUrl.trim().isEmpty || token.trim().isEmpty) return;
+    try {
+      await _accountService.acknowledgeInvite(
+        relayUrl: relayUrl,
+        token: token,
+        fromDeviceId: fromDeviceId,
+      );
+    } catch (_) {
+      // Best-effort server-side cleanup; local state is authoritative.
+    }
+  }
+
   Future<TrustedPeer> acceptAccountInvite(String fromDeviceId) async {
     final entry = _pendingAccountInvites[fromDeviceId];
     if (entry == null) {
       throw const AccountServiceException('未找到待确认的配对邀请');
     }
+    final relayUrl = _settings.relayUrl;
+    final token = _settings.accountToken;
     final peer = await importPairingInvite(entry.inviteToken);
     _pendingAccountInvites.remove(fromDeviceId);
+    unawaited(
+      _acknowledgeAccountInviteBestEffort(
+        fromDeviceId,
+        relayUrl: relayUrl,
+        token: token,
+      ),
+    );
     if (!_disposed) {
       notifyListeners();
     }
@@ -1769,8 +1799,18 @@ class TransferRouter extends ChangeNotifier {
   }
 
   void rejectAccountInvite(String fromDeviceId) {
-    if (_pendingAccountInvites.remove(fromDeviceId) != null && !_disposed) {
-      notifyListeners();
+    final removed = _pendingAccountInvites.remove(fromDeviceId);
+    if (removed != null) {
+      unawaited(
+        _acknowledgeAccountInviteBestEffort(
+          fromDeviceId,
+          relayUrl: _settings.relayUrl,
+          token: _settings.accountToken,
+        ),
+      );
+      if (!_disposed) {
+        notifyListeners();
+      }
     }
   }
 

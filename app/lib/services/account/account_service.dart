@@ -384,6 +384,30 @@ class AccountService {
     return List<EncryptedAccountInvite>.unmodifiable(out);
   }
 
+  /// Explicitly removes pending pairing invites sent by [fromDeviceId] to the
+  /// authenticated device after the user accepts or rejects them.
+  Future<void> acknowledgeInvite({
+    required String relayUrl,
+    required String token,
+    required String fromDeviceId,
+  }) async {
+    if (token.trim().isEmpty ||
+        relayUrl.trim().isEmpty ||
+        fromDeviceId.trim().isEmpty) {
+      return;
+    }
+    final uri = _buildEndpoint(
+      relayUrl,
+      '/api/v1/account/invites',
+      {'fromDeviceId': fromDeviceId.trim()},
+    );
+    await _sendJsonRequest(
+      method: 'DELETE',
+      uri: uri,
+      bearerToken: token,
+    );
+  }
+
   Future<void> logout({
     required String relayUrl,
     required String token,

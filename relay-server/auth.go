@@ -1116,8 +1116,10 @@ func (s *AccountStore) handleInvites(w http.ResponseWriter, r *http.Request) {
 		s.handlePostInvite(w, r)
 	case http.MethodGet:
 		s.handleGetInvites(w, r)
+	case http.MethodDelete:
+		s.handleDeleteInvites(w, r)
 	default:
-		writeMethodNotAllowed(w, "GET, POST")
+		writeMethodNotAllowed(w, "GET, POST, DELETE")
 	}
 }
 
@@ -1214,14 +1216,8 @@ func (s *AccountStore) handleGetInvites(w http.ResponseWriter, r *http.Request) 
 			CreatedAtMs:  inv.CreatedAtMs,
 		})
 	}
-	if len(rawList) > 0 {
-		delete(acc.Invites, callerDeviceID)
-	}
-	if len(rawList) > 0 || pruned {
+	if pruned {
 		if err := s.saveStateLocked(); err != nil {
-			if len(rawList) > 0 {
-				acc.Invites[callerDeviceID] = rawList
-			}
 			s.mu.Unlock()
 			writeJSONError(w, http.StatusInternalServerError, "internal_error")
 			return
@@ -1232,4 +1228,57 @@ func (s *AccountStore) handleGetInvites(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"invites": invites,
 	})
+}
+
+func (s *AccountStore) handleDeleteInvites(w http.ResponseWriter, r *http.Request) {
+	fromDeviceID := strings.TrimSpace(r.URL.Query().Get("fromDeviceId"))
+	if !validIdentifier(fromDeviceID, 4, maxIDLen) {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+
+	now := s.now()
+	s.mu.Lock()
+	acc, callerDeviceID, ok := s.authenticateBearerLocked(r, now)
+	if !ok {
+		s.mu.Unlock()
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+
+	pruned := s.pruneInvitesLocked(acc, callerDeviceID, now)
+	rawList := acc.Invites[callerDeviceID]
+	removed := false
+	var kept []AccountInviteRecord
+	if len(rawList) > 0 {
+		kept = make([]AccountInviteRecord, 0, len(rawList))
+		for _, inv := range rawList {
+			if inv.FromDeviceID == fromDeviceID {
+				removed = true
+				continue
+			}
+			kept = append(kept, inv)
+		}
+		if removed {
+			if len(kept) == 0 {
+				delete(acc.Invites, callerDeviceID)
+			} else {
+				acc.Invites[callerDeviceID] = kept
+			}
+		}
+	}
+	if removed || pruned {
+		if err := s.saveStateLocked(); err != nil {
+			if removed {
+				acc.Invites[callerDeviceID] = rawList
+			}
+			s.mu.Unlock()
+			writeJSONError(w, http.StatusInternalServerError, "internal_error")
+			return
+		}
+	}
+	s.mu.Unlock()
+
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusNoContent)
 }

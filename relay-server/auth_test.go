@@ -101,7 +101,7 @@ func TestAccountEmailDisabledAndHTTPHygiene(t *testing.T) {
 		{http.MethodGet, "/api/v1/auth/request-code"},
 		{http.MethodGet, "/api/v1/auth/verify"},
 		{http.MethodPost, "/api/v1/account/devices"},
-		{http.MethodDelete, "/api/v1/account/invites"},
+		{http.MethodPut, "/api/v1/account/invites"},
 	} {
 		r, _ := doJSONRequest(t, tc.method, srv.URL+tc.path, "", nil)
 		if r.StatusCode != http.StatusMethodNotAllowed {
@@ -506,7 +506,7 @@ func TestAccountDevicesInvitesPersistenceAndLimits(t *testing.T) {
 	srv2 := httptest.NewServer(newMux(hub2))
 	defer srv2.Close()
 
-	// Pull invites as dev-02 -> gets all 8, and deletes them.
+	// Pull invites as dev-02 -> gets all 8, and retains them until explicitly acknowledged via DELETE.
 	rPull, bPull := doJSONRequest(t, http.MethodGet, srv2.URL+"/api/v1/account/invites", tokA2, nil)
 	if rPull.StatusCode != http.StatusOK {
 		t.Fatalf("GET invites failed: %d", rPull.StatusCode)
@@ -520,11 +520,33 @@ func TestAccountDevicesInvitesPersistenceAndLimits(t *testing.T) {
 	if len(invResp.Invites) != 8 || invResp.Invites[0].FromDeviceID != "dev-01" || invResp.Invites[0].Ciphertext != "ct-0" {
 		t.Fatalf("unexpected invites: %+v", invResp.Invites)
 	}
-	// Second pull is empty.
+	// Second pull still returns all 8 pending invites (not auto-deleted on GET).
 	_, bPull2 := doJSONRequest(t, http.MethodGet, srv2.URL+"/api/v1/account/invites", tokA2, nil)
+	invResp.Invites = nil
 	_ = json.Unmarshal(bPull2, &invResp)
+	if len(invResp.Invites) != 8 {
+		t.Fatalf("expected invites to be retained across repeated GETs, got %d", len(invResp.Invites))
+	}
+
+	// DELETE without fromDeviceId -> 400.
+	rBadDel, _ := doJSONRequest(t, http.MethodDelete, srv2.URL+"/api/v1/account/invites", tokA2, nil)
+	if rBadDel.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on DELETE invites without fromDeviceId, got %d", rBadDel.StatusCode)
+	}
+
+	// DELETE with fromDeviceId=dev-01 -> 204 and clears invites for dev-02 from dev-01.
+	rAckDel, _ := doJSONRequest(t, http.MethodDelete, srv2.URL+"/api/v1/account/invites?fromDeviceId=dev-01", tokA2, nil)
+	if rAckDel.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected 204 on DELETE invites, got %d", rAckDel.StatusCode)
+	}
+	if rAckDel.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on DELETE invites 204")
+	}
+	_, bPullAfterDel := doJSONRequest(t, http.MethodGet, srv2.URL+"/api/v1/account/invites", tokA2, nil)
+	invResp.Invites = nil
+	_ = json.Unmarshal(bPullAfterDel, &invResp)
 	if len(invResp.Invites) != 0 {
-		t.Fatalf("expected invites to be deleted on pull, got %d", len(invResp.Invites))
+		t.Fatalf("expected invites to be cleared after DELETE, got %d", len(invResp.Invites))
 	}
 
 	// Invite TTL 30min: send one, advance 30m1s, pull returns 0.

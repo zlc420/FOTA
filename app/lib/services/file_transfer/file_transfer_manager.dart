@@ -718,6 +718,28 @@ class InboundFileCoordinator {
       await _evictExpiredSessions(now);
 
       final partitionKey = '$roomId|$keyEpoch|$senderId|$transferId';
+      var session = _sessions[partitionKey];
+      String? currentReceiveRootPath;
+      Directory? currentReceiveDir;
+      Directory? currentStagingDir;
+      if (session == null) {
+        currentReceiveRootPath = await receiveDirectoryProvider();
+        currentReceiveDir = Directory(currentReceiveRootPath);
+        currentStagingDir = Directory(
+          '${currentReceiveDir.path}${Platform.pathSeparator}.staging',
+        );
+        if (_sweptDirs.add(currentReceiveRootPath)) {
+          if (await currentStagingDir.exists()) {
+            await _reconcileAndSweepStaging(
+              currentStagingDir,
+              currentReceiveDir,
+              now,
+              protectedPaths: _protectedStagingPaths(),
+            );
+          }
+        }
+      }
+
       final alreadyCompleted = await replayStore.contains(
         partitionKey: partitionKey,
         now: now,
@@ -737,7 +759,6 @@ class InboundFileCoordinator {
         );
       }
 
-      var session = _sessions[partitionKey];
       final String receiveRootPath;
       final Directory receiveDir;
       final Directory stagingDir;
@@ -753,15 +774,10 @@ class InboundFileCoordinator {
           );
         }
 
-        receiveRootPath = await receiveDirectoryProvider();
-        receiveDir = Directory(receiveRootPath);
-        stagingDir =
-            Directory('${receiveDir.path}${Platform.pathSeparator}.staging');
+        receiveRootPath = currentReceiveRootPath!;
+        receiveDir = currentReceiveDir!;
+        stagingDir = currentStagingDir!;
         await stagingDir.create(recursive: true);
-
-        if (_sweptDirs.add(receiveRootPath)) {
-          await _reconcileAndSweepStaging(stagingDir, receiveDir, now);
-        }
 
         final safePartName = await _stagingStemFor(cipher, partitionKey);
         final partFile =

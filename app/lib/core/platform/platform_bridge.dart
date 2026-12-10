@@ -91,7 +91,9 @@ abstract class PlatformBridge {
     required String path,
     required String mimeType,
   });
-  Future<ClipboardPayload?> readClipboardPayload();
+  Future<ClipboardPayload?> readClipboardPayload({
+    bool materializeFile = true,
+  });
 
   void dispose();
 }
@@ -959,11 +961,15 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<ClipboardPayload?> readClipboardPayload() async {
+  Future<ClipboardPayload?> readClipboardPayload({
+    bool materializeFile = true,
+  }) async {
     if (!_isAndroid || _disposed) return null;
     try {
-      final raw = await _channel
-          .invokeMethod<Map<Object?, Object?>>('readClipboardPayload');
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'readClipboardPayload',
+        <String, dynamic>{'materializeFile': materializeFile},
+      );
       if (raw == null) return null;
       final type = raw['type'];
       if (type == 'self') {
@@ -1460,8 +1466,13 @@ class NoopPlatformBridge implements PlatformBridge {
     return nextWriteFileToClipboardResult;
   }
 
+  bool? lastReadClipboardMaterializeFile;
+
   @override
-  Future<ClipboardPayload?> readClipboardPayload() async {
+  Future<ClipboardPayload?> readClipboardPayload({
+    bool materializeFile = true,
+  }) async {
+    lastReadClipboardMaterializeFile = materializeFile;
     final payload = nextClipboardPayload;
     nextClipboardPayload = null;
     return payload;

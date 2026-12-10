@@ -298,7 +298,8 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "readClipboardPayload" -> {
-                    handleReadClipboardPayload(result)
+                    val materializeFile = call.argument<Boolean>("materializeFile") ?: true
+                    handleReadClipboardPayload(materializeFile, result)
                 }
                 "exportReceivedFile" -> {
                     if (pendingExportResult != null) {
@@ -1414,7 +1415,10 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun handleReadClipboardPayload(result: MethodChannel.Result) {
+    private fun handleReadClipboardPayload(
+        materializeFile: Boolean,
+        result: MethodChannel.Result
+    ) {
         try {
             val cm = applicationContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             val clip = cm?.primaryClip
@@ -1429,6 +1433,10 @@ class MainActivity : FlutterActivity() {
                 if (authority.equals("$packageName.clip", ignoreCase = true)) {
                     // Signal our own clipboard URI so Dart skips sync without falling back to Clipboard.getData.
                     result.success(mapOf("type" to "self"))
+                    return
+                }
+                if (!materializeFile) {
+                    result.success(null)
                     return
                 }
                 if (isTrustedExternalContentUri(uri)) {
