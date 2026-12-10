@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -125,9 +126,16 @@ class _TestTransferRouter extends TransferRouter {
     return const SendResult(message: '文件已发送', deliveredCount: 1);
   }
 
+  Completer<SendResult>? nextSendTextCompleter;
+
   @override
   Future<SendResult> sendTextToPeer(String deviceId, String text) async {
     sentTextToPeerCalls.add((peerId: deviceId, text: text));
+    final gate = nextSendTextCompleter;
+    if (gate != null) {
+      nextSendTextCompleter = null;
+      return gate.future;
+    }
     return const SendResult(message: '文字已发送', deliveredCount: 1);
   }
 
@@ -1002,6 +1010,107 @@ void main() {
       expect(find.byKey(const ValueKey('settings_request_notification_btn')), findsNothing);
       expect(find.text('已开启'), findsOneWidget);
       expect(router.settings.autoStartOnBoot, isFalse);
+    });
+
+    testWidgets('F1 & F3: PeerTransferPage clipboard button sends file payload to locked peer and text send preserves new edits typed in flight', (tester) async {
+      final settings = await _makePairedSettings(
+        peerId: 'peer-pc-01',
+        peerName: 'Office-PC',
+      );
+      final bridge = NoopPlatformBridge(nativeDeviceName: 'Test-Phone');
+      final router = _TestTransferRouter(
+        settingsStore: InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+      );
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: false);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: PeerTransferPage(router: router, peerDeviceId: 'peer-pc-01'),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // F1: Clipboard holds a file attachment -> tapping 剪贴板 sends file to peer-pc-01.
+      bridge.nextClipboardPayload = const ClipboardPayload(
+        file: SharedFileAttachment(
+          path: '/cache/clip_intake/clip.png',
+          fileName: 'clip.png',
+          sizeBytes: 2048,
+          mimeType: 'image/png',
+        ),
+      );
+      await tester.tap(find.byKey(const ValueKey('peer_send_clipboard_btn')));
+      await tester.pumpAndSettle();
+      expect(bridge.lastReadClipboardMaterializeFile, isTrue);
+      expect(router.sentFilesToPeerCalls.length, 1);
+      expect(router.sentFilesToPeerCalls.first.peerId, 'peer-pc-01');
+      expect(router.sentFilesToPeerCalls.first.files.first.fileName, 'clip.png');
+
+      // F3: Typing new content while sendTextToPeer is in flight must not be cleared on completion.
+      final gate = Completer<SendResult>();
+      router.nextSendTextCompleter = gate;
+      await tester.enterText(
+        find.byKey(const ValueKey('peer_text_input')),
+        'first message',
+      );
+      await tester.pump();
+      await tester.testTextInput.receiveAction(TextInputAction.send);
+      await tester.pump();
+
+      // User types a new draft while first send is still in flight.
+      await tester.enterText(
+        find.byKey(const ValueKey('peer_text_input')),
+        'second draft in progress',
+      );
+      await tester.pump();
+
+      gate.complete(const SendResult(message: '文字已发送', deliveredCount: 1));
+      await tester.pumpAndSettle();
+
+      final field = tester.widget<TextField>(
+        find.byKey(const ValueKey('peer_text_input')),
+      );
+      expect(field.controller?.text, 'second draft in progress');
+    });
+
+    testWidgets('F4: FotaApp cold-start notification tap with empty history navigates directly to PeerTransferPage via encoded JSON payload', (tester) async {
+      final settings = await _makePairedSettings(
+        peerId: 'peer-pc-01',
+        peerName: 'Office-PC',
+      );
+      final bridge = NoopPlatformBridge(nativeDeviceName: 'Test-Phone');
+      final router = _TestTransferRouter(
+        settingsStore: InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+      );
+      addTearDown(router.dispose);
+      await router.initialize(startNetwork: false);
+      expect(router.history, isEmpty);
+
+      await tester.pumpWidget(
+        FotaApp(
+          router: router,
+          showDesktopOptionsOverride: false,
+          showAndroidOptionsOverride: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      bridge.pendingNotificationTap = jsonEncode({
+        'id': 'cold-notif-1',
+        'peerId': 'peer-pc-01',
+        'path': '/received/doc.pdf',
+      });
+      await bridge.pollNotificationTap();
+      await tester.pumpAndSettle();
+
+      expect(find.byType(PeerTransferPage), findsOneWidget);
+      expect(find.byKey(const ValueKey('peer_page_title')), findsOneWidget);
+      expect(find.text('Office-PC'), findsWidgets);
     });
   });
 }

@@ -364,6 +364,8 @@ class TransferRouter extends ChangeNotifier {
   String _cachedLocalPublicKey = '';
   String _cachedLocalAgreementKey = '';
   Set<String> _draftProtectedFilePaths = const <String>{};
+  final Map<int, List<String>> _activeOutboundBatchPaths = <int, List<String>>{};
+  int _nextOutboundBatchId = 0;
   final Map<String, _PendingAccountInviteEntry> _pendingAccountInvites =
       <String, _PendingAccountInviteEntry>{};
   StreamSubscription<String>? _notificationTapSub;
@@ -773,51 +775,56 @@ class TransferRouter extends ChangeNotifier {
     required PeerDevice? target,
     required int expectedGen,
   }) async {
-    if (files.length == 1) {
-      _emitNotice('正在发送「${files.first.fileName}」…');
-    } else {
-      _emitNotice('正在发送 ${files.length} 个文件…');
-    }
-    final failedFiles = <SharedFileAttachment>[];
-    SendResult lastResult = const SendResult(message: '');
-    for (var i = 0; i < files.length; i++) {
-      if (_disposed) return lastResult;
-      if (expectedGen != _pairingGeneration) {
-        failedFiles.addAll(files.sublist(i));
-        _storeFileDrafts(failedFiles);
-        _emitNotice('配对已变更，未发送的文件已保留在待发区');
-        return lastResult;
-      }
-      final current = files[i];
-      lastResult = await sendFile(
-        File(current.path),
-        preferredFileName: current.fileName,
-        mimeHint: current.mimeType,
-        target: target,
-      );
-      if (_disposed) return lastResult;
-      if (lastResult.deliveredCount == 0 || lastResult.failedCount > 0) {
-        failedFiles.add(current);
-      }
-    }
-    if (failedFiles.isEmpty) {
+    final batchId = _registerOutboundProtectedPaths(files.map((f) => f.path));
+    try {
       if (files.length == 1) {
-        _emitNotice('已发送：${lastResult.message}');
+        _emitNotice('正在发送「${files.first.fileName}」…');
       } else {
-        _emitNotice('已发送全部 ${files.length} 个文件（${lastResult.message}）');
+        _emitNotice('正在发送 ${files.length} 个文件…');
       }
-    } else {
-      _storeFileDrafts(failedFiles);
-      if (files.length == 1) {
-        _emitNotice('${lastResult.message}（文件已保留，可稍后点击发送）');
-      } else {
-        final okCount = files.length - failedFiles.length;
-        _emitNotice(
-          '已发送 $okCount/${files.length} 个文件，失败的 ${failedFiles.length} 个已保留在待发区',
+      final failedFiles = <SharedFileAttachment>[];
+      SendResult lastResult = const SendResult(message: '');
+      for (var i = 0; i < files.length; i++) {
+        if (_disposed) return lastResult;
+        if (expectedGen != _pairingGeneration) {
+          failedFiles.addAll(files.sublist(i));
+          _storeFileDrafts(failedFiles);
+          _emitNotice('配对已变更，未发送的文件已保留在待发区');
+          return lastResult;
+        }
+        final current = files[i];
+        lastResult = await sendFile(
+          File(current.path),
+          preferredFileName: current.fileName,
+          mimeHint: current.mimeType,
+          target: target,
         );
+        if (_disposed) return lastResult;
+        if (lastResult.deliveredCount == 0 || lastResult.failedCount > 0) {
+          failedFiles.add(current);
+        }
       }
+      if (failedFiles.isEmpty) {
+        if (files.length == 1) {
+          _emitNotice('已发送：${lastResult.message}');
+        } else {
+          _emitNotice('已发送全部 ${files.length} 个文件（${lastResult.message}）');
+        }
+      } else {
+        _storeFileDrafts(failedFiles);
+        if (files.length == 1) {
+          _emitNotice('${lastResult.message}（文件已保留，可稍后点击发送）');
+        } else {
+          final okCount = files.length - failedFiles.length;
+          _emitNotice(
+            '已发送 $okCount/${files.length} 个文件，失败的 ${failedFiles.length} 个已保留在待发区',
+          );
+        }
+      }
+      return lastResult;
+    } finally {
+      _unregisterOutboundProtectedPaths(batchId);
     }
-    return lastResult;
   }
 
   /// Triggers an immediate LAN announcement and probes last-known LAN endpoints
@@ -1345,9 +1352,25 @@ class TransferRouter extends ChangeNotifier {
         .toSet();
   }
 
+  int _registerOutboundProtectedPaths(Iterable<String> paths) {
+    final cleaned = paths
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .toList(growable: false);
+    final id = ++_nextOutboundBatchId;
+    if (cleaned.isNotEmpty) {
+      _activeOutboundBatchPaths[id] = cleaned;
+    }
+    return id;
+  }
+
+  void _unregisterOutboundProtectedPaths(int batchId) {
+    _activeOutboundBatchPaths.remove(batchId);
+  }
+
   /// Clears FOTA-owned temporary caches and idle `.staging/` artifacts,
-  /// returning total bytes freed while protecting any referenced draft or
-  /// pending-selection source files.
+  /// returning total bytes freed while protecting any referenced draft,
+  /// pending-selection, or in-flight outbound batch source files.
   Future<int> clearTempCache({
     Iterable<String> protectedPaths = const <String>[],
   }) async {
@@ -1355,6 +1378,9 @@ class TransferRouter extends ChangeNotifier {
       for (final p in protectedPaths)
         if (p.trim().isNotEmpty) p.trim(),
       ..._draftProtectedFilePaths,
+      for (final batch in _activeOutboundBatchPaths.values)
+        for (final p in batch)
+          if (p.trim().isNotEmpty) p.trim(),
       for (final f in _pendingSharedFileDrafts)
         if (f.path.trim().isNotEmpty) f.path.trim(),
       for (final sel in _pendingTargetSelections)
@@ -1493,37 +1519,42 @@ class TransferRouter extends ChangeNotifier {
     if (peer == null) {
       return const SendResult(message: '目标设备尚未配对', failedCount: 1);
     }
-    var delivered = 0;
-    var failed = 0;
-    SendResult lastResult = const SendResult(message: '');
-    for (final file in files) {
-      if (_disposed) break;
-      lastResult = await sendFile(
-        File(file.path),
-        preferredFileName: file.fileName,
-        mimeHint: file.mimeType,
-        target: peer,
-      );
-      if (lastResult.deliveredCount > 0 && lastResult.failedCount == 0) {
-        delivered++;
-      } else {
-        failed++;
+    final batchId = _registerOutboundProtectedPaths(files.map((f) => f.path));
+    try {
+      var delivered = 0;
+      var failed = 0;
+      SendResult lastResult = const SendResult(message: '');
+      for (final file in files) {
+        if (_disposed) break;
+        lastResult = await sendFile(
+          File(file.path),
+          preferredFileName: file.fileName,
+          mimeHint: file.mimeType,
+          target: peer,
+        );
+        if (lastResult.deliveredCount > 0 && lastResult.failedCount == 0) {
+          delivered++;
+        } else {
+          failed++;
+        }
       }
-    }
-    if (files.length == 1) return lastResult;
-    if (failed == 0) {
+      if (files.length == 1) return lastResult;
+      if (failed == 0) {
+        return SendResult(
+          message: '已发送全部 $delivered 个文件给 ${peer.deviceName}',
+          deliveredCount: delivered,
+          deliveredPeerIds: <String>[deviceId],
+        );
+      }
       return SendResult(
-        message: '已发送全部 $delivered 个文件给 ${peer.deviceName}',
+        message: '已发送 $delivered/${files.length} 个文件，失败 $failed 个',
         deliveredCount: delivered,
-        deliveredPeerIds: <String>[deviceId],
+        failedCount: failed,
+        deliveredPeerIds: delivered > 0 ? <String>[deviceId] : const <String>[],
       );
+    } finally {
+      _unregisterOutboundProtectedPaths(batchId);
     }
-    return SendResult(
-      message: '已发送 $delivered/${files.length} 个文件，失败 $failed 个',
-      deliveredCount: delivered,
-      failedCount: failed,
-      deliveredPeerIds: delivered > 0 ? <String>[deviceId] : const <String>[],
-    );
   }
 
   // --- v0.4 Email Account & Cross-Device Pairing ---
@@ -2888,6 +2919,55 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
+  /// Parses a notification tap payload emitted by native Android/Windows
+  /// layers. Supports both the v0.4 compact JSON payload (`{id, peerId, path}`)
+  /// and legacy plain `recordId` strings, falling back to in-memory [_history]
+  /// if metadata is missing.
+  ({String id, String? peerDeviceId, String? savedPath}) parseNotificationTap(
+    String raw,
+  ) {
+    final trimmed = raw.trim();
+    var id = trimmed;
+    String? peerId;
+    String? savedPath;
+    if (trimmed.startsWith('{')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is Map<String, dynamic>) {
+          final parsedId = decoded['id'];
+          final parsedPeer = decoded['peerId'];
+          final parsedPath = decoded['path'];
+          if (parsedId is String && parsedId.trim().isNotEmpty) {
+            id = parsedId.trim();
+          }
+          if (parsedPeer is String && parsedPeer.trim().isNotEmpty) {
+            peerId = parsedPeer.trim();
+          }
+          if (parsedPath is String && parsedPath.trim().isNotEmpty) {
+            savedPath = parsedPath.trim();
+          }
+        }
+      } catch (_) {
+        // Treat malformed JSON as a plain legacy recordId.
+      }
+    }
+    if ((peerId == null || peerId.isEmpty) ||
+        (savedPath == null || savedPath.isEmpty)) {
+      for (final r in _history) {
+        if (r.id == id) {
+          peerId ??= (r.peerDeviceId != null && r.peerDeviceId!.isNotEmpty)
+              ? r.peerDeviceId
+              : null;
+          savedPath ??= (r.savedPath != null && r.savedPath!.isNotEmpty)
+              ? r.savedPath
+              : null;
+          break;
+        }
+      }
+    }
+    return (id: id, peerDeviceId: peerId, savedPath: savedPath);
+  }
+
   Future<void> _maybeShowSystemNotification(
     TransferNotificationEvent event,
   ) async {
@@ -2903,8 +2983,14 @@ class TransferRouter extends ChangeNotifier {
     final title = event.transferKind == TransferKind.file
         ? '收到来自 ${event.peerName} 的文件'
         : '收到来自 ${event.peerName} 的消息';
+    final encodedId = jsonEncode(<String, dynamic>{
+      'id': event.id,
+      if (event.peerDeviceId.isNotEmpty) 'peerId': event.peerDeviceId,
+      if (event.savedPath != null && event.savedPath!.isNotEmpty)
+        'path': event.savedPath,
+    });
     await _platformBridge.showTransferNotification(
-      id: event.id,
+      id: encodedId,
       title: title,
       body: event.preview,
     );
@@ -3262,6 +3348,7 @@ class TransferRouter extends ChangeNotifier {
     }
 
     _beginInFlightTransfer();
+    final batchId = _registerOutboundProtectedPaths(<String>[file.path]);
     try {
       // Capture pairing generation, settings, and target peers BEFORE reading/hashing
       // the file so changing groups during preparation never redirects the file to a new group!
@@ -3369,6 +3456,7 @@ class TransferRouter extends ChangeNotifier {
 
       return _summarizeOutcomes(outcomes);
     } finally {
+      _unregisterOutboundProtectedPaths(batchId);
       _endInFlightTransfer();
     }
   }
@@ -3711,7 +3799,32 @@ class TransferRouter extends ChangeNotifier {
   Future<SendResult> sendClipboard({PeerDevice? target}) async {
     final gen = _pairingGeneration;
     final digestEpoch = _clipboardDigestEpoch;
-    final text = await _readClipboardSafely() ?? '';
+    final payload = await _platformBridge.readClipboardPayload(
+      materializeFile: true,
+    );
+    if (_disposed || gen != _pairingGeneration) {
+      return const SendResult(message: '发送已取消（配对组已变更）');
+    }
+    if (payload != null && payload.isSelf) {
+      return const SendResult(message: '剪贴板内容来自 FOTA 刚接收的文件，已跳过回发');
+    }
+    if (payload != null && payload.hasFile) {
+      final file = payload.file!;
+      if (target != null) {
+        return sendFilesToPeer(
+          target.deviceId,
+          <SharedFileAttachment>[file],
+        );
+      }
+      return sendFile(
+        File(file.path),
+        preferredFileName: file.fileName,
+        mimeHint: file.mimeType,
+      );
+    }
+    final text = (payload != null && payload.hasText)
+        ? payload.text!
+        : (await _readClipboardSafely() ?? '');
     if (text.trim().isEmpty) {
       return const SendResult(message: '当前剪贴板为空');
     }

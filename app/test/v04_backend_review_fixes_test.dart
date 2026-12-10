@@ -1424,5 +1424,132 @@ void main() {
 
       expect(providerCalls, 1);
     });
+
+    test('F2: clearTempCache protects all paths in an in-flight multi-file outbound batch including unopened subsequent files', () async {
+      final bridge = NoopPlatformBridge()..nativeTempCacheBytes = 4096;
+      final settings = AppSettings(
+        deviceId: 'device-a-f2',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'Phone A',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: '',
+        trustedPeers: {
+          'peer-f2': const TrustedPeer(
+            deviceId: 'peer-f2',
+            publicKey: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+            displayName: 'PC',
+          ),
+        },
+      );
+
+      final firstFileStarted = Completer<void>();
+      final releaseFirstFile = Completer<void>();
+      final router = _PausingSendFileRouter(
+        initialSettings: settings,
+        settingsStore: _InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: bridge,
+        onSendFile: (file) async {
+          if (file.path.endsWith('file1.bin') && !firstFileStarted.isCompleted) {
+            firstFileStarted.complete();
+            await releaseFirstFile.future;
+          }
+          return const SendResult(message: 'ok', deliveredCount: 1);
+        },
+      );
+      addTearDown(router.dispose);
+
+      final batchFuture = router.sendFilesToPeer('peer-f2', const [
+        SharedFileAttachment(
+          path: '/cache/shared_intake/file1.bin',
+          fileName: 'file1.bin',
+          sizeBytes: 100,
+          mimeType: 'application/octet-stream',
+        ),
+        SharedFileAttachment(
+          path: '/cache/shared_intake/file2.bin',
+          fileName: 'file2.bin',
+          sizeBytes: 200,
+          mimeType: 'application/octet-stream',
+        ),
+      ]);
+
+      await firstFileStarted.future.timeout(const Duration(seconds: 5));
+      await router.clearTempCache();
+      expect(
+        bridge.lastClearedProtectedPaths,
+        containsAll([
+          '/cache/shared_intake/file1.bin',
+          '/cache/shared_intake/file2.bin',
+        ]),
+      );
+
+      releaseFirstFile.complete();
+      await batchFuture;
+
+      // Once batch finishes, paths are unregistered.
+      await router.clearTempCache();
+      expect(bridge.lastClearedProtectedPaths, isEmpty);
+    });
+
+    test('F4: parseNotificationTap resolves peerDeviceId and savedPath from JSON payload even when history is empty', () {
+      final settings = AppSettings(
+        deviceId: 'device-f4',
+        deviceSecret: AppSettings.generateDeviceSecret(),
+        deviceSigningSeed: AppSettings.generateSigningSeed(),
+        deviceName: 'Phone',
+        roomId: AppSettings.generateRoomId(),
+        pairKey: AppSettings.generatePairKey(),
+        relayUrl: '',
+      );
+      final router = TransferRouter(
+        initialSettings: settings,
+        settingsStore: _InMemorySettingsStore(settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(),
+        autoStart: false,
+      );
+      addTearDown(router.dispose);
+
+      expect(router.history, isEmpty);
+      final encoded = jsonEncode({
+        'id': 'rec-cold-1',
+        'peerId': 'peer-pc-01',
+        'path': '/received/report.pdf',
+      });
+      final parsed = router.parseNotificationTap(encoded);
+      expect(parsed.id, 'rec-cold-1');
+      expect(parsed.peerDeviceId, 'peer-pc-01');
+      expect(parsed.savedPath, '/received/report.pdf');
+
+      // Legacy plain recordId still parses safely without throwing.
+      final legacy = router.parseNotificationTap('legacy-rec-id');
+      expect(legacy.id, 'legacy-rec-id');
+      expect(legacy.peerDeviceId, isNull);
+      expect(legacy.savedPath, isNull);
+    });
   });
+}
+
+class _PausingSendFileRouter extends TransferRouter {
+  _PausingSendFileRouter({
+    required super.initialSettings,
+    required super.settingsStore,
+    required super.replayStore,
+    required super.platformBridge,
+    required this.onSendFile,
+  }) : super(autoStart: false);
+
+  final Future<SendResult> Function(File file) onSendFile;
+
+  @override
+  Future<SendResult> sendFile(
+    File file, {
+    String? preferredFileName,
+    String? mimeHint,
+    PeerDevice? target,
+  }) =>
+      onSendFile(file);
 }

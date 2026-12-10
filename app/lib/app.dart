@@ -107,21 +107,27 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
     }
   }
 
-  void _onNotificationTap(String recordId) {
+  void _onNotificationTap(String rawPayload) {
     if (!mounted) return;
-    TransferRecord? match;
-    for (final r in _router.history) {
-      if (r.id == recordId) {
-        match = r;
-        break;
-      }
-    }
-    if (match == null) return;
-    final peerId = match.peerDeviceId ?? '';
+    final parsed = _router.parseNotificationTap(rawPayload);
+    final peerId = parsed.peerDeviceId ?? '';
     if (peerId.isNotEmpty) {
       _openPeerPage(peerId);
-    } else if (match.savedPath != null && match.savedPath!.isNotEmpty) {
-      unawaited(_router.exportOrRevealReceivedFile(match));
+      return;
+    }
+    final savedPath = parsed.savedPath ?? '';
+    if (savedPath.isNotEmpty) {
+      final fileName = savedPath.split(RegExp(r'[/\\]')).last;
+      unawaited(
+        _router.exportOrRevealDiskFile(
+          ReceivedDiskFile(
+            filePath: savedPath,
+            fileName: fileName.isNotEmpty ? fileName : 'received_file',
+            sizeBytes: 0,
+            modifiedAt: DateTime.now(),
+          ),
+        ),
+      );
     }
   }
 

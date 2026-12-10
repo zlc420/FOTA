@@ -27,6 +27,9 @@ services:
       - fota_relay_data:/data
     networks:
       - relay_internal
+      # Enables outbound STARTTLS when SMTP_HOST is configured (no inbound ports exposed).
+      # Remove relay_egress if email login is disabled and pure internal isolation is desired.
+      - relay_egress
     read_only: true
     security_opt:
       - no-new-privileges:true
@@ -57,6 +60,8 @@ networks:
   relay_internal:
     driver: bridge
     internal: true
+  relay_egress:
+    driver: bridge
 
 volumes:
   fota_relay_data:

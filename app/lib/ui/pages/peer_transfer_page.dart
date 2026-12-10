@@ -27,6 +27,7 @@ class PeerTransferPage extends StatefulWidget {
 class _PeerTransferPageState extends State<PeerTransferPage> {
   final TextEditingController _textController = TextEditingController();
   bool _sending = false;
+  int _draftRevision = 0;
 
   @override
   void dispose() {
@@ -60,13 +61,16 @@ class _PeerTransferPageState extends State<PeerTransferPage> {
       await _sendClipboard();
       return;
     }
+    final capturedRev = _draftRevision;
     setState(() => _sending = true);
     try {
       final result =
           await widget.router.sendTextToPeer(widget.peerDeviceId, text);
       if (!mounted) return;
-      if (result.shouldClearComposer ||
-          (result.submittedCount > 0 && result.failedCount == 0)) {
+      if ((result.shouldClearComposer ||
+              (result.submittedCount > 0 && result.failedCount == 0)) &&
+          _draftRevision == capturedRev &&
+          _textController.text == text) {
         _textController.clear();
       }
       _showSnack(result.message);
@@ -352,7 +356,9 @@ class _PeerTransferPageState extends State<PeerTransferPage> {
                     child: TextField(
                       key: const ValueKey('peer_text_input'),
                       controller: _textController,
-                      onChanged: (_) => setState(() {}),
+                      onChanged: (_) => setState(() {
+                        _draftRevision++;
+                      }),
                       minLines: 1,
                       maxLines: 4,
                       textInputAction: TextInputAction.send,
