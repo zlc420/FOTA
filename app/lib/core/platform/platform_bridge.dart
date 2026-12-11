@@ -25,10 +25,12 @@ abstract class PlatformBridge {
   Stream<List<SharedFileAttachment>> get sharedFilesBatchStream;
   Stream<String> get shareIntakeRejectionStream;
 
-  Future<SharedFileAttachment?> pickFile();
+  Future<SharedFileAttachment?> pickFile({
+    PickFileKind kind = PickFileKind.any,
+  });
   Future<String> getDefaultReceiveDirectory();
-  Future<List<ReceivedDiskFile>> listReceivedFiles();
-  Future<bool> deleteReceivedFile(String sourcePath);
+  Future<List<ReceivedDiskFile>> listReceivedFiles({String custom = ''});
+  Future<bool> deleteReceivedFile(String sourcePath, {String custom = ''});
   Future<bool> exportOrRevealReceivedFile({
     required String sourcePath,
     required String suggestedName,
@@ -55,6 +57,43 @@ abstract class PlatformBridge {
   /// for every `WM_CLIPBOARDUPDATE`, on Android whenever FOTA's window gains
   /// focus (Android 10+ forbids background clipboard reads).
   Stream<void> get clipboardCheckStream;
+
+  // v0.4 presence & smart transfer notifications
+  Future<bool> hasNotificationPermission();
+  Future<bool> requestNotificationPermission();
+  Future<bool> isUserScreenIdle();
+  Future<bool> isMainWindowVisible();
+  Future<bool> showTransferNotification({
+    required String id,
+    required String title,
+    required String body,
+  });
+  Stream<String> get notificationTapStream;
+  Future<String?> pollNotificationTap();
+
+  // v0.4 custom receive directory & temp cache
+  Future<String?> pickReceiveDirectory();
+  Future<String> getEffectiveReceiveDirectory({String custom = ''});
+  Future<String> describeReceiveDirectory({String custom = ''});
+  Future<String?> mirrorToCustomDirectory({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+    required String treeUri,
+  });
+  Future<int> getNativeTempCacheBytes();
+  Future<int> clearNativeTempCache({
+    List<String> protectedPaths = const <String>[],
+  });
+
+  // v0.4 file clipboard read/write
+  Future<bool> writeFileToClipboard({
+    required String path,
+    required String mimeType,
+  });
+  Future<ClipboardPayload?> readClipboardPayload({
+    bool materializeFile = true,
+  });
 
   void dispose();
 }
@@ -174,6 +213,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       StreamController<void>.broadcast();
   final StreamController<void> _clipboardCheckController =
       StreamController<void>.broadcast();
+  final StreamController<String> _notificationTapController =
+      StreamController<String>.broadcast();
 
   bool _disposed = false;
   Future<String?>? _inFlightTextPoll;
@@ -207,6 +248,9 @@ class MethodChannelPlatformBridge implements PlatformBridge {
 
   @override
   Stream<void> get clipboardCheckStream => _clipboardCheckController.stream;
+
+  @override
+  Stream<String> get notificationTapStream => _notificationTapController.stream;
 
   void _emitShareRejection(String rawReason) {
     final trimmed = rawReason.trim();
@@ -263,8 +307,40 @@ class MethodChannelPlatformBridge implements PlatformBridge {
           _clipboardCheckController.add(null);
         }
         break;
+      case 'onNotificationTapped':
+        String? tappedId;
+        if (call.arguments is Map) {
+          final raw = (call.arguments as Map)['id'];
+          if (raw is String && raw.trim().isNotEmpty) {
+            tappedId = raw.trim();
+          }
+        } else if (call.arguments is String &&
+            (call.arguments as String).trim().isNotEmpty) {
+          tappedId = (call.arguments as String).trim();
+        }
+        if (tappedId != null) {
+          _emitNotificationTap(tappedId);
+        }
+        break;
     }
     return null;
+  }
+
+  String? _lastNotificationTapId;
+  DateTime? _lastNotificationTapAt;
+
+  void _emitNotificationTap(String rawId) {
+    final trimmed = rawId.trim();
+    if (trimmed.isEmpty || _notificationTapController.isClosed) return;
+    final now = DateTime.now();
+    if (_lastNotificationTapId == trimmed &&
+        _lastNotificationTapAt != null &&
+        now.difference(_lastNotificationTapAt!) < const Duration(seconds: 2)) {
+      return;
+    }
+    _lastNotificationTapId = trimmed;
+    _lastNotificationTapAt = now;
+    _notificationTapController.add(trimmed);
   }
 
   void _emitSanitizedText(String? raw) {
@@ -476,11 +552,15 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<SharedFileAttachment?> pickFile() async {
+  Future<SharedFileAttachment?> pickFile({
+    PickFileKind kind = PickFileKind.any,
+  }) async {
     if ((!_isAndroid && !_isWindows) || _disposed) return null;
     try {
-      final raw =
-          await _channel.invokeMethod<Map<Object?, Object?>>('pickFile');
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'pickFile',
+        {'kind': kind == PickFileKind.image ? 'image' : 'any'},
+      );
       return _parseFileAttachment(raw);
     } on PlatformException catch (e) {
       if (e.code == 'FILE_TOO_LARGE') {
@@ -523,7 +603,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<List<ReceivedDiskFile>> listReceivedFiles() async {
+  Future<List<ReceivedDiskFile>> listReceivedFiles({String custom = ''}) async {
     if (_disposed) return const <ReceivedDiskFile>[];
     if (_isAndroid || (_isWindows && !Platform.isWindows)) {
       try {
@@ -534,12 +614,15 @@ class MethodChannelPlatformBridge implements PlatformBridge {
         return const <ReceivedDiskFile>[];
       }
     }
-    final dirPath = await getDefaultReceiveDirectory();
+    final dirPath = await getEffectiveReceiveDirectory(custom: custom);
     return scanReceivedDirectory(dirPath);
   }
 
   @override
-  Future<bool> deleteReceivedFile(String sourcePath) async {
+  Future<bool> deleteReceivedFile(
+    String sourcePath, {
+    String custom = '',
+  }) async {
     if (_disposed || sourcePath.trim().isEmpty) return false;
     if (_isAndroid || (_isWindows && !Platform.isWindows)) {
       try {
@@ -551,7 +634,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
         return false;
       }
     }
-    final dirPath = await getDefaultReceiveDirectory();
+    final dirPath = await getEffectiveReceiveDirectory(custom: custom);
     return deleteFileInReceivedDirectory(
       dirPath: dirPath,
       targetFilePath: sourcePath,
@@ -663,6 +746,253 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<bool> hasNotificationPermission() async {
+    if (_disposed) return false;
+    if (!_isAndroid) return true;
+    try {
+      final granted =
+          await _channel.invokeMethod<bool>('hasNotificationPermission');
+      return granted ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> requestNotificationPermission() async {
+    if (_disposed) return false;
+    if (!_isAndroid) return true;
+    try {
+      final granted =
+          await _channel.invokeMethod<bool>('requestNotificationPermission');
+      return granted ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> isUserScreenIdle() async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return false;
+    try {
+      final idle = await _channel.invokeMethod<bool>('isUserScreenIdle');
+      return idle ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> isMainWindowVisible() async {
+    if (!_isWindows || _disposed) return true;
+    try {
+      final visible = await _channel.invokeMethod<bool>('isMainWindowVisible');
+      return visible ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  @override
+  Future<bool> showTransferNotification({
+    required String id,
+    required String title,
+    required String body,
+  }) async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('showTransferNotification', {
+        'id': id,
+        'title': title,
+        'body': body,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<String?> pollNotificationTap() async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return null;
+    try {
+      final id = await _channel.invokeMethod<String>('consumeNotificationTap');
+      if (id != null && id.trim().isNotEmpty) {
+        final trimmed = id.trim();
+        _emitNotificationTap(trimmed);
+        return trimmed;
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<String?> pickReceiveDirectory() async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return null;
+    try {
+      final picked = await _channel.invokeMethod<String>('pickReceiveDirectory');
+      if (picked == null || picked.trim().isEmpty) return null;
+      return picked.trim();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<bool> _isDirectoryWritable(String dirPath) async {
+    try {
+      final dir = Directory(dirPath);
+      if (!await dir.exists()) return false;
+      final probe = File(
+        '${dir.path}${Platform.pathSeparator}.fota_probe_${DateTime.now().microsecondsSinceEpoch}',
+      );
+      await probe.writeAsBytes(const <int>[0], flush: true);
+      await probe.delete();
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<String> getEffectiveReceiveDirectory({String custom = ''}) async {
+    final trimmed = custom.trim();
+    if (_isAndroid || trimmed.isEmpty) {
+      return getDefaultReceiveDirectory();
+    }
+    if (await _isDirectoryWritable(trimmed)) {
+      return trimmed;
+    }
+    return getDefaultReceiveDirectory();
+  }
+
+  @override
+  Future<String> describeReceiveDirectory({String custom = ''}) async {
+    final trimmed = custom.trim();
+    if ((_isAndroid || _isWindows) && !_disposed) {
+      try {
+        final desc = await _channel.invokeMethod<String>(
+          'describeReceiveDirectory',
+          {'custom': trimmed},
+        );
+        if (desc != null && desc.trim().isNotEmpty) {
+          return desc.trim();
+        }
+      } catch (_) {}
+    }
+    if (trimmed.isNotEmpty && !_isAndroid) {
+      return trimmed;
+    }
+    return getDefaultReceiveDirectory();
+  }
+
+  @override
+  Future<String?> mirrorToCustomDirectory({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+    required String treeUri,
+  }) async {
+    if (!_isAndroid || _disposed) return null;
+    if (sourcePath.trim().isEmpty || treeUri.trim().isEmpty) return null;
+    try {
+      final mirrored = await _channel.invokeMethod<String>(
+        'mirrorToCustomDirectory',
+        {
+          'sourcePath': sourcePath,
+          'fileName': FilePathSafety.sanitizeFileName(fileName),
+          'mimeType': FilePathSafety.normalizeMimeType(fileName, hint: mimeType),
+          'treeUri': treeUri.trim(),
+        },
+      );
+      if (mirrored == null || mirrored.trim().isEmpty) return null;
+      return mirrored.trim();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<int> getNativeTempCacheBytes() async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return 0;
+    try {
+      final bytes = await _channel.invokeMethod<num>('getNativeTempCacheBytes');
+      if (bytes == null || bytes < 0) return 0;
+      return bytes.toInt();
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  @override
+  Future<int> clearNativeTempCache({
+    List<String> protectedPaths = const <String>[],
+  }) async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return 0;
+    try {
+      final freed = await _channel.invokeMethod<num>(
+        'clearNativeTempCache',
+        <String, dynamic>{'protectedPaths': protectedPaths},
+      );
+      if (freed == null || freed < 0) return 0;
+      return freed.toInt();
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  @override
+  Future<bool> writeFileToClipboard({
+    required String path,
+    required String mimeType,
+  }) async {
+    if ((!_isAndroid && !_isWindows) || _disposed) return false;
+    if (path.trim().isEmpty) return false;
+    try {
+      final ok = await _channel.invokeMethod<bool>('writeFileToClipboard', {
+        'path': path,
+        'mimeType': mimeType,
+      });
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<ClipboardPayload?> readClipboardPayload({
+    bool materializeFile = true,
+  }) async {
+    if (!_isAndroid || _disposed) return null;
+    try {
+      final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
+        'readClipboardPayload',
+        <String, dynamic>{'materializeFile': materializeFile},
+      );
+      if (raw == null) return null;
+      final type = raw['type'];
+      if (type == 'self') {
+        return const ClipboardPayload(isSelf: true);
+      }
+      if (type == 'file') {
+        final att = _parseFileAttachment(raw);
+        if (att == null) return null;
+        return ClipboardPayload(file: att);
+      }
+      if (type == 'text') {
+        final text = raw['text'];
+        if (text is String && text.trim().isNotEmpty) {
+          return ClipboardPayload(text: _sanitizeSharedText(text));
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   void dispose() {
     _disposed = true;
     if (_isAndroid || _isWindows) {
@@ -676,6 +1006,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
     unawaited(_trayQuickSendController.close());
     unawaited(_quickTileClipboardController.close());
     unawaited(_clipboardCheckController.close());
+    unawaited(_notificationTapController.close());
   }
 }
 
@@ -708,6 +1039,8 @@ class NoopPlatformBridge implements PlatformBridge {
       StreamController<void>.broadcast();
   final StreamController<void> _clipboardCheckController =
       StreamController<void>.broadcast();
+  final StreamController<String> _notificationTapController =
+      StreamController<String>.broadcast();
 
   int multicastAcquireCount = 0;
   int multicastReleaseCount = 0;
@@ -730,6 +1063,33 @@ class NoopPlatformBridge implements PlatformBridge {
   SharedFileAttachment? pendingSharedFile;
   List<SharedFileAttachment>? pendingSharedFiles;
   SharedFileAttachment? nextPickedFile;
+  PickFileKind? lastPickFileKind;
+
+  // v0.4 test hooks
+  bool notificationPermissionGranted = true;
+  bool nextNotificationPermissionRequestResult = true;
+  int requestNotificationPermissionCallCount = 0;
+  bool nextUserScreenIdle = false;
+  bool nextMainWindowVisible = true;
+  bool nextShowTransferNotificationResult = true;
+  int showTransferNotificationCallCount = 0;
+  String? lastNotificationId;
+  String? lastNotificationTitle;
+  String? lastNotificationBody;
+  String? pendingNotificationTap;
+  String? nextPickedReceiveDirectory;
+  String? nextMirrorResult;
+  int mirrorCallCount = 0;
+  String? lastMirroredSourcePath;
+  String? lastMirroredTreeUri;
+  int nativeTempCacheBytes = 0;
+  int clearNativeTempCacheCallCount = 0;
+  List<String> lastClearedProtectedPaths = const <String>[];
+  bool nextWriteFileToClipboardResult = true;
+  int writeFileToClipboardCallCount = 0;
+  String? lastWrittenClipboardFilePath;
+  String? lastWrittenClipboardMimeType;
+  ClipboardPayload? nextClipboardPayload;
 
   void pushSharedTextForTest(String text) {
     pendingSharedText = null;
@@ -786,6 +1146,13 @@ class NoopPlatformBridge implements PlatformBridge {
   void triggerClipboardCheckForTest() {
     if (!_clipboardCheckController.isClosed) {
       _clipboardCheckController.add(null);
+    }
+  }
+
+  void pushNotificationTapForTest(String id) {
+    pendingNotificationTap = null;
+    if (!_notificationTapController.isClosed) {
+      _notificationTapController.add(id);
     }
   }
 
@@ -851,7 +1218,10 @@ class NoopPlatformBridge implements PlatformBridge {
       _shareRejectionController.stream;
 
   @override
-  Future<SharedFileAttachment?> pickFile() async {
+  Future<SharedFileAttachment?> pickFile({
+    PickFileKind kind = PickFileKind.any,
+  }) async {
+    lastPickFileKind = kind;
     final picked = nextPickedFile;
     nextPickedFile = null;
     return picked;
@@ -864,7 +1234,12 @@ class NoopPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<List<ReceivedDiskFile>> listReceivedFiles() async {
+  Future<List<ReceivedDiskFile>> listReceivedFiles({String custom = ''}) async {
+    final trimmed = custom.trim();
+    if (trimmed.isNotEmpty) {
+      final eff = await getEffectiveReceiveDirectory(custom: trimmed);
+      return scanReceivedDirectory(eff);
+    }
     if (_defaultReceiveDir != null) {
       return scanReceivedDirectory(_defaultReceiveDir);
     }
@@ -872,7 +1247,22 @@ class NoopPlatformBridge implements PlatformBridge {
   }
 
   @override
-  Future<bool> deleteReceivedFile(String sourcePath) async {
+  Future<bool> deleteReceivedFile(
+    String sourcePath, {
+    String custom = '',
+  }) async {
+    final trimmed = custom.trim();
+    if (trimmed.isNotEmpty) {
+      final eff = await getEffectiveReceiveDirectory(custom: trimmed);
+      final ok = await deleteFileInReceivedDirectory(
+        dirPath: eff,
+        targetFilePath: sourcePath,
+      );
+      if (ok) {
+        lastDeletedSourcePath = sourcePath;
+      }
+      return ok;
+    }
     if (_defaultReceiveDir != null) {
       final ok = await deleteFileInReceivedDirectory(
         dirPath: _defaultReceiveDir,
@@ -971,6 +1361,124 @@ class NoopPlatformBridge implements PlatformBridge {
   Stream<void> get clipboardCheckStream => _clipboardCheckController.stream;
 
   @override
+  Future<bool> hasNotificationPermission() async =>
+      notificationPermissionGranted;
+
+  @override
+  Future<bool> requestNotificationPermission() async {
+    requestNotificationPermissionCallCount++;
+    notificationPermissionGranted = nextNotificationPermissionRequestResult;
+    return notificationPermissionGranted;
+  }
+
+  @override
+  Future<bool> isUserScreenIdle() async => nextUserScreenIdle;
+
+  @override
+  Future<bool> isMainWindowVisible() async => nextMainWindowVisible;
+
+  @override
+  Future<bool> showTransferNotification({
+    required String id,
+    required String title,
+    required String body,
+  }) async {
+    showTransferNotificationCallCount++;
+    lastNotificationId = id;
+    lastNotificationTitle = title;
+    lastNotificationBody = body;
+    return nextShowTransferNotificationResult;
+  }
+
+  @override
+  Stream<String> get notificationTapStream => _notificationTapController.stream;
+
+  @override
+  Future<String?> pollNotificationTap() async {
+    final id = pendingNotificationTap;
+    pendingNotificationTap = null;
+    if (id != null && id.isNotEmpty && !_notificationTapController.isClosed) {
+      _notificationTapController.add(id);
+    }
+    return id;
+  }
+
+  @override
+  Future<String?> pickReceiveDirectory() async {
+    final dir = nextPickedReceiveDirectory;
+    nextPickedReceiveDirectory = null;
+    return dir;
+  }
+
+  @override
+  Future<String> getEffectiveReceiveDirectory({String custom = ''}) async {
+    final trimmed = custom.trim();
+    if (trimmed.isNotEmpty &&
+        !trimmed.startsWith('content://') &&
+        await MethodChannelPlatformBridge._isDirectoryWritable(trimmed)) {
+      return trimmed;
+    }
+    return getDefaultReceiveDirectory();
+  }
+
+  @override
+  Future<String> describeReceiveDirectory({String custom = ''}) async {
+    final trimmed = custom.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+    return getDefaultReceiveDirectory();
+  }
+
+  @override
+  Future<String?> mirrorToCustomDirectory({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+    required String treeUri,
+  }) async {
+    mirrorCallCount++;
+    lastMirroredSourcePath = sourcePath;
+    lastMirroredTreeUri = treeUri;
+    return nextMirrorResult;
+  }
+
+  @override
+  Future<int> getNativeTempCacheBytes() async => nativeTempCacheBytes;
+
+  @override
+  Future<int> clearNativeTempCache({
+    List<String> protectedPaths = const <String>[],
+  }) async {
+    clearNativeTempCacheCallCount++;
+    lastClearedProtectedPaths = List<String>.unmodifiable(protectedPaths);
+    final freed = nativeTempCacheBytes;
+    nativeTempCacheBytes = 0;
+    return freed;
+  }
+
+  @override
+  Future<bool> writeFileToClipboard({
+    required String path,
+    required String mimeType,
+  }) async {
+    writeFileToClipboardCallCount++;
+    lastWrittenClipboardFilePath = path;
+    lastWrittenClipboardMimeType = mimeType;
+    return nextWriteFileToClipboardResult;
+  }
+
+  bool? lastReadClipboardMaterializeFile;
+
+  @override
+  Future<ClipboardPayload?> readClipboardPayload({
+    bool materializeFile = true,
+  }) async {
+    lastReadClipboardMaterializeFile = materializeFile;
+    final payload = nextClipboardPayload;
+    nextClipboardPayload = null;
+    return payload;
+  }
+
+  @override
   void dispose() {
     unawaited(_textController.close());
     unawaited(_fileController.close());
@@ -980,5 +1488,6 @@ class NoopPlatformBridge implements PlatformBridge {
     unawaited(_trayQuickSendController.close());
     unawaited(_quickTileClipboardController.close());
     unawaited(_clipboardCheckController.close());
+    unawaited(_notificationTapController.close());
   }
 }

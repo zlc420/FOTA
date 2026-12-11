@@ -9,6 +9,7 @@ import '../../core/storage/settings_store.dart';
 import '../../services/router/transfer_router.dart';
 import '../theme/fota_theme.dart';
 import '../widgets/pairing_sheet.dart';
+import 'peer_transfer_page.dart';
 import 'settings_page.dart';
 
 class HomePage extends StatefulWidget {
@@ -43,12 +44,20 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
+  void _syncDraftProtectedPaths() {
+    widget.router.setDraftProtectedFilePaths(
+      _attachedFiles.map((f) => f.path),
+    );
+  }
+
   @override
   void didUpdateWidget(covariant HomePage oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.router != widget.router) {
       oldWidget.router.removeListener(_onRouterChanged);
+      oldWidget.router.setDraftProtectedFilePaths(const <String>[]);
       widget.router.addListener(_onRouterChanged);
+      _syncDraftProtectedPaths();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         _consumeSharedDraftsIfPresent();
       });
@@ -101,6 +110,7 @@ class _HomePageState extends State<HomePage> {
           ...fileDrafts,
         ]);
       });
+      _syncDraftProtectedPaths();
       final label = fileDrafts.length == 1
           ? '已载入文件「${fileDrafts.first.fileName}」，点击发送文件即可传送'
           : '已载入 ${fileDrafts.length} 个文件，点击发送文件即可传送';
@@ -113,6 +123,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     widget.router.removeListener(_onRouterChanged);
+    widget.router.setDraftProtectedFilePaths(const <String>[]);
     _textController.dispose();
     super.dispose();
   }
@@ -198,6 +209,7 @@ class _HomePageState extends State<HomePage> {
         picked,
       ]);
     });
+    _syncDraftProtectedPaths();
   }
 
   Future<void> _sendAttachedFiles({PeerDevice? target}) async {
@@ -208,6 +220,7 @@ class _HomePageState extends State<HomePage> {
         _fileDraftRevision++;
         _attachedFiles = const <SharedFileAttachment>[];
       });
+      _syncDraftProtectedPaths();
       await widget.router.quickDispatchFiles(attachments, waitForPeer: false);
       return;
     }
@@ -249,6 +262,7 @@ class _HomePageState extends State<HomePage> {
         ]);
       }
     });
+    _syncDraftProtectedPaths();
     final msg = attachments.length == 1
         ? lastResult.message
         : (remainingFailed.isEmpty
@@ -282,6 +296,7 @@ class _HomePageState extends State<HomePage> {
       _fileDraftRevision++;
       _attachedFiles = const <SharedFileAttachment>[];
     });
+    _syncDraftProtectedPaths();
     await widget.router.quickDispatchText(text, waitForPeer: false);
     await widget.router.quickDispatchFiles(files, waitForPeer: false);
   }
@@ -489,11 +504,14 @@ class _HomePageState extends State<HomePage> {
                         icon: const Icon(Icons.close_rounded, size: 18),
                         onPressed: _sending
                             ? null
-                            : () => setState(() {
+                            : () {
+                                setState(() {
                                   _fileDraftRevision++;
                                   _attachedFiles =
                                       const <SharedFileAttachment>[];
-                                }),
+                                });
+                                _syncDraftProtectedPaths();
+                              },
                       ),
                     ],
                   ),
@@ -660,6 +678,16 @@ class _HomePageState extends State<HomePage> {
                     ),
                     sending: _sending,
                     hasAttachment: attachments.isNotEmpty,
+                    onOpenPeer: () {
+                      Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => PeerTransferPage(
+                            router: router,
+                            peerDeviceId: trustedList[i].deviceId,
+                          ),
+                        ),
+                      );
+                    },
                     onQuickSend: (peer) {
                       if (attachments.isNotEmpty) {
                         _sendAttachedFiles(target: peer);
@@ -695,6 +723,7 @@ class _PairedDeviceRow extends StatelessWidget {
     required this.platformIcon,
     required this.sending,
     required this.hasAttachment,
+    required this.onOpenPeer,
     required this.onQuickSend,
     required this.onUnpair,
   });
@@ -704,6 +733,7 @@ class _PairedDeviceRow extends StatelessWidget {
   final IconData platformIcon;
   final bool sending;
   final bool hasAttachment;
+  final VoidCallback onOpenPeer;
   final void Function(PeerDevice peer) onQuickSend;
   final VoidCallback onUnpair;
 
@@ -728,61 +758,79 @@ class _PairedDeviceRow extends StatelessWidget {
 
     return Row(
       children: [
-        Container(
-          width: 38,
-          height: 38,
-          decoration: BoxDecoration(
-            color: online ? FotaPalette.successSoft : FotaPalette.surfaceMuted,
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Icon(
-            platformIcon,
-            size: 20,
-            color: online ? FotaPalette.success : FotaPalette.textSecondary,
-          ),
-        ),
-        const SizedBox(width: 10),
         Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                trusted.displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w600,
-                  color: FotaPalette.textPrimary,
-                ),
-              ),
-              const SizedBox(height: 2),
-              Row(
+          child: InkWell(
+            key: ValueKey('paired_device_row_${trusted.deviceId}'),
+            borderRadius: BorderRadius.circular(12),
+            onTap: onOpenPeer,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Row(
                 children: [
                   Container(
-                    width: 6,
-                    height: 6,
+                    width: 38,
+                    height: 38,
                     decoration: BoxDecoration(
-                      color: statusColor,
-                      shape: BoxShape.circle,
+                      color: online
+                          ? FotaPalette.successSoft
+                          : FotaPalette.surfaceMuted,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      platformIcon,
+                      size: 20,
+                      color: online
+                          ? FotaPalette.success
+                          : FotaPalette.textSecondary,
                     ),
                   ),
-                  const SizedBox(width: 5),
-                  Flexible(
-                    child: Text(
-                      statusLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: statusColor,
-                        fontWeight: FontWeight.w500,
-                      ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          trusted.displayName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: FotaPalette.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Row(
+                          children: [
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(
+                                color: statusColor,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                            const SizedBox(width: 5),
+                            Flexible(
+                              child: Text(
+                                statusLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: statusColor,
+                                  fontWeight: FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
                     ),
                   ),
                 ],
               ),
-            ],
+            ),
           ),
         ),
         if (online && livePeer != null)

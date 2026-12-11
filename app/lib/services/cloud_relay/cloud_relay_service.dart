@@ -19,6 +19,7 @@ typedef CloudStatusCallback = void Function(bool connected, String? error);
 
 enum CloudSendOutcome {
   delivered,
+  storedOffline,
   failed,
 }
 
@@ -90,6 +91,8 @@ class CloudRelayService {
     this.inboundFileCoordinator,
     this.isGenerationValid,
     this.httpClientFactory,
+    this.onInboundActivityStart,
+    this.onInboundActivityEnd,
     this.ackTimeout = ProtocolConstants.cloudAckTimeout,
     this.fileChunkAckTimeout = ProtocolConstants.cloudFileChunkAckTimeout,
     this.maxSendAttempts = ProtocolConstants.cloudMaxSendAttempts,
@@ -102,6 +105,8 @@ class CloudRelayService {
   final CloudIncomingCallback onIncomingTransfer;
   final CloudStatusCallback onStatusChanged;
   final InboundFileCoordinator? inboundFileCoordinator;
+  final void Function()? onInboundActivityStart;
+  final void Function()? onInboundActivityEnd;
   final bool Function(int capturedGen)? isGenerationValid;
   final HttpClient Function()? httpClientFactory;
   final Duration ackTimeout;
@@ -116,13 +121,17 @@ class CloudRelayService {
   AppSettings? _settings;
   int _settingsGeneration = 0;
   bool _disposed = false;
+  bool _suspended = false;
   bool _connected = false;
   bool _connecting = false;
   int _connectGen = 0;
   int _reconnectAttempts = 0;
   final Map<String, _PendingCloudAck> _pendingAcks = {};
+  final Map<String, Completer<bool>> _pendingInboxStores = {};
 
   bool get isConnected => _connected;
+  bool get isSuspended => _suspended;
+  bool get hasReconnectTimer => _reconnectTimer != null;
   int get reconnectAttempts => _reconnectAttempts;
 
   /// Updates the live settings snapshot in-place when non-network preferences
@@ -183,6 +192,7 @@ class CloudRelayService {
     int settingsGeneration = 0,
   }) async {
     _disposed = false;
+    _suspended = false;
     _settings = settings;
     _settingsGeneration = settingsGeneration;
     _reconnectAttempts = 0;
@@ -191,11 +201,32 @@ class CloudRelayService {
     await _connect(gen, settingsGeneration);
   }
 
+  /// Suspends the WebSocket connection and disables automatic reconnect timers
+  /// for low-power background mode (messages are held by server Offline Inbox).
+  Future<void> suspend() async {
+    if (_suspended) return;
+    _suspended = true;
+    _connectGen++;
+    await _disconnectOnly();
+    onPeersUpdated(const []);
+    onStatusChanged(false, null);
+  }
+
+  /// Resumes from low-power suspend mode and immediately reconnects so the
+  /// server drains any queued Offline Inbox frames.
+  Future<void> resume() async {
+    if (!_suspended) return;
+    _suspended = false;
+    await reconnectIfNeeded();
+  }
+
   /// Triggered on app foreground resume to bypass long backoff timers when disconnected,
   /// without aborting an already in-flight connection attempt.
   Future<void> reconnectIfNeeded() async {
     final settings = _settings;
-    if (_disposed || _connected || _connecting || settings == null) return;
+    if (_disposed || _suspended || _connected || _connecting || settings == null) {
+      return;
+    }
     if (settings.relayUrl.trim().isEmpty) return;
 
     _reconnectAttempts = 0;
@@ -211,6 +242,7 @@ class CloudRelayService {
   ) async {
     final connSettings = _settings;
     if (_disposed ||
+        _suspended ||
         gen != _connectGen ||
         connSettings == null ||
         _settingsGeneration != connGeneration) {
@@ -358,6 +390,59 @@ class CloudRelayService {
         return;
       }
 
+      if (type == 'inbox_stored' || type == 'inbox_rejected') {
+        final inboxId = map['inboxId'];
+        if (inboxId is String && inboxId.isNotEmpty) {
+          final key = '$connGeneration|$inboxId';
+          final waiter = _pendingInboxStores.remove(key);
+          if (waiter != null && !waiter.isCompleted) {
+            waiter.complete(type == 'inbox_stored');
+          }
+        }
+        return;
+      }
+
+      if (type == 'inbox') {
+        _reconnectAttempts = 0;
+        final genValid = isGenerationValid;
+        final outerFromDeviceId = map['fromDeviceId'] as String?;
+        final inboxId = map['inboxId'] as String?;
+        final payload = map['payload'];
+        if (inboxId == null ||
+            inboxId.isEmpty ||
+            payload is! Map<String, dynamic>) {
+          return;
+        }
+        final decision = await inboundGuard.verifyAndAcceptInbox(
+          message: payload,
+          settings: activeSettings,
+          authenticatedOuterSenderId: outerFromDeviceId,
+          isGenerationCurrent: () =>
+              gen == _connectGen &&
+              _settings != null &&
+              _settingsGeneration == connGeneration &&
+              (genValid == null || genValid(connGeneration)),
+        );
+        if (decision.status == InboundStatus.accepted &&
+            decision.record != null) {
+          await onIncomingTransfer(decision.record!, connGeneration);
+          _sendInboxAck(
+            ws: activeWs,
+            gen: gen,
+            connGeneration: connGeneration,
+            inboxId: inboxId,
+          );
+        } else if (decision.status == InboundStatus.duplicate) {
+          _sendInboxAck(
+            ws: activeWs,
+            gen: gen,
+            connGeneration: connGeneration,
+            inboxId: inboxId,
+          );
+        }
+        return;
+      }
+
       if (type == 'relay') {
         _reconnectAttempts = 0;
         final genValid = isGenerationValid;
@@ -389,7 +474,85 @@ class CloudRelayService {
         if (frameKind == 'file_chunk') {
           final coordinator = inboundFileCoordinator;
           if (coordinator == null) return;
-          final fileDecision = await coordinator.verifyAndAcceptChunk(
+          onInboundActivityStart?.call();
+          try {
+            final fileDecision = await coordinator.verifyAndAcceptChunk(
+              message: payload,
+              settings: activeSettings,
+              channel: TransportChannel.cloud,
+              authenticatedOuterSenderId: outerFromDeviceId,
+              isGenerationCurrent: () =>
+                  gen == _connectGen &&
+                  _settings != null &&
+                  _settingsGeneration == connGeneration &&
+                  (genValid == null || genValid(connGeneration)),
+            );
+            switch (fileDecision.status) {
+              case InboundFileChunkStatus.chunkAccepted:
+                await _sendSignedCloudFileChunkAck(
+                  ws: activeWs,
+                  gen: gen,
+                  connGeneration: connGeneration,
+                  originalSenderId: fileDecision.senderId!,
+                  transferId: fileDecision.transferId!,
+                  chunkIndex: fileDecision.chunkIndex!,
+                  totalChunks: fileDecision.totalChunks!,
+                  fileSha256: fileDecision.fileSha256!,
+                  status: 'chunk_received',
+                );
+                return;
+              case InboundFileChunkStatus.completed:
+                await onIncomingTransfer(fileDecision.record!, connGeneration);
+                await _sendSignedCloudFileChunkAck(
+                  ws: activeWs,
+                  gen: gen,
+                  connGeneration: connGeneration,
+                  originalSenderId: fileDecision.senderId!,
+                  transferId: fileDecision.transferId!,
+                  chunkIndex: fileDecision.chunkIndex!,
+                  totalChunks: fileDecision.totalChunks!,
+                  fileSha256: fileDecision.fileSha256!,
+                  status: 'received',
+                );
+                return;
+              case InboundFileChunkStatus.duplicate:
+                await _sendSignedCloudFileChunkAck(
+                  ws: activeWs,
+                  gen: gen,
+                  connGeneration: connGeneration,
+                  originalSenderId: fileDecision.senderId!,
+                  transferId: fileDecision.transferId!,
+                  chunkIndex: fileDecision.chunkIndex!,
+                  totalChunks: fileDecision.totalChunks!,
+                  fileSha256: fileDecision.fileSha256!,
+                  status: 'duplicate',
+                );
+                return;
+              case InboundFileChunkStatus.rejected:
+                return;
+            }
+          } finally {
+            onInboundActivityEnd?.call();
+          }
+        }
+
+        if (frameKind != 'transfer') return;
+
+        final payloadKind = payload['kind'];
+        final InboundDecision decision;
+        if (payloadKind == 'inbox_text') {
+          decision = await inboundGuard.verifyAndAcceptInbox(
+            message: payload,
+            settings: activeSettings,
+            authenticatedOuterSenderId: outerFromDeviceId,
+            isGenerationCurrent: () =>
+                gen == _connectGen &&
+                _settings != null &&
+                _settingsGeneration == connGeneration &&
+                (genValid == null || genValid(connGeneration)),
+          );
+        } else {
+          decision = await inboundGuard.verifyAndAccept(
             message: payload,
             settings: activeSettings,
             channel: TransportChannel.cloud,
@@ -400,65 +563,7 @@ class CloudRelayService {
                 _settingsGeneration == connGeneration &&
                 (genValid == null || genValid(connGeneration)),
           );
-          switch (fileDecision.status) {
-            case InboundFileChunkStatus.chunkAccepted:
-              await _sendSignedCloudFileChunkAck(
-                ws: activeWs,
-                gen: gen,
-                connGeneration: connGeneration,
-                originalSenderId: fileDecision.senderId!,
-                transferId: fileDecision.transferId!,
-                chunkIndex: fileDecision.chunkIndex!,
-                totalChunks: fileDecision.totalChunks!,
-                fileSha256: fileDecision.fileSha256!,
-                status: 'chunk_received',
-              );
-              return;
-            case InboundFileChunkStatus.completed:
-              await onIncomingTransfer(fileDecision.record!, connGeneration);
-              await _sendSignedCloudFileChunkAck(
-                ws: activeWs,
-                gen: gen,
-                connGeneration: connGeneration,
-                originalSenderId: fileDecision.senderId!,
-                transferId: fileDecision.transferId!,
-                chunkIndex: fileDecision.chunkIndex!,
-                totalChunks: fileDecision.totalChunks!,
-                fileSha256: fileDecision.fileSha256!,
-                status: 'received',
-              );
-              return;
-            case InboundFileChunkStatus.duplicate:
-              await _sendSignedCloudFileChunkAck(
-                ws: activeWs,
-                gen: gen,
-                connGeneration: connGeneration,
-                originalSenderId: fileDecision.senderId!,
-                transferId: fileDecision.transferId!,
-                chunkIndex: fileDecision.chunkIndex!,
-                totalChunks: fileDecision.totalChunks!,
-                fileSha256: fileDecision.fileSha256!,
-                status: 'duplicate',
-              );
-              return;
-            case InboundFileChunkStatus.rejected:
-              return;
-          }
         }
-
-        if (frameKind != 'transfer') return;
-
-        final decision = await inboundGuard.verifyAndAccept(
-          message: payload,
-          settings: activeSettings,
-          channel: TransportChannel.cloud,
-          authenticatedOuterSenderId: outerFromDeviceId,
-          isGenerationCurrent: () =>
-              gen == _connectGen &&
-              _settings != null &&
-              _settingsGeneration == connGeneration &&
-              (genValid == null || genValid(connGeneration)),
-        );
 
         if (decision.status == InboundStatus.accepted &&
             decision.record != null) {
@@ -625,15 +730,42 @@ class CloudRelayService {
     }
   }
 
+  void _sendInboxAck({
+    required WebSocket ws,
+    required int gen,
+    required int connGeneration,
+    required String inboxId,
+  }) {
+    final activeSettings = _settings;
+    if (gen != _connectGen ||
+        !_connected ||
+        _socket != ws ||
+        activeSettings == null ||
+        _settingsGeneration != connGeneration) {
+      return;
+    }
+    try {
+      ws.add(jsonEncode({
+        'type': 'inbox_ack',
+        'protocolVersion': ProtocolConstants.protocolVersion,
+        'roomId': activeSettings.roomId,
+        'inboxId': inboxId,
+      }));
+    } catch (_) {}
+  }
+
   /// Sends an E2EE transfer over Cloud Relay and awaits an Ed25519-signed peer
   /// ACK (`received` or `duplicate`), retrying with the identical [transferId]
-  /// and ciphertext on timeout.
+  /// and ciphertext on timeout. When [storeIfOffline] is true, binds inner
+  /// `kind: "inbox_text"` and accepts server `inbox_stored` as
+  /// [CloudSendOutcome.storedOffline].
   Future<CloudSendOutcome> sendTextRelayWithAck({
     required AppSettings settings,
     required String transferId,
     required String text,
     required String targetDeviceId,
     int expectedGeneration = 0,
+    bool storeIfOffline = false,
     void Function()? onSubmitted,
   }) async {
     if (!_isCompatibleActiveSession(
@@ -647,6 +779,7 @@ class CloudRelayService {
       return CloudSendOutcome.failed;
     }
 
+    final wireKind = storeIfOffline ? 'inbox_text' : 'text';
     final String frame;
     try {
       final sentAtMs = DateTime.now().toUtc().millisecondsSinceEpoch;
@@ -656,7 +789,7 @@ class CloudRelayService {
         senderId: settings.deviceId,
         recipientId: targetDeviceId,
         transferId: transferId,
-        kind: 'text',
+        kind: wireKind,
         sentAtMs: sentAtMs,
       );
       final envelope = await cipher.encryptText(
@@ -670,11 +803,13 @@ class CloudRelayService {
         envelope: envelope,
       );
 
-      frame = jsonEncode({
+      final outer = <String, dynamic>{
         'type': 'relay',
         'protocolVersion': ProtocolConstants.protocolVersion,
         'roomId': settings.roomId,
         'targetDeviceId': targetDeviceId,
+        if (storeIfOffline) 'storeIfOffline': true,
+        if (storeIfOffline) 'inboxId': transferId,
         'payload': {
           'frameKind': 'transfer',
           'protocolVersion': ProtocolConstants.protocolVersion,
@@ -683,12 +818,13 @@ class CloudRelayService {
           'senderId': settings.deviceId,
           'senderPlatform': PlatformAdapter.currentPlatform.wireName,
           'recipientId': targetDeviceId,
-          'kind': 'text',
+          'kind': wireKind,
           'sentAtMs': sentAtMs,
           'senderSignature': senderSignature,
           'envelope': envelope.toJson(),
         },
-      });
+      };
+      frame = jsonEncode(outer);
     } catch (_) {
       return CloudSendOutcome.failed;
     }
@@ -696,6 +832,12 @@ class CloudRelayService {
     final pendingKey = '$expectedGeneration|$targetDeviceId|$transferId';
     final pending = _PendingCloudAck();
     _pendingAcks[pendingKey] = pending;
+    final inboxKey = '$expectedGeneration|$transferId';
+    final Completer<bool>? pendingInbox =
+        storeIfOffline ? Completer<bool>() : null;
+    if (pendingInbox != null) {
+      _pendingInboxStores[inboxKey] = pendingInbox;
+    }
     var reportedSubmitted = false;
 
     try {
@@ -715,6 +857,27 @@ class CloudRelayService {
           if (!reportedSubmitted) {
             reportedSubmitted = true;
             onSubmitted?.call();
+          }
+
+          if (pendingInbox != null) {
+            final outcome = await Future.any<CloudSendOutcome>([
+              pending.completer.future.then(
+                (ok) => ok ? CloudSendOutcome.delivered : CloudSendOutcome.failed,
+              ),
+              pendingInbox.future.then(
+                (stored) => stored
+                    ? CloudSendOutcome.storedOffline
+                    : CloudSendOutcome.failed,
+              ),
+            ]).timeout(ackTimeout);
+            if (!_isCompatibleActiveSession(
+              settings,
+              expectedGeneration,
+              targetDeviceId: targetDeviceId,
+            )) {
+              return CloudSendOutcome.failed;
+            }
+            return outcome;
           }
 
           final acked = await pending.completer.future.timeout(ackTimeout);
@@ -737,6 +900,10 @@ class CloudRelayService {
     } finally {
       if (identical(_pendingAcks[pendingKey], pending)) {
         _pendingAcks.remove(pendingKey);
+      }
+      if (pendingInbox != null &&
+          identical(_pendingInboxStores[inboxKey], pendingInbox)) {
+        _pendingInboxStores.remove(inboxKey);
       }
     }
   }
@@ -1058,6 +1225,13 @@ class CloudRelayService {
     for (final p in entries) {
       p.completeIfPending(false);
     }
+    final inboxEntries = _pendingInboxStores.values.toList(growable: false);
+    _pendingInboxStores.clear();
+    for (final c in inboxEntries) {
+      if (!c.isCompleted) {
+        c.complete(false);
+      }
+    }
   }
 
   void _handleDisconnect(
@@ -1083,12 +1257,14 @@ class CloudRelayService {
     onPeersUpdated(const []);
     onStatusChanged(false, error);
 
-    if (!_disposed) {
+    if (!_disposed && !_suspended) {
       _reconnectTimer?.cancel();
       final delay = computeReconnectDelay(_reconnectAttempts, random: _rng);
       _reconnectAttempts++;
       _reconnectTimer = Timer(delay, () {
+        _reconnectTimer = null;
         if (!_disposed &&
+            !_suspended &&
             gen == _connectGen &&
             _settings != null &&
             _settingsGeneration == connGeneration) {

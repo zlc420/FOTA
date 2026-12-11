@@ -11,6 +11,8 @@
 #include <flutter/standard_method_codec.h>
 
 #include <cstdint>
+#include <cstring>
+#include <cwchar>
 #include <optional>
 #include <string>
 #include <thread>
@@ -24,6 +26,8 @@ namespace {
 
 constexpr char kPlatformChannelName[] = "com.fota.fota_app/platform";
 constexpr UINT kTrayCallbackMessage = WM_APP + 101;
+constexpr UINT kDirPickerDoneMessage = WM_APP + 102;
+constexpr UINT kFilePickerDoneMessage = WM_APP + 103;
 constexpr UINT kTrayIconId = 1;
 constexpr int kQuickSendHotkeyId = 1001;
 constexpr UINT_PTR kMenuOpenId = 2001;
@@ -32,6 +36,19 @@ constexpr UINT_PTR kMenuQuitId = 2003;
 constexpr ULONG_PTR kCopyDataShareFilesMagic = 0x464F5441;  // 'FOTA'
 constexpr size_t kMaxBatchFiles = 20;
 constexpr int64_t kMaxFileBytes = 20LL * 1024LL * 1024LL;  // 20 MiB
+constexpr DWORD kScreenIdleThresholdMs = 15000;
+constexpr int kMaxTempRecursionDepth = 16;
+
+struct DirPickerCompletion {
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
+  std::string chosen_utf8;
+};
+
+struct FilePickerCompletion {
+  std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result;
+  flutter::EncodableValue response_val;
+  bool size_exceeded = false;
+};
 
 std::wstring Utf16FromUtf8(const std::string& utf8) {
   if (utf8.empty()) {
@@ -142,6 +159,111 @@ std::string ResolveNativeComputerNameUtf8() {
     return Utf8FromUtf16(fallback);
   }
   return std::string();
+}
+
+std::wstring ResolveFotaTempCacheDirWide() {
+  wchar_t temp_buf[MAX_PATH + 1] = {};
+  DWORD len = ::GetTempPathW(static_cast<DWORD>(MAX_PATH + 1), temp_buf);
+  if (len == 0 || len > static_cast<DWORD>(MAX_PATH)) {
+    return std::wstring();
+  }
+  std::wstring dir(temp_buf, static_cast<size_t>(len));
+  if (!dir.empty() && dir.back() != L'\\' && dir.back() != L'/') {
+    dir.push_back(L'\\');
+  }
+  dir += L"FOTA";
+  return dir;
+}
+
+int64_t ComputeDirectoryBytesWin32(const std::wstring& dir, int depth) {
+  if (dir.empty() || depth > kMaxTempRecursionDepth) {
+    return 0;
+  }
+  DWORD attrs = ::GetFileAttributesW(dir.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES ||
+      (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return 0;
+  }
+
+  std::wstring pattern = dir + L"\\*";
+  WIN32_FIND_DATAW fd = {};
+  HANDLE hfind = ::FindFirstFileW(pattern.c_str(), &fd);
+  if (hfind == INVALID_HANDLE_VALUE) {
+    return 0;
+  }
+
+  int64_t total = 0;
+  do {
+    if (std::wcscmp(fd.cFileName, L".") == 0 ||
+        std::wcscmp(fd.cFileName, L"..") == 0) {
+      continue;
+    }
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      continue;
+    }
+    std::wstring child = dir + L"\\" + fd.cFileName;
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      total += ComputeDirectoryBytesWin32(child, depth + 1);
+    } else {
+      ULARGE_INTEGER ul = {};
+      ul.HighPart = fd.nFileSizeHigh;
+      ul.LowPart = fd.nFileSizeLow;
+      total += static_cast<int64_t>(ul.QuadPart);
+    }
+  } while (::FindNextFileW(hfind, &fd));
+
+  ::FindClose(hfind);
+  return total;
+}
+
+int64_t ClearDirectoryWin32(const std::wstring& dir, int depth,
+                            bool remove_self) {
+  if (dir.empty() || depth > kMaxTempRecursionDepth) {
+    return 0;
+  }
+  DWORD attrs = ::GetFileAttributesW(dir.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES ||
+      (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+      (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+    return 0;
+  }
+
+  std::wstring pattern = dir + L"\\*";
+  WIN32_FIND_DATAW fd = {};
+  HANDLE hfind = ::FindFirstFileW(pattern.c_str(), &fd);
+  if (hfind == INVALID_HANDLE_VALUE) {
+    return 0;
+  }
+
+  int64_t freed = 0;
+  do {
+    if (std::wcscmp(fd.cFileName, L".") == 0 ||
+        std::wcscmp(fd.cFileName, L"..") == 0) {
+      continue;
+    }
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      continue;
+    }
+    std::wstring child = dir + L"\\" + fd.cFileName;
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+      freed += ClearDirectoryWin32(child, depth + 1, /*remove_self=*/true);
+    } else {
+      ULARGE_INTEGER ul = {};
+      ul.HighPart = fd.nFileSizeHigh;
+      ul.LowPart = fd.nFileSizeLow;
+      int64_t file_bytes = static_cast<int64_t>(ul.QuadPart);
+      if (::DeleteFileW(child.c_str()) != FALSE) {
+        freed += file_bytes;
+      }
+    }
+  } while (::FindNextFileW(hfind, &fd));
+
+  ::FindClose(hfind);
+  if (remove_self) {
+    ::RemoveDirectoryW(dir.c_str());
+  }
+  return freed;
 }
 
 }  // namespace
@@ -321,7 +443,231 @@ void FlutterWindow::SetupPlatformChannel() {
           return;
         }
 
+        if (method == "isUserScreenIdle") {
+          LASTINPUTINFO lii = {};
+          lii.cbSize = static_cast<UINT>(sizeof(LASTINPUTINFO));
+          bool idle = false;
+          if (::GetLastInputInfo(&lii) != FALSE) {
+            DWORD elapsed = ::GetTickCount() - lii.dwTime;
+            idle = elapsed > kScreenIdleThresholdMs;
+          }
+          result->Success(flutter::EncodableValue(idle));
+          return;
+        }
+
+        if (method == "isMainWindowVisible") {
+          HWND hwnd = GetHandle();
+          bool visible = (hwnd != nullptr) &&
+                         (::IsWindowVisible(hwnd) != FALSE) &&
+                         (::IsIconic(hwnd) == FALSE);
+          result->Success(flutter::EncodableValue(visible));
+          return;
+        }
+
+        if (method == "showTransferNotification") {
+          std::string id;
+          std::string title;
+          std::string body;
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args != nullptr) {
+            auto id_it = args->find(flutter::EncodableValue("id"));
+            if (id_it != args->end()) {
+              if (const auto* val = std::get_if<std::string>(&id_it->second)) {
+                id = *val;
+              }
+            }
+            auto title_it = args->find(flutter::EncodableValue("title"));
+            if (title_it != args->end()) {
+              if (const auto* val =
+                      std::get_if<std::string>(&title_it->second)) {
+                title = *val;
+              }
+            }
+            auto body_it = args->find(flutter::EncodableValue("body"));
+            if (body_it != args->end()) {
+              if (const auto* val =
+                      std::get_if<std::string>(&body_it->second)) {
+                body = *val;
+              }
+            }
+          }
+          bool ok = ShowTransferNotification(id, title, body);
+          result->Success(flutter::EncodableValue(ok));
+          return;
+        }
+
+        if (method == "consumeNotificationTap") {
+          if (pending_notification_id_.empty()) {
+            result->Success(flutter::EncodableValue());
+          } else {
+            std::string id = std::move(pending_notification_id_);
+            pending_notification_id_.clear();
+            result->Success(flutter::EncodableValue(id));
+          }
+          return;
+        }
+
+        if (method == "pickReceiveDirectory") {
+          {
+            std::lock_guard<std::mutex> lock(bridge_state_->mutex);
+            if (!bridge_state_->alive) {
+              result->Success(flutter::EncodableValue());
+              return;
+            }
+            if (bridge_state_->file_dialog_open) {
+              result->Error("BUSY", "File or directory picker is already open");
+              return;
+            }
+            bridge_state_->file_dialog_open = true;
+          }
+
+          HWND owner_hwnd = GetHandle();
+          auto state = bridge_state_;
+          flutter::MethodResult<flutter::EncodableValue>* raw_result =
+              result.release();
+
+          std::thread([owner_hwnd, state, raw_result]() {
+            HRESULT com_hr =
+                ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            std::string chosen_utf8;
+
+            if (SUCCEEDED(com_hr)) {
+              IFileOpenDialog* dialog = nullptr;
+              HRESULT hr = ::CoCreateInstance(
+                  CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                  IID_PPV_ARGS(&dialog));
+              if (SUCCEEDED(hr) && dialog != nullptr) {
+                DWORD options = 0;
+                if (SUCCEEDED(dialog->GetOptions(&options))) {
+                  dialog->SetOptions(options | FOS_PICKFOLDERS |
+                                     FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR);
+                }
+                if (SUCCEEDED(dialog->Show(owner_hwnd))) {
+                  IShellItem* item = nullptr;
+                  if (SUCCEEDED(dialog->GetResult(&item)) && item != nullptr) {
+                    PWSTR psz_path = nullptr;
+                    if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH,
+                                                       &psz_path)) &&
+                        psz_path != nullptr) {
+                      chosen_utf8 = Utf8FromUtf16(psz_path);
+                      ::CoTaskMemFree(psz_path);
+                    }
+                    item->Release();
+                  }
+                }
+                dialog->Release();
+              }
+              ::CoUninitialize();
+            }
+
+            auto* completion = new DirPickerCompletion();
+            completion->result.reset(raw_result);
+            completion->chosen_utf8 = std::move(chosen_utf8);
+
+            bool should_post = false;
+            {
+              std::lock_guard<std::mutex> lock(state->mutex);
+              state->file_dialog_open = false;
+              should_post = state->alive && (owner_hwnd != nullptr);
+            }
+
+            if (should_post) {
+              if (::PostMessageW(owner_hwnd, kDirPickerDoneMessage, 0,
+                                 reinterpret_cast<LPARAM>(completion)) ==
+                  FALSE) {
+                delete completion;
+              }
+            } else {
+              delete completion;
+            }
+          }).detach();
+          return;
+        }
+
+        if (method == "describeReceiveDirectory") {
+          std::string custom;
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args != nullptr) {
+            auto it = args->find(flutter::EncodableValue("custom"));
+            if (it != args->end()) {
+              if (const auto* val = std::get_if<std::string>(&it->second)) {
+                custom = *val;
+              }
+            }
+          }
+          if (!custom.empty()) {
+            std::wstring wide_custom = Utf16FromUtf8(custom);
+            DWORD attrs = wide_custom.empty()
+                              ? INVALID_FILE_ATTRIBUTES
+                              : ::GetFileAttributesW(wide_custom.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+              result->Success(flutter::EncodableValue(custom));
+              return;
+            }
+          }
+          result->Success(
+              flutter::EncodableValue(ResolveDefaultReceiveDirUtf8()));
+          return;
+        }
+
+        if (method == "mirrorToCustomDirectory") {
+          result->Success(flutter::EncodableValue());
+          return;
+        }
+
+        if (method == "getNativeTempCacheBytes") {
+          int64_t bytes =
+              ComputeDirectoryBytesWin32(ResolveFotaTempCacheDirWide(), 0);
+          result->Success(flutter::EncodableValue(bytes));
+          return;
+        }
+
+        if (method == "clearNativeTempCache") {
+          int64_t freed = ClearDirectoryWin32(ResolveFotaTempCacheDirWide(), 0,
+                                              /*remove_self=*/false);
+          result->Success(flutter::EncodableValue(freed));
+          return;
+        }
+
+        if (method == "writeFileToClipboard") {
+          std::string path;
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args != nullptr) {
+            auto it = args->find(flutter::EncodableValue("path"));
+            if (it != args->end()) {
+              if (const auto* val = std::get_if<std::string>(&it->second)) {
+                path = *val;
+              }
+            }
+          }
+          bool ok = !path.empty() && WriteFileToClipboard(path);
+          result->Success(flutter::EncodableValue(ok));
+          return;
+        }
+
+        if (method == "readClipboardPayload") {
+          result->Success(flutter::EncodableValue());
+          return;
+        }
+
         if (method == "pickFile") {
+          bool image_only = false;
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args != nullptr) {
+            auto kind_it = args->find(flutter::EncodableValue("kind"));
+            if (kind_it != args->end()) {
+              if (const auto* val =
+                      std::get_if<std::string>(&kind_it->second)) {
+                image_only = (*val == "image");
+              }
+            }
+          }
+
           {
             std::lock_guard<std::mutex> lock(bridge_state_->mutex);
             if (!bridge_state_->alive) {
@@ -337,11 +683,10 @@ void FlutterWindow::SetupPlatformChannel() {
 
           HWND owner_hwnd = GetHandle();
           auto state = bridge_state_;
-          auto shared_result = std::shared_ptr<
-              flutter::MethodResult<flutter::EncodableValue>>(
-              std::move(result));
+          flutter::MethodResult<flutter::EncodableValue>* raw_result =
+              result.release();
 
-          std::thread([owner_hwnd, state, shared_result]() {
+          std::thread([owner_hwnd, state, raw_result, image_only]() {
             HRESULT com_hr =
                 ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
@@ -351,8 +696,18 @@ void FlutterWindow::SetupPlatformChannel() {
             ofn.hwndOwner = owner_hwnd;
             ofn.lpstrFile = file_buf.data();
             ofn.nMaxFile = static_cast<DWORD>(file_buf.size());
-            ofn.lpstrFilter =
-                L"All Files (*.*)\0*.*\0Images (*.png;*.jpg;*.jpeg;*.webp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0";
+            if (image_only) {
+              // "图片文件 (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.heic)" / "所有文件 (*.*)"
+              ofn.lpstrFilter =
+                  L"\u56FE\u7247\u6587\u4EF6 (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.heic)\0"
+                  L"*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.heic\0"
+                  L"\u6240\u6709\u6587\u4EF6 (*.*)\0*.*\0";
+            } else {
+              ofn.lpstrFilter =
+                  L"All Files (*.*)\0*.*\0"
+                  L"Images (*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.heic)\0"
+                  L"*.png;*.jpg;*.jpeg;*.gif;*.webp;*.bmp;*.heic\0";
+            }
             ofn.nFilterIndex = 1;
             ofn.Flags =
                 OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
@@ -393,15 +748,26 @@ void FlutterWindow::SetupPlatformChannel() {
               ::CoUninitialize();
             }
 
-            std::lock_guard<std::mutex> lock(state->mutex);
-            state->file_dialog_open = false;
-            if (state->alive) {
-              if (size_exceeded) {
-                shared_result->Error("FILE_TOO_LARGE",
-                                     "Selected file exceeds 20 MiB limit");
-              } else {
-                shared_result->Success(response_val);
+            auto* completion = new FilePickerCompletion();
+            completion->result.reset(raw_result);
+            completion->response_val = std::move(response_val);
+            completion->size_exceeded = size_exceeded;
+
+            bool should_post = false;
+            {
+              std::lock_guard<std::mutex> lock(state->mutex);
+              state->file_dialog_open = false;
+              should_post = state->alive && (owner_hwnd != nullptr);
+            }
+
+            if (should_post) {
+              if (::PostMessageW(owner_hwnd, kFilePickerDoneMessage, 0,
+                                 reinterpret_cast<LPARAM>(completion)) ==
+                  FALSE) {
+                delete completion;
               }
+            } else {
+              delete completion;
             }
           }).detach();
           return;
@@ -716,6 +1082,131 @@ void FlutterWindow::UpdateGlobalHotkey(bool enable) {
   }
 }
 
+bool FlutterWindow::ShowTransferNotification(const std::string& id,
+                                             const std::string& title,
+                                             const std::string& body) {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return false;
+  }
+  if (!tray_added_) {
+    AddTrayIcon();
+  }
+  if (!tray_added_) {
+    return false;
+  }
+
+  std::wstring wtitle = Utf16FromUtf8(title);
+  std::wstring wbody = Utf16FromUtf8(body);
+
+  NOTIFYICONDATAW nid = {};
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = hwnd;
+  nid.uID = kTrayIconId;
+  nid.uFlags = NIF_INFO;
+  nid.dwInfoFlags = NIIF_INFO;
+  wcsncpy_s(nid.szInfoTitle, wtitle.c_str(), _TRUNCATE);
+  wcsncpy_s(nid.szInfo, wbody.c_str(), _TRUNCATE);
+
+  BOOL ok = ::Shell_NotifyIconW(NIM_MODIFY, &nid);
+  if (ok != FALSE) {
+    last_notification_id_ = id;
+    return true;
+  }
+  return false;
+}
+
+bool FlutterWindow::WriteFileToClipboard(const std::string& utf8_path) {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr || utf8_path.empty()) {
+    return false;
+  }
+  std::wstring wide_path = Utf16FromUtf8(utf8_path);
+  if (wide_path.empty()) {
+    return false;
+  }
+
+  DWORD attrs = ::GetFileAttributesW(wide_path.c_str());
+  if (attrs == INVALID_FILE_ATTRIBUTES ||
+      (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    return false;
+  }
+
+  bool opened = false;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    if (::OpenClipboard(hwnd) != FALSE) {
+      opened = true;
+      break;
+    }
+    if (attempt < 4) {
+      ::Sleep(20);
+    }
+  }
+  if (!opened) {
+    return false;
+  }
+
+  if (::EmptyClipboard() == FALSE) {
+    ::CloseClipboard();
+    return false;
+  }
+
+  const size_t path_len = wide_path.size();
+  const size_t total_bytes =
+      sizeof(DROPFILES) + (path_len + 2) * sizeof(wchar_t);
+  HGLOBAL hdrop = ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, total_bytes);
+  if (hdrop == nullptr) {
+    ::CloseClipboard();
+    return false;
+  }
+
+  void* locked = ::GlobalLock(hdrop);
+  if (locked == nullptr) {
+    ::GlobalFree(hdrop);
+    ::CloseClipboard();
+    return false;
+  }
+
+  auto* df = static_cast<DROPFILES*>(locked);
+  df->pFiles = static_cast<DWORD>(sizeof(DROPFILES));
+  df->fWide = TRUE;
+  auto* dest_chars = reinterpret_cast<wchar_t*>(
+      static_cast<uint8_t*>(locked) + sizeof(DROPFILES));
+  std::memcpy(dest_chars, wide_path.c_str(), path_len * sizeof(wchar_t));
+  dest_chars[path_len] = L'\0';
+  dest_chars[path_len + 1] = L'\0';
+  ::GlobalUnlock(hdrop);
+
+  if (::SetClipboardData(CF_HDROP, hdrop) == nullptr) {
+    ::GlobalFree(hdrop);
+    ::CloseClipboard();
+    return false;
+  }
+
+  UINT drop_effect_fmt =
+      ::RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT);
+  if (drop_effect_fmt != 0) {
+    HGLOBAL heffect =
+        ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DWORD));
+    if (heffect != nullptr) {
+      void* eff_ptr = ::GlobalLock(heffect);
+      if (eff_ptr != nullptr) {
+        *static_cast<DWORD*>(eff_ptr) = DROPEFFECT_COPY;
+        ::GlobalUnlock(heffect);
+        if (::SetClipboardData(drop_effect_fmt, heffect) == nullptr) {
+          ::GlobalFree(heffect);
+        }
+      } else {
+        ::GlobalFree(heffect);
+      }
+    }
+  }
+
+  ::CloseClipboard();
+  suppress_clipboard_until_ = static_cast<uint64_t>(::GetTickCount64()) + 500ULL;
+  return true;
+}
+
 void FlutterWindow::OnDestroy() {
   if (bridge_state_) {
     std::lock_guard<std::mutex> lock(bridge_state_->mutex);
@@ -761,6 +1252,44 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     is_quitting_ = true;
   }
 
+  if (message == kDirPickerDoneMessage) {
+    std::unique_ptr<DirPickerCompletion> completion(
+        reinterpret_cast<DirPickerCompletion*>(lparam));
+    bool alive = false;
+    if (bridge_state_) {
+      std::lock_guard<std::mutex> lock(bridge_state_->mutex);
+      alive = bridge_state_->alive;
+    }
+    if (alive && completion && completion->result) {
+      if (completion->chosen_utf8.empty()) {
+        completion->result->Success(flutter::EncodableValue());
+      } else {
+        completion->result->Success(
+            flutter::EncodableValue(completion->chosen_utf8));
+      }
+    }
+    return 0;
+  }
+
+  if (message == kFilePickerDoneMessage) {
+    std::unique_ptr<FilePickerCompletion> completion(
+        reinterpret_cast<FilePickerCompletion*>(lparam));
+    bool alive = false;
+    if (bridge_state_) {
+      std::lock_guard<std::mutex> lock(bridge_state_->mutex);
+      alive = bridge_state_->alive;
+    }
+    if (alive && completion && completion->result) {
+      if (completion->size_exceeded) {
+        completion->result->Error("FILE_TOO_LARGE",
+                                  "Selected file exceeds 20 MiB limit");
+      } else {
+        completion->result->Success(completion->response_val);
+      }
+    }
+    return 0;
+  }
+
   if (message == kTrayCallbackMessage) {
     UINT tray_event = LOWORD(lparam);
     if (tray_event == WM_LBUTTONUP || tray_event == WM_LBUTTONDBLCLK) {
@@ -769,6 +1298,24 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     }
     if (tray_event == WM_RBUTTONUP || tray_event == WM_CONTEXTMENU) {
       ShowTrayContextMenu();
+      return 0;
+    }
+    if (tray_event == NIN_BALLOONUSERCLICK) {
+      RestoreMainWindow();
+      if (!last_notification_id_.empty()) {
+        std::string tapped_id = std::move(last_notification_id_);
+        last_notification_id_.clear();
+        if (platform_channel_) {
+          flutter::EncodableMap payload;
+          payload[flutter::EncodableValue("id")] =
+              flutter::EncodableValue(tapped_id);
+          platform_channel_->InvokeMethod(
+              "onNotificationTapped",
+              std::make_unique<flutter::EncodableValue>(payload));
+        } else {
+          pending_notification_id_ = std::move(tapped_id);
+        }
+      }
       return 0;
     }
   }
@@ -847,6 +1394,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   if (message == WM_CLIPBOARDUPDATE) {
+    if (static_cast<uint64_t>(::GetTickCount64()) < suppress_clipboard_until_) {
+      return 0;
+    }
     if (platform_channel_) {
       platform_channel_->InvokeMethod(
           "onClipboardChanged", std::make_unique<flutter::EncodableValue>());

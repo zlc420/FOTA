@@ -92,6 +92,8 @@ class SecureSettingsStore implements SettingsStore {
   static const _kPairKey = 'fota.v2.secret.pairKey';
   static const _kDeviceSecret = 'fota.v2.secret.deviceSecret';
   static const _kSigningSeed = 'fota.v2.secret.signingSeed';
+  static const _kAccountToken = 'fota.v2.secret.accountToken';
+  static const _kAccountAgreementSeed = 'fota.v2.secret.accountAgreementSeed';
 
   // Legacy (pre-v2 snapshot) keys from earlier Phase 1 builds:
   static const _kLegacyDeviceId = 'fota.deviceId';
@@ -131,12 +133,16 @@ class SecureSettingsStore implements SettingsStore {
     String? pairKey;
     String? deviceSecret;
     String? signingSeed;
+    String? accountToken;
+    String? accountAgreementSeed;
     String? legacyPairKey;
     String? legacyDeviceSecret;
     try {
       pairKey = await _secure.read(_kPairKey);
       deviceSecret = await _secure.read(_kDeviceSecret);
       signingSeed = await _secure.read(_kSigningSeed);
+      accountToken = await _secure.read(_kAccountToken);
+      accountAgreementSeed = await _secure.read(_kAccountAgreementSeed);
       if (rawSnapshot == null &&
           pairKey == null &&
           deviceSecret == null &&
@@ -282,6 +288,16 @@ class SecureSettingsStore implements SettingsStore {
     final minimizeToTray = (snap['minimizeToTray'] as bool?) ?? true;
     final enableGlobalHotkey = (snap['enableGlobalHotkey'] as bool?) ?? true;
     final autoStartOnBoot = (snap['autoStartOnBoot'] as bool?) ?? false;
+    final customReceiveDirectory =
+        (snap['customReceiveDirectory'] as String?) ?? '';
+    final autoCopyFileToClipboard =
+        (snap['autoCopyFileToClipboard'] as bool?) ?? false;
+    final accountEmail = (snap['accountEmail'] as String?) ?? '';
+    final resolvedToken = (accountToken ?? '').trim();
+    final resolvedAgreementSeed = (accountAgreementSeed != null &&
+            AppSettings.isValidSecret256(accountAgreementSeed))
+        ? accountAgreementSeed
+        : '';
     final trustedPeers = _decodeTrustedPeers(snap['trustedPeers']);
 
     return AppSettings(
@@ -302,6 +318,11 @@ class SecureSettingsStore implements SettingsStore {
       minimizeToTray: minimizeToTray,
       enableGlobalHotkey: enableGlobalHotkey,
       autoStartOnBoot: autoStartOnBoot,
+      customReceiveDirectory: customReceiveDirectory,
+      autoCopyFileToClipboard: autoCopyFileToClipboard,
+      accountEmail: accountEmail,
+      accountToken: resolvedToken,
+      accountAgreementSeed: resolvedAgreementSeed,
     );
   }
 
@@ -328,7 +349,9 @@ class SecureSettingsStore implements SettingsStore {
         !AppSettings.isValidDisplayName(settings.deviceName) ||
         !AppSettings.isValidSecret256(settings.pairKey) ||
         !AppSettings.isValidSecret256(settings.deviceSecret) ||
-        !AppSettings.isValidSecret256(settings.deviceSigningSeed)) {
+        !AppSettings.isValidSecret256(settings.deviceSigningSeed) ||
+        (settings.accountAgreementSeed.isNotEmpty &&
+            !AppSettings.isValidSecret256(settings.accountAgreementSeed))) {
       throw const SettingsStorageException(
         kind: StorageFailureKind.writeError,
         message: '配置或高熵密钥格式不合法，拒绝写入',
@@ -340,12 +363,16 @@ class SecureSettingsStore implements SettingsStore {
     String? prevPairKey;
     String? prevDeviceSecret;
     String? prevSigningSeed;
+    String? prevAccountToken;
+    String? prevAccountAgreementSeed;
     try {
       prefs = await _prefsProvider();
       prevSnapshot = prefs.getString(_kSnapshot);
       prevPairKey = await _secure.read(_kPairKey);
       prevDeviceSecret = await _secure.read(_kDeviceSecret);
       prevSigningSeed = await _secure.read(_kSigningSeed);
+      prevAccountToken = await _secure.read(_kAccountToken);
+      prevAccountAgreementSeed = await _secure.read(_kAccountAgreementSeed);
     } catch (e) {
       throw SettingsStorageException(
         kind: StorageFailureKind.writeError,
@@ -366,6 +393,9 @@ class SecureSettingsStore implements SettingsStore {
       'minimizeToTray': settings.minimizeToTray,
       'enableGlobalHotkey': settings.enableGlobalHotkey,
       'autoStartOnBoot': settings.autoStartOnBoot,
+      'customReceiveDirectory': settings.customReceiveDirectory,
+      'autoCopyFileToClipboard': settings.autoCopyFileToClipboard,
+      'accountEmail': settings.accountEmail,
       'trustedPeers': settings.trustedPeers.map(
         (k, v) => MapEntry(k, v.toJson()),
       ),
@@ -375,13 +405,36 @@ class SecureSettingsStore implements SettingsStore {
       await _secure.write(_kPairKey, settings.pairKey);
       await _secure.write(_kDeviceSecret, settings.deviceSecret);
       await _secure.write(_kSigningSeed, settings.deviceSigningSeed);
+      if (settings.accountToken.isNotEmpty) {
+        await _secure.write(_kAccountToken, settings.accountToken);
+      } else {
+        await _secure.delete(_kAccountToken);
+      }
+      if (settings.accountAgreementSeed.isNotEmpty) {
+        await _secure.write(
+          _kAccountAgreementSeed,
+          settings.accountAgreementSeed,
+        );
+      } else {
+        await _secure.delete(_kAccountAgreementSeed);
+      }
 
       final checkPair = await _secure.read(_kPairKey);
       final checkDev = await _secure.read(_kDeviceSecret);
       final checkSig = await _secure.read(_kSigningSeed);
+      final checkToken = await _secure.read(_kAccountToken);
+      final checkAgree = await _secure.read(_kAccountAgreementSeed);
+      final tokenMatch = settings.accountToken.isEmpty
+          ? (checkToken == null || checkToken.isEmpty)
+          : checkToken == settings.accountToken;
+      final agreeMatch = settings.accountAgreementSeed.isEmpty
+          ? (checkAgree == null || checkAgree.isEmpty)
+          : checkAgree == settings.accountAgreementSeed;
       if (checkPair != settings.pairKey ||
           checkDev != settings.deviceSecret ||
-          checkSig != settings.deviceSigningSeed) {
+          checkSig != settings.deviceSigningSeed ||
+          !tokenMatch ||
+          !agreeMatch) {
         throw StateError('Secure storage read-back verification mismatch');
       }
 
@@ -396,6 +449,8 @@ class SecureSettingsStore implements SettingsStore {
         prevPairKey: prevPairKey,
         prevDeviceSecret: prevDeviceSecret,
         prevSigningSeed: prevSigningSeed,
+        prevAccountToken: prevAccountToken,
+        prevAccountAgreementSeed: prevAccountAgreementSeed,
       );
       throw SettingsStorageException(
         kind: StorageFailureKind.writeError,
@@ -411,6 +466,8 @@ class SecureSettingsStore implements SettingsStore {
     required String? prevPairKey,
     required String? prevDeviceSecret,
     required String? prevSigningSeed,
+    required String? prevAccountToken,
+    required String? prevAccountAgreementSeed,
   }) async {
     try {
       if (prevSnapshot != null) {
@@ -434,6 +491,16 @@ class SecureSettingsStore implements SettingsStore {
         await _secure.write(_kSigningSeed, prevSigningSeed);
       } else {
         await _secure.delete(_kSigningSeed);
+      }
+      if (prevAccountToken != null) {
+        await _secure.write(_kAccountToken, prevAccountToken);
+      } else {
+        await _secure.delete(_kAccountToken);
+      }
+      if (prevAccountAgreementSeed != null) {
+        await _secure.write(_kAccountAgreementSeed, prevAccountAgreementSeed);
+      } else {
+        await _secure.delete(_kAccountAgreementSeed);
       }
     } catch (_) {}
   }

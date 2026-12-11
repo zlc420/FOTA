@@ -6,6 +6,7 @@
 #include <flutter/flutter_view_controller.h>
 #include <flutter/method_channel.h>
 
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -16,9 +17,9 @@
 // Hosts the Flutter view and provides native Windows integration:
 // - System tray icon (`Shell_NotifyIconW`) & minimize-to-tray on close
 // - Global clipboard quick-send hotkey (`Ctrl+Alt+S`)
-// - Native file picker (`GetOpenFileNameW`) & Downloads directory resolution
-// - Clipboard change notifications (`AddClipboardFormatListener`) and
-//   single-instance activation / `WM_COPYDATA` file forwarding
+// - Native file/folder picker & Downloads directory resolution
+// - Clipboard change notifications (`AddClipboardFormatListener`), CF_HDROP
+//   file write, and single-instance activation / `WM_COPYDATA` file forwarding
 // - Explorer drag-and-drop (`WM_DROPFILES`) and `SendTo` shortcut registration
 class FlutterWindow : public Win32Window {
  public:
@@ -51,6 +52,10 @@ class FlutterWindow : public Win32Window {
   void RestoreMainWindow();
   void ShowTrayContextMenu();
   void UpdateGlobalHotkey(bool enable);
+  bool ShowTransferNotification(const std::string& id,
+                                const std::string& title,
+                                const std::string& body);
+  bool WriteFileToClipboard(const std::string& utf8_path);
 
   flutter::DartProject project_;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
@@ -58,9 +63,12 @@ class FlutterWindow : public Win32Window {
       platform_channel_;
   std::shared_ptr<BridgeSharedState> bridge_state_;
   std::vector<std::string> pending_shared_file_paths_;
+  std::string last_notification_id_;
+  std::string pending_notification_id_;
 
   UINT taskbar_created_message_ = 0;
   UINT activate_instance_message_ = 0;
+  uint64_t suppress_clipboard_until_ = 0;
   bool clipboard_listener_added_ = false;
   bool drag_accept_enabled_ = false;
   bool tray_added_ = false;

@@ -186,6 +186,7 @@ class TransferRecord {
     required this.peerName,
     required this.content,
     required this.createdAt,
+    this.peerDeviceId,
     this.deliveryStatus = DeliveryStatus.delivered,
     this.fileName,
     this.fileSize,
@@ -200,6 +201,7 @@ class TransferRecord {
   final TransferKind kind;
   final TransportChannel channel;
   final String peerName;
+  final String? peerDeviceId;
   final String content;
   final DateTime createdAt;
   final DeliveryStatus deliveryStatus;
@@ -213,6 +215,7 @@ class TransferRecord {
   TransferRecord copyWith({
     TransportChannel? channel,
     String? peerName,
+    String? peerDeviceId,
     DeliveryStatus? deliveryStatus,
     String? savedPath,
     bool clearSavedPath = false,
@@ -225,6 +228,7 @@ class TransferRecord {
       kind: kind,
       channel: channel ?? this.channel,
       peerName: peerName ?? this.peerName,
+      peerDeviceId: peerDeviceId ?? this.peerDeviceId,
       content: content,
       createdAt: createdAt,
       deliveryStatus: deliveryStatus ?? this.deliveryStatus,
@@ -236,4 +240,113 @@ class TransferRecord {
       totalChunks: totalChunks ?? this.totalChunks,
     );
   }
+}
+
+enum TransferNotificationKind { received, sendCompleted, sendFailed }
+
+class TransferNotificationEvent {
+  const TransferNotificationEvent({
+    required this.id,
+    required this.kind,
+    required this.transferKind,
+    required this.peerDeviceId,
+    required this.peerName,
+    this.fileName,
+    this.savedPath,
+    this.mimeType,
+    required this.preview,
+    required this.createdAt,
+  });
+
+  final String id;
+  final TransferNotificationKind kind;
+  final TransferKind transferKind;
+  final String peerDeviceId;
+  final String peerName;
+  final String? fileName;
+  final String? savedPath;
+  final String? mimeType;
+  final String preview;
+  final DateTime createdAt;
+
+  bool get isImage => (mimeType ?? '').toLowerCase().startsWith('image/');
+}
+
+class ClipboardPayload {
+  const ClipboardPayload({
+    this.text,
+    this.file,
+    this.isSelf = false,
+  });
+
+  final String? text;
+  final SharedFileAttachment? file;
+  final bool isSelf;
+
+  bool get hasFile => file != null;
+  bool get hasText => text != null && text!.trim().isNotEmpty;
+}
+
+enum PickFileKind { any, image }
+
+enum PeerLinkPhase { idle, transferring, completed, failed, offline }
+
+class PeerLinkState {
+  const PeerLinkState({
+    required this.phase,
+    this.progress = 0.0,
+    this.bytesPerSecond = 0,
+    this.activeFileName,
+    this.channel,
+  });
+
+  final PeerLinkPhase phase;
+  final double progress;
+  final int bytesPerSecond;
+  final String? activeFileName;
+  final TransportChannel? channel;
+
+  static const PeerLinkState idle = PeerLinkState(phase: PeerLinkPhase.idle);
+  static const PeerLinkState offline =
+      PeerLinkState(phase: PeerLinkPhase.offline);
+}
+
+class AccountDevice {
+  const AccountDevice({
+    required this.deviceId,
+    required this.deviceName,
+    required this.platform,
+    required this.publicKey,
+    required this.agreementKey,
+    this.lastSeen,
+  });
+
+  final String deviceId;
+  final String deviceName;
+  final DevicePlatform platform;
+  final String publicKey;
+  final String agreementKey;
+  final DateTime? lastSeen;
+}
+
+class PendingAccountInvite {
+  const PendingAccountInvite({
+    required this.fromDeviceId,
+    required this.fromDeviceName,
+    required this.platform,
+    required this.publicKey,
+    required this.safetyCode,
+    required this.inviteToken,
+    required this.createdAtMs,
+    required this.willReplaceCurrentGroup,
+  });
+
+  final String fromDeviceId;
+  final String fromDeviceName;
+  final DevicePlatform platform;
+  final String publicKey;
+  final String safetyCode;
+  final String inviteToken;
+  final int createdAtMs;
+  final bool willReplaceCurrentGroup;
 }
