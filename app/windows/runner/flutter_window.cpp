@@ -1223,6 +1223,7 @@ void FlutterWindow::OnDestroy() {
   }
   if (clipboard_listener_added_) {
     if (hwnd != nullptr) {
+      ::KillTimer(hwnd, 0xF07A01);
       ::RemoveClipboardFormatListener(hwnd);
     }
     clipboard_listener_added_ = false;
@@ -1393,7 +1394,20 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
 
+  constexpr UINT_PTR kClipboardDebounceTimerId = 0xF07A01;
+  constexpr UINT kClipboardDebounceMs = 80;
+
   if (message == WM_CLIPBOARDUPDATE) {
+    if (static_cast<uint64_t>(::GetTickCount64()) < suppress_clipboard_until_) {
+      ::KillTimer(hwnd, kClipboardDebounceTimerId);
+      return 0;
+    }
+    ::SetTimer(hwnd, kClipboardDebounceTimerId, kClipboardDebounceMs, nullptr);
+    return 0;
+  }
+
+  if (message == WM_TIMER && wparam == kClipboardDebounceTimerId) {
+    ::KillTimer(hwnd, kClipboardDebounceTimerId);
     if (static_cast<uint64_t>(::GetTickCount64()) < suppress_clipboard_until_) {
       return 0;
     }

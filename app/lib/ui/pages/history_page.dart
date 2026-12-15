@@ -38,36 +38,70 @@ class HistoryPage extends StatelessWidget {
         : Icons.south_west_rounded;
   }
 
+  String _normalizePath(String path) {
+    var normalized = path.trim().replaceAll('\\', '/');
+    if (normalized.startsWith('/data/user/0/')) {
+      normalized = '/data/data/${normalized.substring('/data/user/0/'.length)}';
+    }
+    return normalized.toLowerCase();
+  }
+
   List<_TimelineEntry> _buildMergedTimeline(
     List<TransferRecord> items,
     List<ReceivedDiskFile> diskFiles,
   ) {
-    final diskByPath = <String, ReceivedDiskFile>{
-      for (final f in diskFiles) f.filePath: f,
+    final diskByNormalizedPath = <String, ReceivedDiskFile>{
+      for (final f in diskFiles) _normalizePath(f.filePath): f,
     };
     final matchedDiskPaths = <String>{};
-    final entries = <_TimelineEntry>[];
+    final matchedByIndex = List<ReceivedDiskFile?>.filled(items.length, null);
 
-    for (final item in items) {
-      ReceivedDiskFile? matchedDisk;
+    // Pass 1: reserve all exact normalized-path matches first so a newer
+    // record whose file was renamed/deleted cannot steal an older record's file.
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
       final savedPath = item.savedPath;
       if (item.direction == TransferDirection.received &&
           item.kind == TransferKind.file &&
           savedPath != null &&
           savedPath.isNotEmpty) {
-        matchedDisk = diskByPath[savedPath];
-        if (matchedDisk != null) {
-          matchedDiskPaths.add(savedPath);
+        final candidate = diskByNormalizedPath[_normalizePath(savedPath)];
+        if (candidate != null && !matchedDiskPaths.contains(candidate.filePath)) {
+          matchedByIndex[i] = candidate;
+          matchedDiskPaths.add(candidate.filePath);
         }
       }
-      entries.add(
-        _TimelineEntry(
-          timestamp: item.createdAt,
-          record: item,
-          diskFile: matchedDisk,
-        ),
-      );
     }
+
+    // Pass 2: fallback to basename + size matching only for still-unmatched records.
+    for (var i = 0; i < items.length; i++) {
+      if (matchedByIndex[i] != null) continue;
+      final item = items[i];
+      if (item.direction == TransferDirection.received &&
+          item.kind == TransferKind.file &&
+          item.fileName != null &&
+          item.fileName!.isNotEmpty) {
+        final targetName = item.fileName!.toLowerCase();
+        for (final file in diskFiles) {
+          if (matchedDiskPaths.contains(file.filePath)) continue;
+          if (file.fileName.toLowerCase() == targetName &&
+              (item.fileSize == null || file.sizeBytes == item.fileSize)) {
+            matchedByIndex[i] = file;
+            matchedDiskPaths.add(file.filePath);
+            break;
+          }
+        }
+      }
+    }
+
+    final entries = <_TimelineEntry>[
+      for (var i = 0; i < items.length; i++)
+        _TimelineEntry(
+          timestamp: items[i].createdAt,
+          record: items[i],
+          diskFile: matchedByIndex[i],
+        ),
+    ];
 
     for (final file in diskFiles) {
       if (matchedDiskPaths.contains(file.filePath)) continue;

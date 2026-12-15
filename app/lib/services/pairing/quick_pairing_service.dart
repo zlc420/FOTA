@@ -61,6 +61,7 @@ class HostPairingCommit {
     required this.joinerPeer,
     required this.remoteAddress,
     required this.remoteHttpPort,
+    this.reusedExistingRoom = false,
   });
 
   final int sessionId;
@@ -69,6 +70,7 @@ class HostPairingCommit {
   final TrustedPeer joinerPeer;
   final String? remoteAddress;
   final int? remoteHttpPort;
+  final bool reusedExistingRoom;
 }
 
 class QuickPairingOutcome {
@@ -908,10 +910,16 @@ class QuickPairingService {
       );
     }
 
-    // Always generate fresh 256-bit pairwise credentials exclusively for the
-    // two mutually authenticated peers (never importing un-enrolled 3rd parties).
-    final targetRoomId = AppSettings.generateRoomId();
-    final targetPairKey = AppSettings.generatePairKey();
+    // Reuse the host's existing 256-bit room credentials when the host already
+    // has paired devices so adding a 3rd+ device does not disconnect earlier
+    // peers; generate fresh credentials on first-ever pairing.
+    final canReuseRoom = hostSettings.trustedPeers.isNotEmpty &&
+        AppSettings.isValidIdentifier(hostSettings.roomId) &&
+        AppSettings.isValidSecret256(hostSettings.pairKey);
+    final targetRoomId =
+        canReuseRoom ? hostSettings.roomId : AppSettings.generateRoomId();
+    final targetPairKey =
+        canReuseRoom ? hostSettings.pairKey : AppSettings.generatePairKey();
 
     final joinerPeer = TrustedPeer(
       deviceId: joinerId,
@@ -956,6 +964,7 @@ class QuickPairingService {
           roomId: targetRoomId,
           pairKey: targetPairKey,
           joinerPeer: joinerPeer,
+          reusedExistingRoom: canReuseRoom,
           remoteAddress: remoteAddress,
           remoteHttpPort: joinerHttpPort,
         ),

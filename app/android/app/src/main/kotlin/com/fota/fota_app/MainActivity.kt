@@ -11,6 +11,7 @@ import android.app.StatusBarManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ComponentName
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -19,6 +20,7 @@ import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
 import android.os.Process
 import android.provider.DocumentsContract
@@ -257,6 +259,25 @@ class MainActivity : FlutterActivity() {
                         )
                         runOnUiThread {
                             result.success(mirrored)
+                        }
+                    }
+                }
+                "publishToPublicDirectory" -> {
+                    val sourcePath = call.argument<String>("sourcePath")
+                    val fileName = call.argument<String>("fileName")
+                    val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                    if (sourcePath.isNullOrBlank() || fileName.isNullOrBlank()) {
+                        result.success(null)
+                        return@setMethodCallHandler
+                    }
+                    intakeExecutor.execute {
+                        val published = publishToPublicDirectorySafely(
+                            sourcePath = sourcePath,
+                            fileName = fileName,
+                            mimeType = mimeType
+                        )
+                        runOnUiThread {
+                            result.success(published)
                         }
                     }
                 }
@@ -1223,6 +1244,98 @@ class MainActivity : FlutterActivity() {
             }
             null
         }
+    }
+
+    /**
+     * Publishes a received file into Android's public MediaStore folder
+     * (`Pictures/FOTA`, `Movies/FOTA`, or `Download/FOTA`) on API 29+ without
+     * requiring any storage runtime permission or per-file save dialog.
+     */
+    private fun publishToPublicDirectorySafely(
+        sourcePath: String,
+        fileName: String,
+        mimeType: String
+    ): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            return null
+        }
+        val sourceFile = validateReceivedFileForExport(sourcePath) ?: return null
+        val safeName = sanitizeClipFileName(fileName)
+        val effectiveMime = mimeType.ifBlank { "application/octet-stream" }
+        val lowerMime = effectiveMime.lowercase()
+
+        val targets = when {
+            lowerMime.startsWith("image/") -> listOf(
+                Triple(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_PICTURES}/FOTA",
+                    "Pictures/FOTA"
+                ),
+                Triple(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_DOWNLOADS}/FOTA",
+                    "Download/FOTA"
+                )
+            )
+            lowerMime.startsWith("video/") -> listOf(
+                Triple(
+                    MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_MOVIES}/FOTA",
+                    "Movies/FOTA"
+                ),
+                Triple(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_DOWNLOADS}/FOTA",
+                    "Download/FOTA"
+                )
+            )
+            else -> listOf(
+                Triple(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "${Environment.DIRECTORY_DOWNLOADS}/FOTA",
+                    "Download/FOTA"
+                )
+            )
+        }
+
+        val resolver = applicationContext.contentResolver
+        for ((collectionUri, relPath, displayDir) in targets) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                put(MediaStore.MediaColumns.MIME_TYPE, effectiveMime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            var insertedUri: Uri? = null
+            try {
+                insertedUri = resolver.insert(collectionUri, values) ?: continue
+                val outStream = resolver.openOutputStream(insertedUri, "w") ?: run {
+                    runCatching { resolver.delete(insertedUri, null, null) }
+                    continue
+                }
+                outStream.use { out ->
+                    FileInputStream(sourceFile).use { input ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = input.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                        out.flush()
+                    }
+                }
+                val finalizeValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.IS_PENDING, 0)
+                }
+                resolver.update(insertedUri, finalizeValues, null, null)
+                return "$displayDir/$safeName"
+            } catch (_: Throwable) {
+                if (insertedUri != null) {
+                    runCatching { resolver.delete(insertedUri, null, null) }
+                }
+            }
+        }
+        return null
     }
 
     private fun computeNativeTempCacheBytes(): Long {
