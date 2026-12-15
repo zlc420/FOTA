@@ -81,6 +81,11 @@ abstract class PlatformBridge {
     required String mimeType,
     required String treeUri,
   });
+  Future<String?> publishToPublicDirectory({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+  });
   Future<int> getNativeTempCacheBytes();
   Future<int> clearNativeTempCache({
     List<String> protectedPaths = const <String>[],
@@ -914,6 +919,30 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<String?> publishToPublicDirectory({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+  }) async {
+    if (!_isAndroid || _disposed) return null;
+    if (sourcePath.trim().isEmpty) return null;
+    try {
+      final published = await _channel.invokeMethod<String>(
+        'publishToPublicDirectory',
+        {
+          'sourcePath': sourcePath,
+          'fileName': FilePathSafety.sanitizeFileName(fileName),
+          'mimeType': FilePathSafety.normalizeMimeType(fileName, hint: mimeType),
+        },
+      );
+      if (published == null || published.trim().isEmpty) return null;
+      return published.trim();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   Future<int> getNativeTempCacheBytes() async {
     if ((!_isAndroid && !_isWindows) || _disposed) return 0;
     try {
@@ -1439,6 +1468,23 @@ class NoopPlatformBridge implements PlatformBridge {
     lastMirroredSourcePath = sourcePath;
     lastMirroredTreeUri = treeUri;
     return nextMirrorResult;
+  }
+
+  int publicPublishCallCount = 0;
+  String? lastPublishedSourcePath;
+  String? lastPublishedFileName;
+  String? nextPublicPublishResult = 'Download/FOTA/test.bin';
+
+  @override
+  Future<String?> publishToPublicDirectory({
+    required String sourcePath,
+    required String fileName,
+    required String mimeType,
+  }) async {
+    publicPublishCallCount++;
+    lastPublishedSourcePath = sourcePath;
+    lastPublishedFileName = fileName;
+    return nextPublicPublishResult;
   }
 
   @override

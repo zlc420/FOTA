@@ -1007,6 +1007,31 @@ class TransferRouter extends ChangeNotifier {
     }
   }
 
+  /// Retries briefly if another desktop application (browser/WeChat/Office)
+  /// still holds the OS clipboard lock right as WM_CLIPBOARDUPDATE fires.
+  Future<String?> _readClipboardWithRetry(
+    bool Function() canContinue,
+  ) async {
+    const retryDelays = [
+      Duration(milliseconds: 80),
+      Duration(milliseconds: 200),
+    ];
+    var text = await _readClipboardSafely();
+    if (text != null && text.trim().isNotEmpty) {
+      return text;
+    }
+    for (final delay in retryDelays) {
+      if (!canContinue()) return null;
+      await Future<void>.delayed(delay);
+      if (!canContinue()) return null;
+      text = await _readClipboardSafely();
+      if (text != null && text.trim().isNotEmpty) {
+        return text;
+      }
+    }
+    return text;
+  }
+
   /// Records the current clipboard as already synced without sending it, so
   /// text copied before the desktop app started is not pushed unexpectedly.
   Future<void> _primeClipboardBaseline() async {
@@ -1042,7 +1067,12 @@ class TransferRouter extends ChangeNotifier {
     if (nativePayload != null && nativePayload.isSelf) {
       return;
     }
-    final text = await _readClipboardSafely();
+    final text = await _readClipboardWithRetry(
+      () =>
+          isEligible() &&
+          gen == _pairingGeneration &&
+          _clipboardDigestEpoch == digestEpoch,
+    );
     if (!isEligible() ||
         gen != _pairingGeneration ||
         text == null ||
@@ -2558,8 +2588,10 @@ class TransferRouter extends ChangeNotifier {
       if (_storageError != null) {
         throw _storageError!;
       }
-      // Enroll ONLY the mutually authenticated host peer on the fresh 256-bit pairKey:
+      final sameRoom = _settings.roomId == outcome.roomId &&
+          _settings.pairKey == outcome.pairKey;
       final updatedPeers = <String, TrustedPeer>{
+        if (sameRoom) ..._settings.trustedPeers,
         outcome.hostPeer.deviceId: outcome.hostPeer,
       };
       final updated = _settings.copyWith(
@@ -2572,16 +2604,19 @@ class TransferRouter extends ChangeNotifier {
         trustedPeers: Map.unmodifiable(updatedPeers),
       );
 
-      _lanDiscovery.clearAddressHints();
+      if (!sameRoom) {
+        _lanDiscovery.clearAddressHints();
+      }
       _lanDiscovery.registerPeerAddressHint(outcome.hostAddress);
       _quickPairing.clearSession();
       await _updateSettingsUnlocked(updated, true);
 
       final now = DateTime.now();
-      _lastKnownLan
-        ..clear()
-        ..[outcome.hostPeer.deviceId] =
-            (outcome.hostAddress, outcome.hostHttpPort);
+      if (!sameRoom) {
+        _lastKnownLan.clear();
+      }
+      _lastKnownLan[outcome.hostPeer.deviceId] =
+          (outcome.hostAddress, outcome.hostHttpPort);
       _peers[outcome.hostPeer.deviceId] = PeerDevice(
         deviceId: outcome.hostPeer.deviceId,
         deviceName: outcome.hostPeer.displayName,
@@ -2612,7 +2647,13 @@ class TransferRouter extends ChangeNotifier {
       }
 
       final prev = _settings;
+      final sameRoom = prev.roomId == commit.roomId &&
+          prev.pairKey == commit.pairKey;
+      if (commit.reusedExistingRoom && !sameRoom) {
+        throw StateError('Host room credentials rotated during pairing commit');
+      }
       final updatedPeers = <String, TrustedPeer>{
+        if (sameRoom) ...prev.trustedPeers,
         commit.joinerPeer.deviceId: commit.joinerPeer,
       };
       final updated = prev.copyWith(
@@ -2625,13 +2666,15 @@ class TransferRouter extends ChangeNotifier {
       await _settingsStore.save(updated);
 
       _settings = updated;
-      _pairingGeneration++;
-      _peers.clear();
-      _lastKnownLan.clear();
-      _lanDiscovery.clearAddressHints();
-      _lanTransfer.abortActiveOutboundTransfers();
-      _cloudRelay.abortActiveOutboundTransfers();
-      await _inboundFileCoordinator.abortAllSessions();
+      if (!sameRoom) {
+        _pairingGeneration++;
+        _peers.clear();
+        _lastKnownLan.clear();
+        _lanDiscovery.clearAddressHints();
+        _lanTransfer.abortActiveOutboundTransfers();
+        _cloudRelay.abortActiveOutboundTransfers();
+        await _inboundFileCoordinator.abortAllSessions();
+      }
 
       // Update HTTP server settings in place so the open `/api/v1/pair/finish`
       // response flushes cleanly without closing the listening socket.
@@ -2671,6 +2714,7 @@ class TransferRouter extends ChangeNotifier {
             _settings.trustedPeers.isEmpty) {
           return;
         }
+        _quickPairing.clearSession();
         _peers.clear();
         _lastKnownLan.clear();
         _lanDiscovery.clearAddressHints();
@@ -3017,19 +3061,32 @@ class TransferRouter extends ChangeNotifier {
       final customDir = _settings.customReceiveDirectory.trim();
       final savedPath = record.savedPath;
       if (!_disposed &&
-          customDir.isNotEmpty &&
           savedPath != null &&
-          savedPath.isNotEmpty &&
-          (PlatformAdapter.currentPlatform == DevicePlatform.android ||
-              customDir.startsWith('content://'))) {
-        final mirrored = await _platformBridge.mirrorToCustomDirectory(
-          sourcePath: savedPath,
-          fileName: record.fileName ?? 'received_file',
-          mimeType: record.mimeType ?? 'application/octet-stream',
-          treeUri: customDir,
-        );
-        if (mirrored == null && !_disposed) {
-          _emitNotice('自定义存储位置不可用，已保存到默认目录');
+          savedPath.isNotEmpty) {
+        if (customDir.isNotEmpty &&
+            (PlatformAdapter.currentPlatform == DevicePlatform.android ||
+                customDir.startsWith('content://'))) {
+          final mirrored = await _platformBridge.mirrorToCustomDirectory(
+            sourcePath: savedPath,
+            fileName: record.fileName ?? 'received_file',
+            mimeType: record.mimeType ?? 'application/octet-stream',
+            treeUri: customDir,
+          );
+          if (mirrored == null && !_disposed) {
+            _emitNotice('自定义存储位置不可用，已保存到默认目录');
+          }
+        } else if (customDir.isEmpty &&
+            PlatformAdapter.currentPlatform == DevicePlatform.android) {
+          // Automatically save to public Pictures/FOTA, Movies/FOTA, or
+          // Download/FOTA via MediaStore in the background without blocking UI
+          // updates (zero permission dialogs, zero per-file Save clicks).
+          unawaited(
+            _platformBridge.publishToPublicDirectory(
+              sourcePath: savedPath,
+              fileName: record.fileName ?? 'received_file',
+              mimeType: record.mimeType ?? 'application/octet-stream',
+            ),
+          );
         }
       }
 
@@ -3102,6 +3159,11 @@ class TransferRouter extends ChangeNotifier {
   }
 
   void _appendHistory(TransferRecord record) {
+    final existingIdx = _history.indexWhere((r) => r.id == record.id);
+    if (existingIdx >= 0) {
+      _history[existingIdx] = record;
+      return;
+    }
     _history.insert(0, record);
     if (_history.length > ProtocolConstants.maxHistoryItems) {
       _history.removeRange(

@@ -362,8 +362,9 @@ void main() {
       expect(pcToPhone.deliveredCount, equals(1));
       expect(phoneRouter.history.first.content, equals('收到！这是电脑回传给手机的文字'));
 
-      // Codex P2 Regression: Re-pairing PC with `thirdRouter` MUST NOT import
-      // un-enrolled `Xiaomi 14` into `thirdRouter.trustedPeers`!
+      // Multi-device 8-digit pairing: Pairing PC with `thirdRouter` MUST keep
+      // `Xiaomi 14` paired on PC (never disconnecting the earlier pair), while
+      // still never leaking un-enrolled `Xiaomi 14` into `thirdRouter.trustedPeers`!
       final newPcCode = (await pcRouter.refreshPairingCode()).code;
       await thirdRouter.pairWithCode(
         newPcCode,
@@ -374,9 +375,16 @@ void main() {
         equals([pcSettings.deviceId]),
       );
       expect(
-        pcRouter.settings.trustedPeers.keys.toList(),
-        equals([thirdSettings.deviceId]),
+        pcRouter.settings.trustedPeers.keys,
+        containsAll([phoneSettings.deviceId, thirdSettings.deviceId]),
       );
+      // Earlier phone <-> PC pair MUST remain connected after 3rd device joins:
+      final phoneStillWorks = await phoneRouter.sendText('第三台加入后手机依然连通');
+      expect(phoneStillWorks.deliveredCount, equals(1));
+      expect(pcRouter.history.first.content, equals('第三台加入后手机依然连通'));
+      final thirdWorks = await thirdRouter.sendText('第三台新设备发给电脑');
+      expect(thirdWorks.deliveredCount, equals(1));
+      expect(pcRouter.history.first.content, equals('第三台新设备发给电脑'));
 
       // Codex P1 Regression: Even when >= 2 trusted peers exist in settings,
       // unpairing one peer MUST rotate shared `(roomId, pairKey)` so the removed
