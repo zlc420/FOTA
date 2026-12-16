@@ -209,5 +209,117 @@ void main() {
       expect(find.text('传送记录 (1)'), findsOneWidget);
       expect(find.textContaining('IMG_001.jpg'), findsOneWidget);
     });
+
+    test('Fix 1b (v0.4.3): Already-paired joiner (Phone) pairing a fresh 3rd host (PC2) keeps PC1 connected and allows full 3-way mesh', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_v043_mesh_');
+      addTearDown(() => tempDir.delete(recursive: true));
+
+      AppSettings makeSettings(String name) => AppSettings(
+            deviceId: AppSettings.generateDeviceId(),
+            deviceSecret: AppSettings.generateDeviceSecret(),
+            deviceSigningSeed: AppSettings.generateSigningSeed(),
+            deviceName: name,
+            roomId: AppSettings.generateRoomId(),
+            pairKey: AppSettings.generatePairKey(),
+            relayUrl: '',
+            discoveryPort: 0,
+            httpPort: 0,
+          );
+
+      final phoneSettings = makeSettings('Honor-Phone');
+      final pc1Settings = makeSettings('Office-PC1');
+      final pc2Settings = makeSettings('Home-PC2');
+
+      final phone = TransferRouter(
+        initialSettings: phoneSettings,
+        settingsStore: InMemorySettingsStore(phoneSettings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempDir.path}/phone_rx',
+        ),
+        autoStart: false,
+      );
+      final pc1 = TransferRouter(
+        initialSettings: pc1Settings,
+        settingsStore: InMemorySettingsStore(pc1Settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempDir.path}/pc1_rx',
+        ),
+        autoStart: false,
+      );
+      final pc2 = TransferRouter(
+        initialSettings: pc2Settings,
+        settingsStore: InMemorySettingsStore(pc2Settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: NoopPlatformBridge(
+          defaultReceiveDirectory: '${tempDir.path}/pc2_rx',
+        ),
+        autoStart: false,
+      );
+      addTearDown(phone.dispose);
+      addTearDown(pc1.dispose);
+      addTearDown(pc2.dispose);
+
+      await phone.initialize();
+      await pc1.initialize();
+      await pc2.initialize();
+
+      // Step 1: Phone (joiner) types PC1 (host)'s 8-digit code:
+      await phone.pairWithCode(
+        pc1.activePairingCode!.code,
+        extraDiscoveryPorts: [pc1.lanDiscoveryBoundPort!],
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+      final originalRoomId = phone.settings.roomId;
+      final originalPairKey = phone.settings.pairKey;
+
+      // Step 2: Phone (joiner, already paired with PC1!) types fresh PC2 (host)'s code:
+      await phone.pairWithCode(
+        pc2.activePairingCode!.code,
+        extraDiscoveryPorts: [pc2.lanDiscoveryBoundPort!],
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      // All 3 devices MUST share the original roomId/pairKey, and Phone MUST keep both PC1 and PC2:
+      expect(phone.settings.roomId, equals(originalRoomId));
+      expect(phone.settings.pairKey, equals(originalPairKey));
+      expect(pc2.settings.roomId, equals(originalRoomId));
+      expect(pc2.settings.pairKey, equals(originalPairKey));
+      expect(
+        phone.settings.trustedPeers.keys,
+        containsAll([pc1Settings.deviceId, pc2Settings.deviceId]),
+      );
+
+      // PC1 <-> Phone MUST STILL WORK (PC1 was NOT kicked off!):
+      final pc1ToPhone = await pc1.sendText('PC1 依然在线发给手机');
+      expect(pc1ToPhone.deliveredCount, equals(1));
+      expect(phone.history.first.content, equals('PC1 依然在线发给手机'));
+
+      // PC2 <-> Phone MUST ALSO WORK:
+      final pc2ToPhone = await pc2.sendText('PC2 新加入发给手机');
+      expect(pc2ToPhone.deliveredCount, equals(1));
+      expect(phone.history.first.content, equals('PC2 新加入发给手机'));
+
+      // Step 3: PC1 pairs directly with PC2 -> full 3-way mesh without dropping Phone!
+      final pc2NewCode = (await pc2.refreshPairingCode()).code;
+      await pc1.pairWithCode(
+        pc2NewCode,
+        extraDiscoveryPorts: [pc2.lanDiscoveryBoundPort!],
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      expect(
+        pc1.settings.trustedPeers.keys,
+        containsAll([phoneSettings.deviceId, pc2Settings.deviceId]),
+      );
+      expect(
+        pc2.settings.trustedPeers.keys,
+        containsAll([phoneSettings.deviceId, pc1Settings.deviceId]),
+      );
+      final pc1ToPc2 = await pc1.sendText('PC1 直传 PC2');
+      expect(pc1ToPc2.deliveredCount, greaterThanOrEqualTo(1));
+      expect(pc2.history.any((r) => r.content == 'PC1 直传 PC2'), isTrue);
+    });
   });
 }
