@@ -910,16 +910,35 @@ class QuickPairingService {
       );
     }
 
-    // Reuse the host's existing 256-bit room credentials when the host already
-    // has paired devices so adding a 3rd+ device does not disconnect earlier
-    // peers; generate fresh credentials on first-ever pairing.
-    final canReuseRoom = hostSettings.trustedPeers.isNotEmpty &&
+    // Multi-device room preservation:
+    // 1. If host already has paired devices, reuse host's (roomId, pairKey).
+    // 2. Else if joiner already has paired devices and proposed its valid
+    //    (existingRoomId, existingPairKey) inside the SPAKE2-authenticated
+    //    envelope, adopt joiner's room so joiner's earlier peers stay connected!
+    // 3. Otherwise (both devices fresh), generate fresh 256-bit credentials.
+    final hostCanReuseRoom = hostSettings.trustedPeers.isNotEmpty &&
         AppSettings.isValidIdentifier(hostSettings.roomId) &&
         AppSettings.isValidSecret256(hostSettings.pairKey);
-    final targetRoomId =
-        canReuseRoom ? hostSettings.roomId : AppSettings.generateRoomId();
-    final targetPairKey =
-        canReuseRoom ? hostSettings.pairKey : AppSettings.generatePairKey();
+    final rawJoinerRoomId = joinerData['existingRoomId'];
+    final rawJoinerPairKey = joinerData['existingPairKey'];
+    final joinerCanReuseRoom = rawJoinerRoomId is String &&
+        AppSettings.isValidIdentifier(rawJoinerRoomId) &&
+        rawJoinerPairKey is String &&
+        AppSettings.isValidSecret256(rawJoinerPairKey);
+
+    final String targetRoomId;
+    final String targetPairKey;
+    final bool canReuseRoom = hostCanReuseRoom;
+    if (hostCanReuseRoom) {
+      targetRoomId = hostSettings.roomId;
+      targetPairKey = hostSettings.pairKey;
+    } else if (joinerCanReuseRoom) {
+      targetRoomId = rawJoinerRoomId;
+      targetPairKey = rawJoinerPairKey;
+    } else {
+      targetRoomId = AppSettings.generateRoomId();
+      targetPairKey = AppSettings.generatePairKey();
+    }
 
     final joinerPeer = TrustedPeer(
       deviceId: joinerId,
@@ -1142,6 +1161,9 @@ class QuickPairingService {
         ]),
       );
 
+      final joinerHasExistingRoom = joinerSettings.trustedPeers.isNotEmpty &&
+          AppSettings.isValidIdentifier(joinerSettings.roomId) &&
+          AppSettings.isValidSecret256(joinerSettings.pairKey);
       final joinerEnv = await _sealJson(
         payload: {
           'deviceId': joinerSettings.deviceId,
@@ -1150,6 +1172,8 @@ class QuickPairingService {
           'platform': joinerPlatform.wireName,
           'httpPort': joinerBoundHttpPort ?? joinerSettings.httpPort,
           'idSig': joinerIdSig,
+          if (joinerHasExistingRoom) 'existingRoomId': joinerSettings.roomId,
+          if (joinerHasExistingRoom) 'existingPairKey': joinerSettings.pairKey,
         },
         key: keys.joinerBoxKey,
         aad: keys.transcriptHash,
