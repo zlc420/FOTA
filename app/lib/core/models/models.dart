@@ -277,11 +277,13 @@ class ClipboardPayload {
     this.text,
     this.file,
     this.isSelf = false,
+    this.hasImageProbe = false,
   });
 
   final String? text;
   final SharedFileAttachment? file;
   final bool isSelf;
+  final bool hasImageProbe;
 
   bool get hasFile => file != null;
   bool get hasText => text != null && text!.trim().isNotEmpty;

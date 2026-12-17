@@ -1067,6 +1067,52 @@ class TransferRouter extends ChangeNotifier {
     if (nativePayload != null && nativePayload.isSelf) {
       return;
     }
+    if (nativePayload != null && nativePayload.hasImageProbe) {
+      final materialized = await _platformBridge.readClipboardPayload(
+        materializeFile: true,
+      );
+      final imgAtt = materialized?.file;
+      if (materialized != null &&
+          !materialized.isSelf &&
+          imgAtt != null &&
+          isEligible() &&
+          gen == _pairingGeneration &&
+          _clipboardDigestEpoch == digestEpoch) {
+        final imgFile = File(imgAtt.path);
+        if (await imgFile.exists()) {
+          await _ensureClipboardDigestLoaded();
+          final fileHash = await _cipher.computeStreamSha256(imgFile.openRead());
+          final imgDigest = 'img:$fileHash';
+          if (imgDigest == _lastClipboardDigest) {
+            return;
+          }
+          if (!isEligible() ||
+              gen != _pairingGeneration ||
+              _clipboardDigestEpoch != digestEpoch) {
+            return;
+          }
+          if (onlineTrustedPeers.isEmpty) {
+            await _reviveTrustedPeersViaProbe();
+          }
+          if (!isEligible() ||
+              gen != _pairingGeneration ||
+              _clipboardDigestEpoch != digestEpoch ||
+              onlineTrustedPeers.isEmpty) {
+            return;
+          }
+          final result = await sendFile(imgFile);
+          if (!_disposed &&
+              result.deliveredCount > 0 &&
+              result.failedCount == 0 &&
+              _clipboardDigestEpoch == digestEpoch) {
+            _lastClipboardDigest = imgDigest;
+            await _clipboardSyncStore.writeDigest(imgDigest);
+            _emitNotice('截图已自动同步：${result.message}');
+          }
+        }
+      }
+      return;
+    }
     final text = await _readClipboardWithRetry(
       () =>
           isEligible() &&

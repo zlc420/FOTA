@@ -7,12 +7,15 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <wincodec.h>
 
 #include <flutter/standard_method_codec.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <fstream>
 #include <optional>
 #include <string>
 #include <thread>
@@ -650,7 +653,18 @@ void FlutterWindow::SetupPlatformChannel() {
         }
 
         if (method == "readClipboardPayload") {
-          result->Success(flutter::EncodableValue());
+          bool materialize_file = true;
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          if (args != nullptr) {
+            auto it = args->find(flutter::EncodableValue("materializeFile"));
+            if (it != args->end()) {
+              if (const auto* val = std::get_if<bool>(&it->second)) {
+                materialize_file = *val;
+              }
+            }
+          }
+          result->Success(ReadClipboardPayload(materialize_file));
           return;
         }
 
@@ -1202,9 +1216,414 @@ bool FlutterWindow::WriteFileToClipboard(const std::string& utf8_path) {
     }
   }
 
+  // Mark clipboard as written by FOTA itself so auto-sync never loops back.
+  UINT self_fmt = ::RegisterClipboardFormatW(L"FOTA_SELF_CLIPBOARD");
+  if (self_fmt != 0) {
+    HGLOBAL hself = ::GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, 1);
+    if (hself != nullptr) {
+      void* p = ::GlobalLock(hself);
+      if (p != nullptr) {
+        *static_cast<uint8_t*>(p) = 1;
+        ::GlobalUnlock(hself);
+        if (::SetClipboardData(self_fmt, hself) == nullptr) {
+          ::GlobalFree(hself);
+        }
+      } else {
+        ::GlobalFree(hself);
+      }
+    }
+  }
+
+  // For image files, also place CF_DIB (and raw PNG if .png) on the clipboard
+  // so Ctrl+V works directly in WeChat, Word, Chrome, Paint, Photoshop, etc.
+  auto dot_pos = wide_path.rfind(L'.');
+  std::wstring lower_ext;
+  if (dot_pos != std::wstring::npos) {
+    lower_ext = wide_path.substr(dot_pos);
+    for (auto& ch : lower_ext) {
+      if (ch >= L'A' && ch <= L'Z') ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+  }
+  const bool is_image =
+      (lower_ext == L".png" || lower_ext == L".jpg" || lower_ext == L".jpeg" ||
+       lower_ext == L".bmp" || lower_ext == L".gif" || lower_ext == L".webp");
+  if (is_image) {
+    if (lower_ext == L".png") {
+      std::ifstream png_in(wide_path, std::ios::binary | std::ios::ate);
+      if (png_in) {
+        const auto png_size = png_in.tellg();
+        if (png_size > 0 && png_size <= kMaxFileBytes) {
+          png_in.seekg(0, std::ios::beg);
+          UINT png_fmt = ::RegisterClipboardFormatW(L"PNG");
+          if (png_fmt != 0) {
+            HGLOBAL hpng = ::GlobalAlloc(GMEM_MOVEABLE, static_cast<SIZE_T>(png_size));
+            if (hpng != nullptr) {
+              void* ptr = ::GlobalLock(hpng);
+              if (ptr != nullptr &&
+                  png_in.read(static_cast<char*>(ptr), png_size)) {
+                ::GlobalUnlock(hpng);
+                if (::SetClipboardData(png_fmt, hpng) == nullptr) {
+                  ::GlobalFree(hpng);
+                }
+              } else {
+                if (ptr != nullptr) ::GlobalUnlock(hpng);
+                ::GlobalFree(hpng);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Decode image to 32bpp bottom-up CF_DIB via WIC.
+    IWICImagingFactory* wic = nullptr;
+    if (SUCCEEDED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                     CLSCTX_INPROC_SERVER,
+                                     IID_PPV_ARGS(&wic))) &&
+        wic != nullptr) {
+      IWICBitmapDecoder* decoder = nullptr;
+      IWICBitmapFrameDecode* frame = nullptr;
+      IWICFormatConverter* converter = nullptr;
+      if (SUCCEEDED(wic->CreateDecoderFromFilename(
+              wide_path.c_str(), nullptr, GENERIC_READ,
+              WICDecodeMetadataCacheOnDemand, &decoder)) &&
+          decoder != nullptr &&
+          SUCCEEDED(decoder->GetFrame(0, &frame)) && frame != nullptr &&
+          SUCCEEDED(wic->CreateFormatConverter(&converter)) &&
+          converter != nullptr &&
+          SUCCEEDED(converter->Initialize(
+              frame, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
+              nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        UINT w = 0, h = 0;
+        if (SUCCEEDED(converter->GetSize(&w, &h)) && w > 0 && h > 0 &&
+            w <= 8192 && h <= 8192) {
+          const size_t stride = static_cast<size_t>(w) * 4;
+          const size_t pixel_bytes = stride * static_cast<size_t>(h);
+          std::vector<uint8_t> top_down(pixel_bytes);
+          if (SUCCEEDED(converter->CopyPixels(
+                  nullptr, static_cast<UINT>(stride),
+                  static_cast<UINT>(pixel_bytes), top_down.data()))) {
+            const size_t dib_size = sizeof(BITMAPINFOHEADER) + pixel_bytes;
+            HGLOBAL hdib = ::GlobalAlloc(GMEM_MOVEABLE, dib_size);
+            if (hdib != nullptr) {
+              void* dib_ptr = ::GlobalLock(hdib);
+              if (dib_ptr != nullptr) {
+                auto* bih = static_cast<BITMAPINFOHEADER*>(dib_ptr);
+                std::memset(bih, 0, sizeof(BITMAPINFOHEADER));
+                bih->biSize = sizeof(BITMAPINFOHEADER);
+                bih->biWidth = static_cast<LONG>(w);
+                bih->biHeight = static_cast<LONG>(h);  // bottom-up DIB
+                bih->biPlanes = 1;
+                bih->biBitCount = 32;
+                bih->biCompression = BI_RGB;
+                bih->biSizeImage = static_cast<DWORD>(pixel_bytes);
+                auto* dst = static_cast<uint8_t*>(dib_ptr) + sizeof(BITMAPINFOHEADER);
+                for (UINT row = 0; row < h; ++row) {
+                  std::memcpy(dst + static_cast<size_t>(row) * stride,
+                              top_down.data() + static_cast<size_t>(h - 1 - row) * stride,
+                              stride);
+                }
+                ::GlobalUnlock(hdib);
+                if (::SetClipboardData(CF_DIB, hdib) == nullptr) {
+                  ::GlobalFree(hdib);
+                }
+              } else {
+                ::GlobalFree(hdib);
+              }
+            }
+          }
+        }
+      }
+      if (converter != nullptr) converter->Release();
+      if (frame != nullptr) frame->Release();
+      if (decoder != nullptr) decoder->Release();
+      wic->Release();
+    }
+  }
+
   ::CloseClipboard();
-  suppress_clipboard_until_ = static_cast<uint64_t>(::GetTickCount64()) + 500ULL;
+  suppress_clipboard_until_ = static_cast<uint64_t>(::GetTickCount64()) + 600ULL;
   return true;
+}
+
+flutter::EncodableValue FlutterWindow::ReadClipboardPayload(
+    bool materialize_file) {
+  HWND hwnd = GetHandle();
+  if (hwnd == nullptr) {
+    return flutter::EncodableValue();
+  }
+
+  bool opened = false;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    if (::OpenClipboard(hwnd) != FALSE) {
+      opened = true;
+      break;
+    }
+    if (attempt < 4) {
+      ::Sleep(20);
+    }
+  }
+  if (!opened) {
+    return flutter::EncodableValue();
+  }
+
+  UINT self_fmt = ::RegisterClipboardFormatW(L"FOTA_SELF_CLIPBOARD");
+  if (self_fmt != 0 && ::IsClipboardFormatAvailable(self_fmt) != FALSE) {
+    ::CloseClipboard();
+    flutter::EncodableMap self_map;
+    self_map[flutter::EncodableValue("type")] = flutter::EncodableValue("self");
+    return flutter::EncodableValue(self_map);
+  }
+
+  UINT png_fmt = ::RegisterClipboardFormatW(L"PNG");
+  const bool has_png = (png_fmt != 0 && ::IsClipboardFormatAvailable(png_fmt) != FALSE);
+  const bool has_dib = (::IsClipboardFormatAvailable(CF_DIB) != FALSE);
+  const bool has_hdrop = (::IsClipboardFormatAvailable(CF_HDROP) != FALSE);
+
+  if (has_png || has_dib) {
+    if (!materialize_file) {
+      ::CloseClipboard();
+      flutter::EncodableMap probe_map;
+      probe_map[flutter::EncodableValue("type")] =
+          flutter::EncodableValue("image_available");
+      return flutter::EncodableValue(probe_map);
+    }
+
+    // Copy raw bytes out of clipboard before closing it.
+    std::vector<uint8_t> raw_png;
+    std::vector<uint8_t> raw_dib;
+    if (has_png) {
+      HANDLE h = ::GetClipboardData(png_fmt);
+      if (h != nullptr) {
+        SIZE_T sz = ::GlobalSize(h);
+        if (sz > 0 && static_cast<int64_t>(sz) <= kMaxFileBytes) {
+          void* ptr = ::GlobalLock(h);
+          if (ptr != nullptr) {
+            raw_png.assign(static_cast<uint8_t*>(ptr),
+                           static_cast<uint8_t*>(ptr) + sz);
+            ::GlobalUnlock(h);
+          }
+        }
+      }
+    }
+    if (raw_png.empty() && has_dib) {
+      HANDLE h = ::GetClipboardData(CF_DIB);
+      if (h != nullptr) {
+        SIZE_T sz = ::GlobalSize(h);
+        if (sz >= sizeof(BITMAPINFOHEADER) && sz <= 64ULL * 1024ULL * 1024ULL) {
+          void* ptr = ::GlobalLock(h);
+          if (ptr != nullptr) {
+            raw_dib.assign(static_cast<uint8_t*>(ptr),
+                           static_cast<uint8_t*>(ptr) + sz);
+            ::GlobalUnlock(h);
+          }
+        }
+      }
+    }
+    ::CloseClipboard();
+
+    wchar_t temp_root[MAX_PATH] = {};
+    if (::GetTempPathW(MAX_PATH, temp_root) == 0) {
+      return flutter::EncodableValue();
+    }
+    std::wstring dir_path = std::wstring(temp_root) + L"fota_clip_read";
+    ::CreateDirectoryW(dir_path.c_str(), nullptr);
+    const uint64_t tick = ::GetTickCount64();
+
+    std::wstring out_path;
+    std::string out_mime = "image/png";
+    std::string out_name;
+
+    if (!raw_png.empty()) {
+      out_name = "screenshot_" + std::to_string(tick) + ".png";
+      out_path = dir_path + L"\\" + Utf16FromUtf8(out_name);
+      std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
+      if (!f || !f.write(reinterpret_cast<const char*>(raw_png.data()),
+                         static_cast<std::streamsize>(raw_png.size()))) {
+        return flutter::EncodableValue();
+      }
+    } else if (!raw_dib.empty()) {
+      // Build in-memory BMP stream (14-byte BITMAPFILEHEADER + CF_DIB) and
+      // encode to compact PNG via WIC (falling back to .bmp if WIC fails).
+      const auto* bih = reinterpret_cast<const BITMAPINFOHEADER*>(raw_dib.data());
+      DWORD palette_colors = bih->biClrUsed;
+      if (palette_colors == 0 && bih->biBitCount <= 8) {
+        palette_colors = 1u << bih->biBitCount;
+      }
+      DWORD masks_bytes =
+          (bih->biSize == sizeof(BITMAPINFOHEADER) &&
+           bih->biCompression == BI_BITFIELDS)
+              ? 12u
+              : 0u;
+      DWORD pixel_offset =
+          static_cast<DWORD>(sizeof(BITMAPFILEHEADER)) + bih->biSize +
+          masks_bytes + palette_colors * sizeof(RGBQUAD);
+      if (pixel_offset > sizeof(BITMAPFILEHEADER) + raw_dib.size()) {
+        pixel_offset = static_cast<DWORD>(sizeof(BITMAPFILEHEADER)) + bih->biSize;
+      }
+
+      BITMAPFILEHEADER bfh = {};
+      bfh.bfType = 0x4D42;  // 'BM'
+      bfh.bfSize = static_cast<DWORD>(sizeof(BITMAPFILEHEADER) + raw_dib.size());
+      bfh.bfOffBits = pixel_offset;
+
+      const size_t bmp_total = sizeof(BITMAPFILEHEADER) + raw_dib.size();
+      bool encoded_png = false;
+      out_name = "screenshot_" + std::to_string(tick) + ".png";
+      out_path = dir_path + L"\\" + Utf16FromUtf8(out_name);
+
+      HGLOBAL hmem = ::GlobalAlloc(GMEM_MOVEABLE, bmp_total);
+      if (hmem != nullptr) {
+        void* mptr = ::GlobalLock(hmem);
+        if (mptr != nullptr) {
+          std::memcpy(mptr, &bfh, sizeof(BITMAPFILEHEADER));
+          std::memcpy(static_cast<uint8_t*>(mptr) + sizeof(BITMAPFILEHEADER),
+                      raw_dib.data(), raw_dib.size());
+          ::GlobalUnlock(hmem);
+          IStream* bmp_stream = nullptr;
+          if (SUCCEEDED(::CreateStreamOnHGlobal(hmem, TRUE, &bmp_stream)) &&
+              bmp_stream != nullptr) {
+            IWICImagingFactory* wic = nullptr;
+            IWICBitmapDecoder* decoder = nullptr;
+            IWICBitmapFrameDecode* frame = nullptr;
+            IWICStream* out_stream = nullptr;
+            IWICBitmapEncoder* encoder = nullptr;
+            IWICBitmapFrameEncode* enc_frame = nullptr;
+            if (SUCCEEDED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                             CLSCTX_INPROC_SERVER,
+                                             IID_PPV_ARGS(&wic))) &&
+                wic != nullptr &&
+                SUCCEEDED(wic->CreateDecoderFromStream(
+                    bmp_stream, nullptr, WICDecodeMetadataCacheOnDemand,
+                    &decoder)) &&
+                decoder != nullptr &&
+                SUCCEEDED(decoder->GetFrame(0, &frame)) && frame != nullptr &&
+                SUCCEEDED(wic->CreateStream(&out_stream)) &&
+                out_stream != nullptr &&
+                SUCCEEDED(out_stream->InitializeFromFilename(
+                    out_path.c_str(), GENERIC_WRITE)) &&
+                SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr,
+                                             &encoder)) &&
+                encoder != nullptr &&
+                SUCCEEDED(encoder->Initialize(out_stream,
+                                              WICBitmapEncoderNoCache)) &&
+                SUCCEEDED(encoder->CreateNewFrame(&enc_frame, nullptr)) &&
+                enc_frame != nullptr &&
+                SUCCEEDED(enc_frame->Initialize(nullptr)) &&
+                SUCCEEDED(enc_frame->WriteSource(frame, nullptr)) &&
+                SUCCEEDED(enc_frame->Commit()) &&
+                SUCCEEDED(encoder->Commit())) {
+              encoded_png = true;
+            }
+            if (enc_frame != nullptr) enc_frame->Release();
+            if (encoder != nullptr) encoder->Release();
+            if (out_stream != nullptr) out_stream->Release();
+            if (frame != nullptr) frame->Release();
+            if (decoder != nullptr) decoder->Release();
+            if (wic != nullptr) wic->Release();
+            bmp_stream->Release();
+          } else {
+            ::GlobalFree(hmem);
+          }
+        } else {
+          ::GlobalFree(hmem);
+        }
+      }
+
+      if (!encoded_png) {
+        ::DeleteFileW(out_path.c_str());
+        if (static_cast<int64_t>(bmp_total) > kMaxFileBytes) {
+          return flutter::EncodableValue();
+        }
+        out_name = "screenshot_" + std::to_string(tick) + ".bmp";
+        out_mime = "image/bmp";
+        out_path = dir_path + L"\\" + Utf16FromUtf8(out_name);
+        std::ofstream f(out_path, std::ios::binary | std::ios::trunc);
+        if (!f ||
+            !f.write(reinterpret_cast<const char*>(&bfh),
+                     sizeof(BITMAPFILEHEADER)) ||
+            !f.write(reinterpret_cast<const char*>(raw_dib.data()),
+                     static_cast<std::streamsize>(raw_dib.size()))) {
+          return flutter::EncodableValue();
+        }
+      }
+    } else {
+      return flutter::EncodableValue();
+    }
+
+    WIN32_FILE_ATTRIBUTE_DATA attr = {};
+    if (!::GetFileAttributesExW(out_path.c_str(), GetFileExInfoStandard, &attr)) {
+      return flutter::EncodableValue();
+    }
+    ULARGE_INTEGER ul = {};
+    ul.HighPart = attr.nFileSizeHigh;
+    ul.LowPart = attr.nFileSizeLow;
+    int64_t byte_size = static_cast<int64_t>(ul.QuadPart);
+    if (byte_size <= 0 || byte_size > kMaxFileBytes) {
+      ::DeleteFileW(out_path.c_str());
+      return flutter::EncodableValue();
+    }
+
+    flutter::EncodableMap file_map;
+    file_map[flutter::EncodableValue("type")] = flutter::EncodableValue("file");
+    file_map[flutter::EncodableValue("path")] =
+        flutter::EncodableValue(Utf8FromUtf16(out_path.c_str()));
+    file_map[flutter::EncodableValue("fileName")] =
+        flutter::EncodableValue(out_name);
+    file_map[flutter::EncodableValue("mimeType")] =
+        flutter::EncodableValue(out_mime);
+    file_map[flutter::EncodableValue("sizeBytes")] =
+        flutter::EncodableValue(byte_size);
+    return flutter::EncodableValue(file_map);
+  }
+
+  if (materialize_file && has_hdrop) {
+    HANDLE h = ::GetClipboardData(CF_HDROP);
+    std::wstring first_file;
+    if (h != nullptr) {
+      HDROP hdrop = static_cast<HDROP>(h);
+      UINT count = ::DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
+      if (count > 0) {
+        UINT len = ::DragQueryFileW(hdrop, 0, nullptr, 0);
+        if (len > 0 && len < 32768) {
+          std::vector<wchar_t> buf(len + 1, L'\0');
+          if (::DragQueryFileW(hdrop, 0, buf.data(), len + 1) > 0) {
+            first_file.assign(buf.data());
+          }
+        }
+      }
+    }
+    ::CloseClipboard();
+
+    if (!first_file.empty()) {
+      WIN32_FILE_ATTRIBUTE_DATA attr = {};
+      if (::GetFileAttributesExW(first_file.c_str(), GetFileExInfoStandard,
+                                 &attr) &&
+          (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        ULARGE_INTEGER ul = {};
+        ul.HighPart = attr.nFileSizeHigh;
+        ul.LowPart = attr.nFileSizeLow;
+        int64_t byte_size = static_cast<int64_t>(ul.QuadPart);
+        if (byte_size >= 0 && byte_size <= kMaxFileBytes) {
+          std::wstring base_name = ExtractBaseFileName(first_file);
+          flutter::EncodableMap file_map;
+          file_map[flutter::EncodableValue("type")] =
+              flutter::EncodableValue("file");
+          file_map[flutter::EncodableValue("path")] =
+              flutter::EncodableValue(Utf8FromUtf16(first_file.c_str()));
+          file_map[flutter::EncodableValue("fileName")] =
+              flutter::EncodableValue(Utf8FromUtf16(base_name.c_str()));
+          file_map[flutter::EncodableValue("sizeBytes")] =
+              flutter::EncodableValue(byte_size);
+          return flutter::EncodableValue(file_map);
+        }
+      }
+    }
+    return flutter::EncodableValue();
+  }
+
+  ::CloseClipboard();
+  return flutter::EncodableValue();
 }
 
 void FlutterWindow::OnDestroy() {
