@@ -192,8 +192,8 @@ class _HomePageState extends State<HomePage> {
         .showSnackBar(SnackBar(content: Text(result.message)));
   }
 
-  Future<void> _pickFile() async {
-    final picked = await widget.router.pickFile();
+  Future<void> _pickFile({PickFileKind kind = PickFileKind.any}) async {
+    final picked = await widget.router.pickFile(kind: kind);
     if (!mounted || picked == null) return;
     if (_attachedFiles.isEmpty && _textController.text.trim().isEmpty) {
       await widget.router.quickDispatchFiles(
@@ -523,30 +523,65 @@ class _HomePageState extends State<HomePage> {
                   Expanded(
                     child: SizedBox(
                       height: 44,
-                      child: OutlinedButton.icon(
-                        key: const ValueKey('home_pick_file_btn'),
-                        onPressed: _sending ? null : _pickFile,
-                        icon: const Icon(Icons.attach_file_rounded, size: 17),
-                        label: Text(
-                          hasFiles ? '添加文件' : '选择文件',
+                      child: FilledButton.tonalIcon(
+                        key: const ValueKey('home_pick_photo_btn'),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                        ),
+                        onPressed: _sending
+                            ? null
+                            : () => _pickFile(kind: PickFileKind.image),
+                        icon: const Icon(
+                          Icons.photo_library_outlined,
+                          size: 16,
+                        ),
+                        label: const Text(
+                          '传照片',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 13),
                         ),
                       ),
                     ),
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: SizedBox(
+                      height: 44,
+                      child: OutlinedButton.icon(
+                        key: const ValueKey('home_pick_file_btn'),
+                        style: OutlinedButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                        ),
+                        onPressed: _sending
+                            ? null
+                            : () => _pickFile(kind: PickFileKind.any),
+                        icon: const Icon(Icons.attach_file_rounded, size: 16),
+                        label: Text(
+                          hasFiles ? '添加文件' : '选择文件',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
                   Expanded(
                     child: SizedBox(
                       height: 44,
                       child: FilledButton.icon(
                         key: const ValueKey('home_primary_send_btn'),
+                        style: FilledButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                        ),
                         onPressed: _sending ? null : _sendPrimaryAction,
-                        icon: Icon(primaryIcon, size: 18),
+                        icon: Icon(primaryIcon, size: 16),
                         label: Text(
                           primaryLabel,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontSize: 13),
                         ),
                       ),
                     ),

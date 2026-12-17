@@ -9,6 +9,7 @@ import 'package:fota_app/core/storage/replay_store.dart';
 import 'package:fota_app/core/storage/settings_store.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
 import 'package:fota_app/ui/pages/history_page.dart';
+import 'package:fota_app/ui/pages/home_page.dart';
 import 'package:material_ui/material_ui.dart';
 
 AppSettings _makeSettings(String name) => AppSettings(
@@ -694,6 +695,69 @@ void main() {
           isFalse,
           reason: 'Unpaired peer C must NOT be able to deliver messages to A!',
         );
+      },
+    );
+  });
+
+  group('QA Release Gate — 4. HomePage Quick-Send Photo Button (v0.4.6)', () {
+    testWidgets(
+      '4a. HomePage renders 传照片, 选择文件, 发送剪贴板 with zero overflow on 340px screen '
+      'and invokes PickFileKind.image vs PickFileKind.any on tap',
+      (tester) async {
+        tester.view.physicalSize = const Size(340, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final settings = _makeSettings('QA-HomePhone');
+        final bridge = NoopPlatformBridge();
+        final router = TransferRouter(
+          initialSettings: settings,
+          settingsStore: InMemorySettingsStore(settings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: bridge,
+          autoStart: false,
+        );
+        addTearDown(router.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: HomePage(
+                router: router,
+                showDesktopOptionsOverride: false,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // All 3 quick-send buttons render cleanly with zero RenderFlex overflow.
+        final photoBtn = find.byKey(const ValueKey('home_pick_photo_btn'));
+        final fileBtn = find.byKey(const ValueKey('home_pick_file_btn'));
+        final primaryBtn = find.byKey(const ValueKey('home_primary_send_btn'));
+
+        expect(photoBtn, findsOneWidget);
+        expect(fileBtn, findsOneWidget);
+        expect(primaryBtn, findsOneWidget);
+        expect(find.text('传照片'), findsOneWidget);
+        expect(find.text('选择文件'), findsOneWidget);
+        expect(find.text('发送剪贴板'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // Ensure buttons are scrolled into view on the 340x800 narrow screen.
+        await tester.ensureVisible(photoBtn);
+        await tester.pumpAndSettle();
+
+        // Tapping 传照片 must invoke pickFile(kind: PickFileKind.image).
+        await tester.tap(photoBtn);
+        await tester.pumpAndSettle();
+        expect(bridge.lastPickFileKind, equals(PickFileKind.image));
+
+        // Tapping 选择文件 must invoke pickFile(kind: PickFileKind.any).
+        await tester.tap(fileBtn);
+        await tester.pumpAndSettle();
+        expect(bridge.lastPickFileKind, equals(PickFileKind.any));
       },
     );
   });
