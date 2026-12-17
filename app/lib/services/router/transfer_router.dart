@@ -1107,7 +1107,6 @@ class TransferRouter extends ChangeNotifier {
               _clipboardDigestEpoch == digestEpoch) {
             _lastClipboardDigest = imgDigest;
             await _clipboardSyncStore.writeDigest(imgDigest);
-            _emitNotice('截图已自动同步：${result.message}');
           }
         }
       }
@@ -1190,7 +1189,6 @@ class TransferRouter extends ChangeNotifier {
         if (_clipboardDigestEpoch == digestEpoch) {
           await _rememberClipboardDigest(text);
         }
-        _emitNotice('剪贴板已同步：${result.message}');
       } else if (isEligible() &&
           gen == _pairingGeneration &&
           _clipboardDigestEpoch == digestEpoch) {
@@ -1272,9 +1270,6 @@ class TransferRouter extends ChangeNotifier {
         unsyncedTrustedIds().isNotEmpty;
     if (!hasRemainingUnsynced) {
       _clipboardRetryGen = null;
-      if (newlyDelivered.isNotEmpty) {
-        _emitNotice('剪贴板已同步：${lastResult.message}');
-      }
     } else if (isEligible() && gen == _pairingGeneration) {
       _markClipboardRetryPending(
         gen,
@@ -1284,9 +1279,7 @@ class TransferRouter extends ChangeNotifier {
         _emitNotice(
           '剪贴板部分同步：已送达 ${newlyDelivered.length} 台，失败 $failedNow 台稍后自动重试',
         );
-      } else if (newlyDelivered.isNotEmpty) {
-        _emitNotice('剪贴板已同步：${lastResult.message}');
-      } else {
+      } else if (newlyDelivered.isEmpty) {
         _emitNotice('剪贴板同步失败：${lastResult.message}');
       }
     }
@@ -3086,13 +3079,30 @@ class TransferRouter extends ChangeNotifier {
     );
   }
 
+  static final RegExp _clipboardScreenshotNameRe =
+      RegExp(r'^screenshot_\d+\.(png|bmp)$', caseSensitive: false);
+
+  /// Clipboard text and auto-captured clipboard screenshots (`screenshot_*.png`)
+  /// sync silently without popping intrusive OS/in-app notifications; real
+  /// files and gallery photos still trigger the 10-second smart banner.
+  bool _isSilentClipboardRecord(TransferRecord record) {
+    if (record.kind == TransferKind.text) return true;
+    final name = (record.fileName ?? '').trim();
+    if (record.kind == TransferKind.file &&
+        _clipboardScreenshotNameRe.hasMatch(name)) {
+      return true;
+    }
+    return false;
+  }
+
   Future<void> _handleIncomingTransfer(
     TransferRecord record,
     int expectedGen,
   ) async {
     if (_disposed || expectedGen != _pairingGeneration) return;
     _appendHistory(record);
-    if (record.direction == TransferDirection.received) {
+    if (record.direction == TransferDirection.received &&
+        !_isSilentClipboardRecord(record)) {
       _emitTransferNotification(record, TransferNotificationKind.received);
     }
     if (record.direction == TransferDirection.received &&
@@ -3136,17 +3146,32 @@ class TransferRouter extends ChangeNotifier {
         }
       }
 
+      final isClipboardScreenshot = _isSilentClipboardRecord(record);
+      final shouldAutoCopyFile = _settings.autoCopyFileToClipboard ||
+          (_settings.clipboardSync && isClipboardScreenshot);
       if (!_disposed &&
-          _settings.autoCopyFileToClipboard &&
+          shouldAutoCopyFile &&
           savedPath != null &&
           savedPath.isNotEmpty) {
         final copyDone = Completer<void>();
         _incomingClipboardOp = _incomingClipboardOp.then((_) async {
           try {
+            final stillAllowed = _settings.autoCopyFileToClipboard ||
+                (_settings.clipboardSync && isClipboardScreenshot);
             if (_disposed ||
-                !_settings.autoCopyFileToClipboard ||
+                !stillAllowed ||
                 expectedGen != _pairingGeneration) {
               return;
+            }
+            if (isClipboardScreenshot) {
+              final imgFile = File(savedPath);
+              if (await imgFile.exists()) {
+                final fileHash =
+                    await _cipher.computeStreamSha256(imgFile.openRead());
+                final imgDigest = 'img:$fileHash';
+                _lastClipboardDigest = imgDigest;
+                await _clipboardSyncStore.writeDigest(imgDigest);
+              }
             }
             await _platformBridge.writeFileToClipboard(
               path: savedPath,
@@ -3239,7 +3264,8 @@ class TransferRouter extends ChangeNotifier {
     _history[idx] = updated;
     if (updated.direction == TransferDirection.sent && status != null) {
       if (status == DeliveryStatus.delivered &&
-          prev.deliveryStatus != DeliveryStatus.delivered) {
+          prev.deliveryStatus != DeliveryStatus.delivered &&
+          !_isSilentClipboardRecord(updated)) {
         _emitTransferNotification(
           updated,
           TransferNotificationKind.sendCompleted,
