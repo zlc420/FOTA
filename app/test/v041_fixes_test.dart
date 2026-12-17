@@ -321,5 +321,100 @@ void main() {
       expect(pc1ToPc2.deliveredCount, greaterThanOrEqualTo(1));
       expect(pc2.history.any((r) => r.content == 'PC1 直传 PC2'), isTrue);
     });
+
+    test('v0.4.4: Windows screenshot clipboard (hasImageProbe) auto-syncs PNG to paired PC and deduplicates identical screenshots', () async {
+      final tempDir = await Directory.systemTemp.createTemp('fota_v044_shot_');
+      addTearDown(() => tempDir.delete(recursive: true));
+
+      final shotFile = File('${tempDir.path}/screenshot_1001.png');
+      await shotFile.writeAsBytes(List<int>.filled(1024, 0x89));
+
+      AppSettings makeSettings(String name) => AppSettings(
+            deviceId: AppSettings.generateDeviceId(),
+            deviceSecret: AppSettings.generateDeviceSecret(),
+            deviceSigningSeed: AppSettings.generateSigningSeed(),
+            deviceName: name,
+            roomId: AppSettings.generateRoomId(),
+            pairKey: AppSettings.generatePairKey(),
+            relayUrl: '',
+            discoveryPort: 0,
+            httpPort: 0,
+          );
+
+      final pc1Settings = makeSettings('Win-PC1');
+      final pc2Settings = makeSettings('Win-PC2');
+      final pc1Bridge = NoopPlatformBridge(
+        defaultReceiveDirectory: '${tempDir.path}/pc1_rx',
+      );
+      final pc2Bridge = NoopPlatformBridge(
+        defaultReceiveDirectory: '${tempDir.path}/pc2_rx',
+      );
+
+      final pc1 = TransferRouter(
+        initialSettings: pc1Settings,
+        settingsStore: InMemorySettingsStore(pc1Settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: pc1Bridge,
+        clipboardReader: () async => null,
+        clipboardWriter: (_) async {},
+        autoStart: false,
+      );
+      final pc2 = TransferRouter(
+        initialSettings: pc2Settings,
+        settingsStore: InMemorySettingsStore(pc2Settings),
+        replayStore: InMemoryReplayStore(),
+        platformBridge: pc2Bridge,
+        clipboardReader: () async => null,
+        clipboardWriter: (_) async {},
+        autoStart: false,
+      );
+      addTearDown(pc1.dispose);
+      addTearDown(pc2.dispose);
+
+      await pc1.initialize();
+      await pc2.initialize();
+
+      await pc1.pairWithCode(
+        pc2.activePairingCode!.code,
+        extraDiscoveryPorts: [pc2.lanDiscoveryBoundPort!],
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+
+      // Simulate WeChat/Snipaste screenshot placed in Windows clipboard:
+      pc1Bridge.nextClipboardPayload = const ClipboardPayload(hasImageProbe: true);
+      pc1Bridge.nextMaterializedClipboardPayload = ClipboardPayload(
+        file: SharedFileAttachment(
+          path: shotFile.path,
+          fileName: 'screenshot_1001.png',
+          sizeBytes: 1024,
+          mimeType: 'image/png',
+        ),
+      );
+      pc1Bridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+
+      expect(
+        pc2.history.where((r) => r.kind == TransferKind.file).length,
+        equals(1),
+      );
+
+      // Re-triggering with identical screenshot MUST be deduplicated:
+      pc1Bridge.nextClipboardPayload = const ClipboardPayload(hasImageProbe: true);
+      pc1Bridge.nextMaterializedClipboardPayload = ClipboardPayload(
+        file: SharedFileAttachment(
+          path: shotFile.path,
+          fileName: 'screenshot_1001.png',
+          sizeBytes: 1024,
+          mimeType: 'image/png',
+        ),
+      );
+      pc1Bridge.triggerClipboardCheckForTest();
+      await Future<void>.delayed(const Duration(milliseconds: 300));
+
+      expect(
+        pc2.history.where((r) => r.kind == TransferKind.file).length,
+        equals(1),
+      );
+    });
   });
 }

@@ -56,6 +56,7 @@ class FlutterWindow : public Win32Window {
                                 const std::string& title,
                                 const std::string& body);
   bool WriteFileToClipboard(const std::string& utf8_path);
+  flutter::EncodableValue ReadClipboardPayload(bool materialize_file);
 
   flutter::DartProject project_;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;

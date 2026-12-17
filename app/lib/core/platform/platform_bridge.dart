@@ -993,7 +993,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   Future<ClipboardPayload?> readClipboardPayload({
     bool materializeFile = true,
   }) async {
-    if (!_isAndroid || _disposed) return null;
+    if ((!_isAndroid && !_isWindows) || _disposed) return null;
     try {
       final raw = await _channel.invokeMethod<Map<Object?, Object?>>(
         'readClipboardPayload',
@@ -1003,6 +1003,9 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       final type = raw['type'];
       if (type == 'self') {
         return const ClipboardPayload(isSelf: true);
+      }
+      if (type == 'image_available') {
+        return const ClipboardPayload(hasImageProbe: true);
       }
       if (type == 'file') {
         final att = _parseFileAttachment(raw);
@@ -1514,11 +1517,18 @@ class NoopPlatformBridge implements PlatformBridge {
 
   bool? lastReadClipboardMaterializeFile;
 
+  ClipboardPayload? nextMaterializedClipboardPayload;
+
   @override
   Future<ClipboardPayload?> readClipboardPayload({
     bool materializeFile = true,
   }) async {
     lastReadClipboardMaterializeFile = materializeFile;
+    if (materializeFile && nextMaterializedClipboardPayload != null) {
+      final mat = nextMaterializedClipboardPayload;
+      nextMaterializedClipboardPayload = null;
+      return mat;
+    }
     final payload = nextClipboardPayload;
     nextClipboardPayload = null;
     return payload;
