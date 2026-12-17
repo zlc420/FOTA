@@ -124,9 +124,9 @@ jobs:
       - name: Install Flutter dependencies
         working-directory: app
         run: flutter pub get
-      - name: Run Windows unit, widget & Phase 1/2 reliability tests
+      - name: Run Windows unit, widget & QA release gate tests
         working-directory: app
-        run: flutter test test/lan_transfer_test.dart test/widget_test.dart test/p1_reliability_test.dart test/p2_file_and_desktop_test.dart test/p3_ux_and_pairing_test.dart test/p4_realdevice_fixes_test.dart
+        run: flutter test test/lan_transfer_test.dart test/widget_test.dart test/p1_reliability_test.dart test/p2_file_and_desktop_test.dart test/p3_ux_and_pairing_test.dart test/p4_realdevice_fixes_test.dart test/v041_fixes_test.dart test/qa_release_gate_test.dart
       - name: Build Windows release executable
         working-directory: app
         run: flutter build windows --release
