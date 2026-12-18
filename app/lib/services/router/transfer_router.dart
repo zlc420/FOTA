@@ -3850,6 +3850,11 @@ class TransferRouter extends ChangeNotifier {
         _pairingGeneration == sendGen &&
         pref != TransferRoutePreference.lanOnly &&
         _cloudConnected) {
+      if (preparedFile.totalBytes > ProtocolConstants.maxCloudFileBytes) {
+        _lastSendFailureReason =
+            '云端中转单文件上限 200 MB，大文件请在同一 Wi-Fi 下通过局域网直连发送';
+        return (DeliveryStatus.failed, TransportChannel.cloud);
+      }
       final cloudOutcome = await _cloudRelay.sendFileRelayWithAck(
         settings: snapshotSettings,
         expectedGeneration: sendGen,

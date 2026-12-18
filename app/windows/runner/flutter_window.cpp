@@ -38,7 +38,8 @@ constexpr UINT_PTR kMenuQuickSendId = 2002;
 constexpr UINT_PTR kMenuQuitId = 2003;
 constexpr ULONG_PTR kCopyDataShareFilesMagic = 0x464F5441;  // 'FOTA'
 constexpr size_t kMaxBatchFiles = 20;
-constexpr int64_t kMaxFileBytes = 20LL * 1024LL * 1024LL;  // 20 MiB
+constexpr int64_t kMaxFileBytes = 64LL * 1024LL * 1024LL * 1024LL;  // 64 GiB (LAN)
+constexpr int64_t kMaxClipboardImageBytes = 64LL * 1024LL * 1024LL;  // 64 MiB in-memory PNG/DIB guard
 constexpr DWORD kScreenIdleThresholdMs = 15000;
 constexpr int kMaxTempRecursionDepth = 16;
 
@@ -1252,7 +1253,7 @@ bool FlutterWindow::WriteFileToClipboard(const std::string& utf8_path) {
       std::ifstream png_in(wide_path, std::ios::binary | std::ios::ate);
       if (png_in) {
         const auto png_size = png_in.tellg();
-        if (png_size > 0 && png_size <= kMaxFileBytes) {
+        if (png_size > 0 && png_size <= kMaxClipboardImageBytes) {
           png_in.seekg(0, std::ios::beg);
           UINT png_fmt = ::RegisterClipboardFormatW(L"PNG");
           if (png_fmt != 0) {
@@ -1396,7 +1397,7 @@ flutter::EncodableValue FlutterWindow::ReadClipboardPayload(
       HANDLE h = ::GetClipboardData(png_fmt);
       if (h != nullptr) {
         SIZE_T sz = ::GlobalSize(h);
-        if (sz > 0 && static_cast<int64_t>(sz) <= kMaxFileBytes) {
+        if (sz > 0 && static_cast<int64_t>(sz) <= kMaxClipboardImageBytes) {
           void* ptr = ::GlobalLock(h);
           if (ptr != nullptr) {
             raw_png.assign(static_cast<uint8_t*>(ptr),
@@ -1532,7 +1533,7 @@ flutter::EncodableValue FlutterWindow::ReadClipboardPayload(
 
       if (!encoded_png) {
         ::DeleteFileW(out_path.c_str());
-        if (static_cast<int64_t>(bmp_total) > kMaxFileBytes) {
+        if (static_cast<int64_t>(bmp_total) > kMaxClipboardImageBytes) {
           return flutter::EncodableValue();
         }
         out_name = "screenshot_" + std::to_string(tick) + ".bmp";
@@ -1559,7 +1560,7 @@ flutter::EncodableValue FlutterWindow::ReadClipboardPayload(
     ul.HighPart = attr.nFileSizeHigh;
     ul.LowPart = attr.nFileSizeLow;
     int64_t byte_size = static_cast<int64_t>(ul.QuadPart);
-    if (byte_size <= 0 || byte_size > kMaxFileBytes) {
+    if (byte_size <= 0 || byte_size > kMaxClipboardImageBytes) {
       ::DeleteFileW(out_path.c_str());
       return flutter::EncodableValue();
     }
@@ -1702,7 +1703,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (alive && completion && completion->result) {
       if (completion->size_exceeded) {
         completion->result->Error("FILE_TOO_LARGE",
-                                  "Selected file exceeds 20 MiB limit");
+                                  "Selected file exceeds size limit");
       } else {
         completion->result->Success(completion->response_val);
       }

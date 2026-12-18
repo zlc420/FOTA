@@ -264,8 +264,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       final count = int.tryParse(trimmed.substring('FILE_TOO_LARGE:'.length));
       _shareRejectionController.add(
         count != null && count > 1
-            ? '$count 个文件超过 20 MB 上限，无法发送'
-            : '文件超过 20 MB 上限，无法发送',
+            ? '$count 个文件超过单文件上限，无法发送'
+            : '文件超过单文件上限，无法发送',
       );
       return;
     }
@@ -569,7 +569,7 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       return _parseFileAttachment(raw);
     } on PlatformException catch (e) {
       if (e.code == 'FILE_TOO_LARGE') {
-        _emitShareRejection('所选文件超过 20 MB 上限，无法发送');
+        _emitShareRejection('所选文件超过单文件上限，无法发送');
       }
       return null;
     } catch (_) {
