@@ -1091,6 +1091,9 @@ class CloudRelayService {
     if (!settings.trustedPeers.containsKey(targetDeviceId)) {
       return CloudSendOutcome.failed;
     }
+    if (preparedFile.totalBytes > ProtocolConstants.maxCloudFileBytes) {
+      return CloudSendOutcome.failed;
+    }
 
     var reportedSubmitted = false;
     try {

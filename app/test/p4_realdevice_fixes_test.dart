@@ -1106,7 +1106,7 @@ void main() {
         (_) {},
       );
       await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(rejections, contains('2 个文件超过 20 MB 上限，无法发送'));
+      expect(rejections, contains('2 个文件超过单文件上限，无法发送'));
 
       // 2. End-to-end LAN multi-file mixed-type batch auto-send with 1 online peer:
       final pair = await _createPairedRouters(tempDir);

@@ -1,12 +1,18 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fota_app/core/config/app_config.dart';
+import 'package:fota_app/core/crypto/payload_cipher.dart';
 import 'package:fota_app/core/models/models.dart';
 import 'package:fota_app/core/platform/platform_bridge.dart';
 import 'package:fota_app/core/storage/replay_store.dart';
 import 'package:fota_app/core/storage/settings_store.dart';
+import 'package:fota_app/services/cloud_relay/cloud_relay_service.dart';
+import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
+import 'package:fota_app/services/router/inbound_guard.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
 import 'package:fota_app/ui/pages/history_page.dart';
 import 'package:fota_app/ui/pages/home_page.dart';
@@ -759,6 +765,219 @@ void main() {
         await tester.pumpAndSettle();
         expect(bridge.lastPickFileKind, equals(PickFileKind.any));
       },
+    );
+  });
+
+  group('QA Release Gate — 5. Unlimited LAN (>20 MiB) & 200 MiB Cloud Cap (v0.4.7)', () {
+    test(
+      '5a. A 22 MiB file (> legacy 20 MiB cap) transfers end-to-end over LAN Direct without rejection',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('fota_qa_lan22m_');
+        addTearDown(() => tempDir.delete(recursive: true));
+
+        const sizeBytes = 22 * 1024 * 1024; // 22 MiB (88 chunks of 256 KiB)
+        final bigFile = File('${tempDir.path}/video_clip_22mb.bin');
+        final raf = await bigFile.open(mode: FileMode.write);
+        try {
+          final block = Uint8List(1024 * 1024);
+          for (var i = 0; i < block.length; i++) {
+            block[i] = (i * 13 + 5) & 0xff;
+          }
+          for (var m = 0; m < 22; m++) {
+            block[0] = m; // distinct marker byte per MiB
+            await raf.writeFrom(block);
+          }
+        } finally {
+          await raf.close();
+        }
+        expect(await bigFile.length(), equals(sizeBytes));
+
+        final senderSettings = _makeSettings('QA-LanSender');
+        final receiverSettings = _makeSettings('QA-LanReceiver');
+
+        final sender = TransferRouter(
+          initialSettings: senderSettings,
+          settingsStore: InMemorySettingsStore(senderSettings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/sender_rx',
+          ),
+          autoStart: false,
+        );
+        final receiver = TransferRouter(
+          initialSettings: receiverSettings,
+          settingsStore: InMemorySettingsStore(receiverSettings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/receiver_rx',
+          ),
+          autoStart: false,
+        );
+        addTearDown(sender.dispose);
+        addTearDown(receiver.dispose);
+
+        await sender.initialize();
+        await receiver.initialize();
+
+        await sender.pairWithCode(
+          receiver.activePairingCode!.code,
+          extraDiscoveryPorts: [receiver.lanDiscoveryBoundPort!],
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+
+        final res = await sender.sendFile(bigFile);
+        expect(res.deliveredCount, equals(1), reason: '22 MiB LAN transfer failed: ${res.message}');
+        expect(res.failedCount, equals(0));
+
+        final rxRecord = receiver.history.firstWhere(
+          (r) => r.kind == TransferKind.file && r.fileName == 'video_clip_22mb.bin',
+        );
+        expect(rxRecord.fileSize, equals(sizeBytes));
+        expect(rxRecord.savedPath, isNotNull);
+
+        final savedFile = File(rxRecord.savedPath!);
+        expect(await savedFile.exists(), isTrue);
+        expect(await savedFile.length(), equals(sizeBytes));
+      },
+      timeout: const Timeout(Duration(seconds: 45)),
+    );
+
+    test(
+      '5b. ProtocolConstants enforces 64 GiB LAN / 200 MiB Cloud caps, and both '
+      'TransferRouter and CloudRelayService reject a >200 MiB file over Cloud Relay',
+      () async {
+        expect(ProtocolConstants.maxCloudFileBytes, equals(200 * 1024 * 1024));
+        expect(
+          ProtocolConstants.maxFileBytes,
+          greaterThanOrEqualTo(64 * 1024 * 1024 * 1024),
+        );
+        expect(ProtocolConstants.maxFileChunks, equals(262144));
+
+        final tempDir = await Directory.systemTemp.createTemp('fota_qa_cloud200m_');
+        addTearDown(() => tempDir.delete(recursive: true));
+
+        // Create a sparse 200 MiB + 1 byte file (instantaneous on Linux/tmpfs/NTFS).
+        const overCloudBytes = ProtocolConstants.maxCloudFileBytes + 1;
+        final overCloudFile = File('${tempDir.path}/over_200mb_archive.bin');
+        final raf = await overCloudFile.open(mode: FileMode.write);
+        try {
+          await raf.setPosition(overCloudBytes - 1);
+          await raf.writeByte(0x7f);
+        } finally {
+          await raf.close();
+        }
+        expect(await overCloudFile.length(), equals(overCloudBytes));
+
+        // Spin up a minimal loopback WebSocket relay that completes auth handshake.
+        final relayServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => relayServer.close(force: true));
+        final relaySockets = <WebSocket>[];
+        addTearDown(() async {
+          for (final ws in relaySockets) {
+            await ws.close();
+          }
+        });
+        relayServer.listen((req) async {
+          if (!WebSocketTransformer.isUpgradeRequest(req)) {
+            req.response.statusCode = HttpStatus.notFound;
+            await req.response.close();
+            return;
+          }
+          final ws = await WebSocketTransformer.upgrade(req);
+          relaySockets.add(ws);
+          ws.listen((raw) {
+            final msg = jsonDecode(raw as String) as Map<String, dynamic>;
+            if (msg['type'] == 'auth' && ws.readyState == WebSocket.open) {
+              try {
+                ws.add(jsonEncode({
+                  'type': 'peers',
+                  'peers': [
+                    {
+                      'deviceId': 'peer_cloud_target',
+                      'deviceName': 'Remote-PC',
+                      'platform': 'windows',
+                    },
+                  ],
+                }));
+              } catch (_) {
+                // Socket closed during test teardown.
+              }
+            }
+          });
+        });
+
+        final cipher = AesGcmPayloadCipher();
+        final peerPubKey = await cipher.derivePublicKey(AppSettings.generateSigningSeed());
+        final trustedPeer = TrustedPeer(
+          deviceId: 'peer_cloud_target',
+          publicKey: peerPubKey,
+          displayName: 'Remote-PC',
+        );
+        final senderSettings = _makeSettings('QA-CloudSender').copyWith(
+          relayUrl: 'ws://127.0.0.1:${relayServer.port}/ws',
+          routePreference: TransferRoutePreference.cloudOnly,
+          trustedPeers: {trustedPeer.deviceId: trustedPeer},
+        );
+
+        // 1) Verify TransferRouter rejects >200 MiB over Cloud Relay with clear Chinese hint.
+        final router = TransferRouter(
+          initialSettings: senderSettings,
+          settingsStore: InMemorySettingsStore(senderSettings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/rx',
+          ),
+          autoStart: false,
+        );
+        addTearDown(router.dispose);
+        await router.initialize();
+
+        // Wait for cloud WebSocket registration and peer presence to arrive.
+        for (var i = 0; i < 40 && router.onlineTrustedPeers.isEmpty; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        expect(router.cloudConnected, isTrue);
+        expect(router.onlineTrustedPeers, isNotEmpty);
+
+        final routerRes = await router.sendFile(overCloudFile);
+        expect(routerRes.deliveredCount, equals(0));
+        expect(routerRes.failedCount, equals(1));
+        expect(routerRes.message, contains('云端中转单文件上限 200 MB'));
+
+        // 2) Verify CloudRelayService.sendFileRelayWithAck directly rejects >200 MiB too.
+        final prepared = await PreparedOutboundFile.prepare(
+          file: overCloudFile,
+          cipher: cipher,
+        );
+        expect(prepared.totalBytes, equals(overCloudBytes));
+
+        final directCloud = CloudRelayService(
+          cipher: cipher,
+          inboundGuard: InboundTransferGuard(
+            cipher: cipher,
+            replayStore: InMemoryReplayStore(),
+          ),
+          onPeersUpdated: (_) {},
+          onIncomingTransfer: (_, _) async {},
+          onStatusChanged: (_, _) {},
+        );
+        addTearDown(directCloud.stop);
+        await directCloud.start(senderSettings, settingsGeneration: 1);
+        for (var i = 0; i < 40 && !directCloud.isConnected; i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        expect(directCloud.isConnected, isTrue);
+
+        final directOutcome = await directCloud.sendFileRelayWithAck(
+          settings: senderSettings,
+          transferId: 'qa_over_200mb_001',
+          preparedFile: prepared,
+          targetDeviceId: trustedPeer.deviceId,
+          expectedGeneration: 1,
+        );
+        expect(directOutcome, equals(CloudSendOutcome.failed));
+      },
+      timeout: const Timeout(Duration(seconds: 45)),
     );
   });
 }

@@ -21,9 +21,12 @@ class ProtocolConstants {
   static const int maxDisplayNameRunes = 64;
   static const int maxDisplayNameUtf8Bytes = 256;
   static const int maxSharedTextChars = 65536;
-  static const int maxFileBytes = 20 * 1024 * 1024; // 20 MiB
+  /// LAN direct transfers stream in 256 KiB chunks with no 20 MiB cap (64 GiB
+  /// engineering ceiling). Cloud relay enforces a separate 200 MiB cap.
+  static const int maxFileBytes = 64 * 1024 * 1024 * 1024; // 64 GiB (LAN)
+  static const int maxCloudFileBytes = 200 * 1024 * 1024; // 200 MiB (Cloud)
   static const int fileChunkSizeBytes = 256 * 1024; // 256 KiB per raw chunk
-  static const int maxFileChunks = 80; // ceil(20 MiB / 256 KiB)
+  static const int maxFileChunks = 262144; // ceil(64 GiB / 256 KiB)
   static const int maxFileNameRunes = 120;
   static const int maxFileNameUtf8Bytes = 255;
   static const int maxMimeTypeLength = 128;

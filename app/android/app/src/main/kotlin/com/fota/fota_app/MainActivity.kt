@@ -42,7 +42,7 @@ class MainActivity : FlutterActivity() {
         private const val CHANNEL_NAME = "com.fota.fota_app/platform"
         private const val MULTICAST_TAG = "fota_lan_discovery"
         private const val MAX_SHARED_TEXT_CHARS = 65536
-        private const val MAX_FILE_BYTES = 20L * 1024L * 1024L // 20 MiB
+        private const val MAX_FILE_BYTES = 64L * 1024L * 1024L * 1024L // 64 GiB (LAN)
         private const val MAX_BATCH_FILES = 20
         private const val MAX_CLIP_SHARE_ENTRIES = 10
         private const val TEMP_CACHE_MIN_AGE_MS = 120_000L
@@ -840,7 +840,7 @@ class MainActivity : FlutterActivity() {
                     if (rejectedCount > 0 || truncatedCount > 0) {
                         val msg = buildString {
                             if (rejectedCount > 0) {
-                                append("${rejectedCount} 个文件超过 20 MB 上限或无法读取")
+                                append("${rejectedCount} 个文件超过单文件上限或无法读取")
                             }
                             if (truncatedCount > 0) {
                                 if (isNotEmpty()) append("；")
