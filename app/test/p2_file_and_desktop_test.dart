@@ -234,11 +234,16 @@ void main() {
       final clients = <String, WebSocket>{};
       final profiles = <String, Map<String, dynamic>>{};
 
+      final (winSettings, andSettings) = await _createPairedDevices(
+        cipher: cipher,
+        relayUrl: 'ws://127.0.0.1:${relaySrv.port}/ws',
+      );
+
       relaySrv.listen((req) async {
         final ws = await WebSocketTransformer.upgrade(req);
         String? authedId;
         ws.listen(
-          (raw) {
+          (raw) async {
             final map = jsonDecode(raw as String) as Map<String, dynamic>;
             if (map['type'] == 'auth') {
               authedId = map['deviceId'] as String;
@@ -257,12 +262,24 @@ void main() {
               }
             } else if (map['type'] == 'relay' && authedId != null) {
               final targetId = map['targetDeviceId'] as String;
-              final payload = map['payload'] as Map<String, dynamic>;
-              if (payload['frameKind'] == 'file_ack' &&
-                  payload['chunkIndex'] == 1 &&
-                  dropFirstChunk1Ack) {
-                dropFirstChunk1Ack = false;
-                return; // Drop 1st ACK for chunk #1 to test chunk retry!
+              final rawPayload = map['payload'] as Map<String, dynamic>;
+              if (dropFirstChunk1Ack && authedId == winSettings.deviceId) {
+                final payload = rawPayload['frameKind'] == 'sealed_v1'
+                    ? await cipher.unsealCloudPayload(
+                        envelope: EncryptedEnvelope.fromJson(
+                          rawPayload['envelope'] as Map<String, dynamic>,
+                        ),
+                        pairKey: winSettings.pairKey,
+                        roomId: winSettings.roomId,
+                        senderId: authedId!,
+                        recipientId: targetId,
+                      )
+                    : rawPayload;
+                if (payload['frameKind'] == 'file_ack' &&
+                    payload['chunkIndex'] == 1) {
+                  dropFirstChunk1Ack = false;
+                  return; // Drop 1st ACK for chunk #1 to test chunk retry!
+                }
               }
               clients[targetId]?.add(jsonEncode({
                 'type': 'relay',
@@ -270,7 +287,7 @@ void main() {
                 'roomId': map['roomId'],
                 'fromDeviceId': authedId,
                 'targetDeviceId': targetId,
-                'payload': payload,
+                'payload': rawPayload,
               }));
             }
           },
@@ -282,11 +299,6 @@ void main() {
           },
         );
       });
-
-      final (winSettings, andSettings) = await _createPairedDevices(
-        cipher: cipher,
-        relayUrl: 'ws://127.0.0.1:${relaySrv.port}/ws',
-      );
 
       // Shared ReplayStore & InboundFileCoordinator on Windows receiver so we can test
       // mid-file LAN failure seamlessly resuming over Cloud Relay!
@@ -1847,7 +1859,18 @@ void main() {
               ],
             }));
           } else if (map['type'] == 'relay') {
-            final payload = map['payload'] as Map<String, dynamic>;
+            final rawPayload = map['payload'] as Map<String, dynamic>;
+            final payload = rawPayload['frameKind'] == 'sealed_v1'
+                ? await cipher.unsealCloudPayload(
+                    envelope: EncryptedEnvelope.fromJson(
+                      rawPayload['envelope'] as Map<String, dynamic>,
+                    ),
+                    pairKey: senderSettings.pairKey,
+                    roomId: senderSettings.roomId,
+                    senderId: senderSettings.deviceId,
+                    recipientId: receiverSettings.deviceId,
+                  )
+                : rawPayload;
             if (payload['frameKind'] == 'file_chunk') {
               final idx = payload['chunkIndex'] as int;
               final total = payload['totalChunks'] as int;

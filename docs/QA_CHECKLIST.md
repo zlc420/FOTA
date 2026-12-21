@@ -26,7 +26,11 @@
 - [ ] **桌面端 `Enter` 发送 / `Shift+Enter` 换行**：首页与对传页输入框支持 `Enter` 直接发送、`Shift+Enter` 换行，中文输入法组词期间不误发。
 - [ ] **对传页拖入直发 + 气泡直开**：在单设备对传页拖入文件直接发给该设备（不弹选设备窗）；点击已接收文件/图片气泡直接打开/导出。
 
-## 5. 平台原生与 CI 门禁
+## 5. 云端零知识元数据加密矩阵（v0.4.9）
+- [ ] **云端全帧 `sealed_v1` 密文封包**：经云端中转发送文字与多分片文件时，所有 `type == 'relay'` 报文 `payload` 仅包含 `frameKind: 'sealed_v1'` 与 `envelope`，在线路抓包中零泄露文件名、MIME、文件大小、`fileSha256`、`file_chunk`/`file_ack` 或明文正文，且单帧字节数严格低于 `1 MiB` (`MaxMessageBytes`)。
+- [ ] **AAD 绑定与恶意中转篡改拦截**：`unsealCloudPayload` 严格校验 `fota-sealed-v1|roomId|senderId|recipientId` AAD，拒绝被篡改的 `ciphertext`/`mac` 或跨房间/跨设备重放；`CloudRelayService` 丢弃被中转站篡改的 `sealed_v1` 帧。
+
+## 6. 平台原生与 CI 门禁
 - [ ] `flutter analyze`：0 error / 0 warning。
 - [ ] `flutter test`：全量单测 + 独立 QA 回归测试 100% 通过。
 - [ ] `go vet` & `go test -race`：Go Relay 服务端 0 数据竞争。

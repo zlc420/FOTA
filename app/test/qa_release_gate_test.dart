@@ -1330,13 +1330,25 @@ void main() {
           await Future<void>.delayed(const Duration(milliseconds: 120));
         });
 
+        var routersDisposed = false;
+        void disposeRouters() {
+          if (routersDisposed) return;
+          routersDisposed = true;
+          pc.dispose();
+          phone1.dispose();
+          phone2.dispose();
+        }
+
         addTearDown(() async {
           await tester.runAsync(() async {
-            pc.dispose();
-            phone1.dispose();
-            phone2.dispose();
+            disposeRouters();
+            await Future<void>.delayed(const Duration(milliseconds: 80));
             if (await tempDir.exists()) {
-              await tempDir.delete(recursive: true);
+              try {
+                await tempDir.delete(recursive: true);
+              } on FileSystemException {
+                // Windows may briefly retain a file handle during teardown.
+              }
             }
           });
         });
@@ -1402,6 +1414,12 @@ void main() {
           phone2.history.any((r) => r.fileName == 'dropped_locked.pdf'),
           isFalse,
         );
+
+        // Unmount widget and dispose routers before postTest checks !timersPending
+        // (Windows desktop keepalive timer & 6s peer link reset timers).
+        await tester.pumpWidget(const SizedBox.shrink());
+        disposeRouters();
+        await tester.pump(const Duration(seconds: 7));
       },
     );
 
@@ -1494,6 +1512,415 @@ void main() {
         await tester.pumpAndSettle();
 
         expect(pcBridge.lastExportedSourcePath, equals(receivedRecord.savedPath));
+      },
+    );
+  });
+
+  group('QA Release Gate — 7. Zero-Knowledge Cloud Relay Metadata Encryption (v0.4.9)', () {
+    test(
+      '7a. Zero-Knowledge Wire Inspection: multi-chunk file (300 KiB secret_contract_2026.pdf) '
+      'and secret text over Cloud Relay emit ONLY sealed_v1 frames with ZERO plaintext leaks, '
+      '< 1 MiB frame size, and byte-exact delivery',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('fota_qa_zk_wire_');
+        addTearDown(() => tempDir.delete(recursive: true));
+
+        // 300 KiB multi-chunk PDF (2 chunks of 256 KiB + 44 KiB).
+        final secretFileBytes = List<int>.generate(300 * 1024, (i) => (i * 29 + 11) & 0xff);
+        final secretFile = File('${tempDir.path}/secret_contract_2026.pdf');
+        await secretFile.writeAsBytes(secretFileBytes);
+        const secretText = 'TOP_SECRET_MERGER_CODE_998877';
+
+        final cipher = AesGcmPayloadCipher();
+        final fileSha256 = await cipher.computeStreamSha256(secretFile.openRead());
+
+        // Loopback WebSocket relay that records EVERY raw wire string without knowing pairKey.
+        final recordedRelayFrames = <String>[];
+        final socketsByDevice = <String, WebSocket>{};
+        final relayServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => relayServer.close(force: true));
+        addTearDown(() async {
+          for (final ws in socketsByDevice.values.toList()) {
+            await ws.close();
+          }
+        });
+
+        void broadcastPeers() {
+          final peerList = socketsByDevice.keys
+              .map((id) => {
+                    'deviceId': id,
+                    'deviceName': id,
+                    'platform': 'windows',
+                  })
+              .toList();
+          final frame = jsonEncode({'type': 'peers', 'peers': peerList});
+          for (final ws in socketsByDevice.values) {
+            if (ws.readyState == WebSocket.open) {
+              try {
+                ws.add(frame);
+              } catch (_) {}
+            }
+          }
+        }
+
+        relayServer.listen((req) async {
+          if (!WebSocketTransformer.isUpgradeRequest(req)) {
+            req.response.statusCode = HttpStatus.notFound;
+            await req.response.close();
+            return;
+          }
+          final ws = await WebSocketTransformer.upgrade(req);
+          String? boundDeviceId;
+          ws.listen(
+            (raw) {
+              final rawStr = raw as String;
+              final msg = jsonDecode(rawStr) as Map<String, dynamic>;
+              if (msg['type'] == 'auth') {
+                boundDeviceId = msg['deviceId'] as String?;
+                if (boundDeviceId != null) {
+                  socketsByDevice[boundDeviceId!] = ws;
+                  broadcastPeers();
+                }
+              } else if (msg['type'] == 'relay') {
+                recordedRelayFrames.add(rawStr);
+                final targetId = msg['targetDeviceId'] as String?;
+                final targetWs = targetId != null ? socketsByDevice[targetId] : null;
+                if (targetWs != null && targetWs.readyState == WebSocket.open) {
+                  try {
+                    targetWs.add(jsonEncode({
+                      'type': 'relay',
+                      'protocolVersion': msg['protocolVersion'],
+                      'roomId': msg['roomId'],
+                      'fromDeviceId': boundDeviceId,
+                      'payload': msg['payload'],
+                    }));
+                  } catch (_) {}
+                }
+              }
+            },
+            onDone: () {
+              if (boundDeviceId != null) {
+                socketsByDevice.remove(boundDeviceId);
+              }
+            },
+          );
+        });
+
+        final sharedRoomId = AppSettings.generateRoomId();
+        final sharedPairKey = AppSettings.generatePairKey();
+        final relayUrl = 'ws://127.0.0.1:${relayServer.port}/ws';
+
+        final senderBase = _makeSettings('QA-ZKSender');
+        final receiverBase = _makeSettings('QA-ZKReceiver');
+        final senderPub = await cipher.derivePublicKey(senderBase.deviceSigningSeed);
+        final receiverPub = await cipher.derivePublicKey(receiverBase.deviceSigningSeed);
+
+        final senderSettings = senderBase.copyWith(
+          roomId: sharedRoomId,
+          pairKey: sharedPairKey,
+          relayUrl: relayUrl,
+          routePreference: TransferRoutePreference.cloudOnly,
+          trustedPeers: {
+            receiverBase.deviceId: TrustedPeer(
+              deviceId: receiverBase.deviceId,
+              publicKey: receiverPub,
+              displayName: receiverBase.deviceName,
+            ),
+          },
+        );
+        final receiverSettings = receiverBase.copyWith(
+          roomId: sharedRoomId,
+          pairKey: sharedPairKey,
+          relayUrl: relayUrl,
+          routePreference: TransferRoutePreference.cloudOnly,
+          trustedPeers: {
+            senderBase.deviceId: TrustedPeer(
+              deviceId: senderBase.deviceId,
+              publicKey: senderPub,
+              displayName: senderBase.deviceName,
+            ),
+          },
+        );
+
+        final sender = TransferRouter(
+          initialSettings: senderSettings,
+          settingsStore: InMemorySettingsStore(senderSettings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/sender_rx',
+          ),
+          autoStart: false,
+        );
+        final receiver = TransferRouter(
+          initialSettings: receiverSettings,
+          settingsStore: InMemorySettingsStore(receiverSettings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/receiver_rx',
+          ),
+          autoStart: false,
+        );
+        addTearDown(sender.dispose);
+        addTearDown(receiver.dispose);
+
+        await sender.initialize();
+        await receiver.initialize();
+
+        for (var i = 0; i < 60 && (sender.onlineTrustedPeers.isEmpty || receiver.onlineTrustedPeers.isEmpty); i++) {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        expect(sender.cloudConnected, isTrue);
+        expect(receiver.cloudConnected, isTrue);
+
+        // Send secret text + 300 KiB multi-chunk PDF over Cloud Relay.
+        final textRes = await sender.sendText(secretText);
+        expect(textRes.deliveredCount, equals(1));
+        final fileRes = await sender.sendFile(secretFile);
+        expect(fileRes.deliveredCount, equals(1));
+
+        // Verify byte-exact delivery on receiver.
+        expect(
+          receiver.history.any(
+            (r) => r.kind == TransferKind.text && r.content == secretText,
+          ),
+          isTrue,
+        );
+        final rxFileRecord = receiver.history.firstWhere(
+          (r) => r.kind == TransferKind.file && r.fileName == 'secret_contract_2026.pdf',
+        );
+        expect(rxFileRecord.savedPath, isNotNull);
+        final savedBytes = await File(rxFileRecord.savedPath!).readAsBytes();
+        expect(savedBytes, equals(secretFileBytes));
+
+        // Zero-Knowledge Wire Inspection: EVERY relay frame (text, ack, 2 file chunks, 2 file_acks)
+        // must be sealed_v1, contain ONLY {frameKind, envelope}, leak ZERO plaintext metadata,
+        // and fit well under Go relay-server's 1 MiB MaxMessageBytes!
+        expect(recordedRelayFrames.length, greaterThanOrEqualTo(6));
+        for (final rawWire in recordedRelayFrames) {
+          expect(
+            utf8.encode(rawWire).length,
+            lessThan(ProtocolConstants.maxWsPayloadBytes),
+            reason: 'Sealed frame must stay below 1 MiB MaxMessageBytes',
+          );
+          final parsed = jsonDecode(rawWire) as Map<String, dynamic>;
+          final payload = parsed['payload'] as Map<String, dynamic>;
+          expect(payload['frameKind'], equals('sealed_v1'));
+          expect(payload.keys.toSet(), equals({'frameKind', 'envelope'}));
+
+          for (final forbidden in const [
+            'secret_contract_2026.pdf',
+            'application/pdf',
+            'fileSha256',
+            'file_chunk',
+            'file_ack',
+            secretText,
+          ]) {
+            expect(
+              rawWire.contains(forbidden),
+              isFalse,
+              reason: 'Wire frame leaked forbidden plaintext "$forbidden"',
+            );
+          }
+          expect(
+            rawWire.contains(fileSha256),
+            isFalse,
+            reason: 'Wire frame leaked file SHA-256 digest',
+          );
+        }
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    test(
+      '7b. AAD Binding & Malicious Relay Tamper Rejection: unsealCloudPayload rejects tampered '
+      'ciphertext/mac and mismatched roomId/senderId/recipientId, and CloudRelayService drops '
+      'relay-tampered sealed_v1 frames',
+      () async {
+        final cipher = AesGcmPayloadCipher();
+        final pairKey = AppSettings.generatePairKey();
+        final roomId = AppSettings.generateRoomId();
+        const senderId = 'dev_sender_001';
+        const recipientId = 'dev_recipient_002';
+
+        final envelope = await cipher.sealCloudPayload(
+          payload: const {
+            'frameKind': 'transfer',
+            'fileName': 'confidential.docx',
+          },
+          pairKey: pairKey,
+          roomId: roomId,
+          senderId: senderId,
+          recipientId: recipientId,
+        );
+
+        // Sanity: valid parameters unseal cleanly.
+        final ok = await cipher.unsealCloudPayload(
+          envelope: envelope,
+          pairKey: pairKey,
+          roomId: roomId,
+          senderId: senderId,
+          recipientId: recipientId,
+        );
+        expect(ok['fileName'], equals('confidential.docx'));
+
+        // 1) Tampered ciphertext must throw CipherAuthenticationException.
+        final ctBytes = base64Decode(envelope.ciphertext);
+        ctBytes[0] ^= 0xff;
+        await expectLater(
+          cipher.unsealCloudPayload(
+            envelope: EncryptedEnvelope(
+              nonce: envelope.nonce,
+              ciphertext: base64Encode(ctBytes),
+              mac: envelope.mac,
+            ),
+            pairKey: pairKey,
+            roomId: roomId,
+            senderId: senderId,
+            recipientId: recipientId,
+          ),
+          throwsA(isA<CipherAuthenticationException>()),
+        );
+
+        // 2) Tampered MAC must throw CipherAuthenticationException.
+        final macBytes = base64Decode(envelope.mac);
+        macBytes[0] ^= 0x01;
+        await expectLater(
+          cipher.unsealCloudPayload(
+            envelope: EncryptedEnvelope(
+              nonce: envelope.nonce,
+              ciphertext: envelope.ciphertext,
+              mac: base64Encode(macBytes),
+            ),
+            pairKey: pairKey,
+            roomId: roomId,
+            senderId: senderId,
+            recipientId: recipientId,
+          ),
+          throwsA(isA<CipherAuthenticationException>()),
+        );
+
+        // 3) Mismatched roomId, senderId, or recipientId (AAD binding) must throw!
+        await expectLater(
+          cipher.unsealCloudPayload(
+            envelope: envelope,
+            pairKey: pairKey,
+            roomId: AppSettings.generateRoomId(),
+            senderId: senderId,
+            recipientId: recipientId,
+          ),
+          throwsA(isA<CipherAuthenticationException>()),
+        );
+        await expectLater(
+          cipher.unsealCloudPayload(
+            envelope: envelope,
+            pairKey: pairKey,
+            roomId: roomId,
+            senderId: 'dev_spoofed_999',
+            recipientId: recipientId,
+          ),
+          throwsA(isA<CipherAuthenticationException>()),
+        );
+        await expectLater(
+          cipher.unsealCloudPayload(
+            envelope: envelope,
+            pairKey: pairKey,
+            roomId: roomId,
+            senderId: senderId,
+            recipientId: 'dev_wrong_target_888',
+          ),
+          throwsA(isA<CipherAuthenticationException>()),
+        );
+
+        // 4) End-to-end malicious relay tamper test: relay flips a bit in sealed_v1
+        // ciphertext before forwarding -> CloudRelayService MUST silently drop it!
+        final receivedTransfers = <TransferRecord>[];
+        final relayServer = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => relayServer.close(force: true));
+        final sockets = <WebSocket>[];
+        addTearDown(() async {
+          for (final ws in sockets) {
+            await ws.close();
+          }
+        });
+
+        final senderSeed = AppSettings.generateSigningSeed();
+        final senderPub = await cipher.derivePublicKey(senderSeed);
+        final receiverSettings = _makeSettings('QA-TamperRx').copyWith(
+          roomId: roomId,
+          pairKey: pairKey,
+          relayUrl: 'ws://127.0.0.1:${relayServer.port}/ws',
+          trustedPeers: {
+            senderId: TrustedPeer(
+              deviceId: senderId,
+              publicKey: senderPub,
+              displayName: 'Trusted-Sender',
+            ),
+          },
+        );
+
+        final tamperedEnvelope = EncryptedEnvelope(
+          nonce: envelope.nonce,
+          ciphertext: base64Encode(ctBytes), // bit-flipped
+          mac: envelope.mac,
+        );
+
+        final tamperedDelivered = Completer<void>();
+        relayServer.listen((req) async {
+          if (!WebSocketTransformer.isUpgradeRequest(req)) {
+            req.response.statusCode = HttpStatus.notFound;
+            await req.response.close();
+            return;
+          }
+          final ws = await WebSocketTransformer.upgrade(req);
+          sockets.add(ws);
+          ws.listen((raw) {
+            final msg = jsonDecode(raw as String) as Map<String, dynamic>;
+            if (msg['type'] == 'auth' && ws.readyState == WebSocket.open) {
+              try {
+                ws.add(jsonEncode({
+                  'type': 'peers',
+                  'peers': [
+                    {
+                      'deviceId': senderId,
+                      'deviceName': 'Trusted-Sender',
+                      'platform': 'windows',
+                    },
+                  ],
+                }));
+                ws.add(jsonEncode({
+                  'type': 'relay',
+                  'protocolVersion': ProtocolConstants.protocolVersion,
+                  'roomId': roomId,
+                  'fromDeviceId': senderId,
+                  'payload': {
+                    'frameKind': 'sealed_v1',
+                    'envelope': tamperedEnvelope.toJson(),
+                  },
+                }));
+                if (!tamperedDelivered.isCompleted) {
+                  tamperedDelivered.complete();
+                }
+              } catch (_) {}
+            }
+          });
+        });
+
+        final cloud = CloudRelayService(
+          cipher: cipher,
+          inboundGuard: InboundTransferGuard(
+            cipher: cipher,
+            replayStore: InMemoryReplayStore(),
+          ),
+          onPeersUpdated: (_) {},
+          onIncomingTransfer: (record, _) async => receivedTransfers.add(record),
+          onStatusChanged: (_, _) {},
+        );
+        addTearDown(cloud.stop);
+        await cloud.start(receiverSettings, settingsGeneration: 1);
+        await tamperedDelivered.future.timeout(const Duration(seconds: 5));
+        await Future<void>.delayed(const Duration(milliseconds: 200));
+
+        expect(receivedTransfers, isEmpty);
       },
     );
   });

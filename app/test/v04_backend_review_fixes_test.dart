@@ -319,14 +319,25 @@ void main() {
       server.listen((req) async {
         final ws = await WebSocketTransformer.upgrade(req);
         serverWs = ws;
-        ws.listen((raw) {
+        ws.listen((raw) async {
           final frame = jsonDecode(raw as String) as Map<String, dynamic>;
           final type = frame['type'] as String?;
           if (type == 'auth') {
             ws.add(jsonEncode({'type': 'peers', 'peers': <dynamic>[]}));
             if (!registered.isCompleted) registered.complete();
           } else if (type == 'relay') {
-            final payload = frame['payload'] as Map<String, dynamic>;
+            final rawPayload = frame['payload'] as Map<String, dynamic>;
+            final payload = rawPayload['frameKind'] == 'sealed_v1'
+                ? await cipher.unsealCloudPayload(
+                    envelope: EncryptedEnvelope.fromJson(
+                      rawPayload['envelope'] as Map<String, dynamic>,
+                    ),
+                    pairKey: pairKey,
+                    roomId: roomId,
+                    senderId: 'device-b-relay',
+                    recipientId: frame['targetDeviceId'] as String,
+                  )
+                : rawPayload;
             if (payload['frameKind'] == 'ack') {
               if (!ackReceived.isCompleted) {
                 ackReceived.complete(payload);
@@ -775,14 +786,25 @@ void main() {
       server.listen((req) async {
         final ws = await WebSocketTransformer.upgrade(req);
         serverWs = ws;
-        ws.listen((raw) {
+        ws.listen((raw) async {
           final frame = jsonDecode(raw as String) as Map<String, dynamic>;
           final type = frame['type'] as String?;
           if (type == 'auth') {
             ws.add(jsonEncode({'type': 'peers', 'peers': <dynamic>[]}));
             if (!authed.isCompleted) authed.complete();
           } else if (type == 'relay') {
-            final payload = frame['payload'] as Map<String, dynamic>;
+            final rawPayload = frame['payload'] as Map<String, dynamic>;
+            final payload = rawPayload['frameKind'] == 'sealed_v1'
+                ? await cipher.unsealCloudPayload(
+                    envelope: EncryptedEnvelope.fromJson(
+                      rawPayload['envelope'] as Map<String, dynamic>,
+                    ),
+                    pairKey: pairKey,
+                    roomId: roomId,
+                    senderId: 'device-b-c2',
+                    recipientId: frame['targetDeviceId'] as String,
+                  )
+                : rawPayload;
             if (payload['frameKind'] == 'file_ack') {
               if (payload['status'] == 'chunk_received' && !chunk0Acked.isCompleted) {
                 chunk0Acked.complete(payload);
