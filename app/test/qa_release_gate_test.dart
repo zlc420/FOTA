@@ -1330,13 +1330,25 @@ void main() {
           await Future<void>.delayed(const Duration(milliseconds: 120));
         });
 
+        var routersDisposed = false;
+        void disposeRouters() {
+          if (routersDisposed) return;
+          routersDisposed = true;
+          pc.dispose();
+          phone1.dispose();
+          phone2.dispose();
+        }
+
         addTearDown(() async {
           await tester.runAsync(() async {
-            pc.dispose();
-            phone1.dispose();
-            phone2.dispose();
+            disposeRouters();
+            await Future<void>.delayed(const Duration(milliseconds: 80));
             if (await tempDir.exists()) {
-              await tempDir.delete(recursive: true);
+              try {
+                await tempDir.delete(recursive: true);
+              } on FileSystemException {
+                // Windows may briefly retain a file handle during teardown.
+              }
             }
           });
         });
@@ -1402,6 +1414,12 @@ void main() {
           phone2.history.any((r) => r.fileName == 'dropped_locked.pdf'),
           isFalse,
         );
+
+        // Unmount widget and dispose routers before postTest checks !timersPending
+        // (Windows desktop keepalive timer & 6s peer link reset timers).
+        await tester.pumpWidget(const SizedBox.shrink());
+        disposeRouters();
+        await tester.pump(const Duration(seconds: 7));
       },
     );
 
