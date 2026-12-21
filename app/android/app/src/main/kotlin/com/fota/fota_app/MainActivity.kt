@@ -140,8 +140,27 @@ class MainActivity : FlutterActivity() {
     private fun dispatchPendingQuickTileIfReady() {
         val ch = methodChannel ?: return
         if (!pendingQuickTileClipboard || !hasWindowFocus()) return
-        pendingQuickTileClipboard = false
-        ch.invokeMethod("onQuickTileClipboardSend", null)
+        ch.invokeMethod(
+            "onQuickTileClipboardSend",
+            null,
+            object : MethodChannel.Result {
+                override fun success(result: Any?) {
+                    pendingQuickTileClipboard = false
+                }
+
+                override fun error(
+                    errorCode: String,
+                    errorMessage: String?,
+                    errorDetails: Any?
+                ) {
+                    // Keep pendingQuickTileClipboard so pollQuickTileClipboard() can recover.
+                }
+
+                override fun notImplemented() {
+                    // Dart MethodCallHandler not registered yet on cold start; keep for pollQuickTileClipboard().
+                }
+            }
+        )
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {

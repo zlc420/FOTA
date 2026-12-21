@@ -108,7 +108,7 @@ jobs:
             cp relay-server/Dockerfile "$PKG_DIR/"
             cp relay-server/go.mod "$PKG_DIR/"
             cp relay-server/go.sum "$PKG_DIR/"
-            cp relay-server/main.go "$PKG_DIR/"
+            cp relay-server/*.go "$PKG_DIR/"
             cp relay-server/docker-compose.yml "$PKG_DIR/"
             cp relay-server/Caddyfile.example "$PKG_DIR/"
             cp docs/DEPLOYMENT_AND_TESTING.md "$PKG_DIR/"

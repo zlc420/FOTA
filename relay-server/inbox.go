@@ -18,7 +18,7 @@ const (
 	inboxMaxItemsPerRecipient = 100
 	inboxMaxBytesPerRecipient = 4 * 1024 * 1024   // 4 MiB
 	inboxMaxBytesPerRoom      = 32 * 1024 * 1024  // 32 MiB
-	inboxMaxGlobalBytes       = 256 * 1024 * 1024 // 256 MiB
+	inboxMaxGlobalBytes       = 64 * 1024 * 1024  // 64 MiB
 	inboxMaxItemBytes         = 64 * 1024         // 64 KiB
 )
 

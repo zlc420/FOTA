@@ -5,7 +5,7 @@
 	encode zstd gzip
 
 	@fota_endpoints {
-		path /ws /healthz
+		path /ws /healthz /api/v1/*
 	}
 
 	handle @fota_endpoints {

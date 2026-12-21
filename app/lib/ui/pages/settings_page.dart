@@ -925,18 +925,38 @@ class _PreferencesSectionState extends State<PreferencesSection> {
                     key: const ValueKey('settings_relay_url_tile'),
                     contentPadding: EdgeInsets.zero,
                     dense: true,
-                    title: const Text(
-                      'NAS / 云端中转地址',
-                      style: TextStyle(
-                        fontSize: 14,
-                        fontWeight: FontWeight.w500,
-                        color: FotaPalette.textPrimary,
-                      ),
+                    title: Row(
+                      children: [
+                        const Flexible(
+                          child: Text(
+                            'NAS / 云端中转地址',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w500,
+                              color: FotaPalette.textPrimary,
+                            ),
+                          ),
+                        ),
+                        if (s.relayUrl.trim() ==
+                            ProtocolConstants.officialRelayUrl) ...[
+                          const SizedBox(width: 6),
+                          const FotaBadge(
+                            label: '官方默认',
+                            foreground: FotaPalette.primary,
+                            background: FotaPalette.primarySoft,
+                          ),
+                        ],
+                      ],
                     ),
                     subtitle: Text(
                       s.relayUrl.trim().isEmpty
                           ? '未配置（仅局域网直连）'
-                          : s.relayUrl.trim(),
+                          : s.relayUrl.trim() ==
+                                  ProtocolConstants.officialRelayUrl
+                              ? '${s.relayUrl.trim()} (官方默认)'
+                              : s.relayUrl.trim(),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
@@ -1142,6 +1162,16 @@ class _EditRelayUrlDialogState extends State<_EditRelayUrlDialog> {
         ],
       ),
       actions: [
+        TextButton(
+          key: const ValueKey('relay_url_restore_official_btn'),
+          onPressed: () {
+            setState(() {
+              _controller.text = ProtocolConstants.officialRelayUrl;
+              _errorText = null;
+            });
+          },
+          child: const Text('恢复官方默认'),
+        ),
         TextButton(
           onPressed: () => Navigator.of(context).pop(),
           child: const Text('取消'),

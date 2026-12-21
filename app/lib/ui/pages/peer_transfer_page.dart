@@ -476,8 +476,10 @@ class _PeerTransferPageState extends State<PeerTransferPage> {
                       }),
                       minLines: 1,
                       maxLines: 4,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _sendText(),
+                      textInputAction: showDesktop
+                          ? TextInputAction.newline
+                          : TextInputAction.send,
+                      onSubmitted: showDesktop ? null : (_) => _sendText(),
                       style: const TextStyle(
                         fontSize: 14,
                         color: FotaPalette.textPrimary,
