@@ -1007,6 +1007,25 @@ class MethodChannelPlatformBridge implements PlatformBridge {
       if (type == 'image_available') {
         return const ClipboardPayload(hasImageProbe: true);
       }
+      if (type == 'files') {
+        final rawList = raw['files'];
+        if (rawList is List) {
+          final parsed = <SharedFileAttachment>[];
+          for (final item in rawList) {
+            if (item is Map<Object?, Object?>) {
+              final att = _parseFileAttachment(item);
+              if (att != null) parsed.add(att);
+            }
+          }
+          if (parsed.isNotEmpty) {
+            return ClipboardPayload(
+              file: parsed.first,
+              files: List<SharedFileAttachment>.unmodifiable(parsed),
+            );
+          }
+        }
+        return null;
+      }
       if (type == 'file') {
         final att = _parseFileAttachment(raw);
         if (att == null) return null;

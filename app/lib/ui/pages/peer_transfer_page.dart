@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -15,10 +17,12 @@ class PeerTransferPage extends StatefulWidget {
     super.key,
     required this.router,
     required this.peerDeviceId,
+    this.showDesktopOptionsOverride,
   });
 
   final TransferRouter router;
   final String peerDeviceId;
+  final bool? showDesktopOptionsOverride;
 
   @override
   State<PeerTransferPage> createState() => _PeerTransferPageState();
@@ -26,13 +30,115 @@ class PeerTransferPage extends StatefulWidget {
 
 class _PeerTransferPageState extends State<PeerTransferPage> {
   final TextEditingController _textController = TextEditingController();
+  late final FocusNode _textFocusNode;
+  late final FocusNode _pageFocusNode;
   bool _sending = false;
+  bool _pastingClipboard = false;
   int _draftRevision = 0;
+
+  bool get _isDesktop =>
+      widget.showDesktopOptionsOverride ??
+      (PlatformAdapter.currentPlatform == DevicePlatform.windows ||
+          PlatformAdapter.currentPlatform == DevicePlatform.macos);
+
+  @override
+  void initState() {
+    super.initState();
+    _textFocusNode = FocusNode(onKeyEvent: _handleTextKeyEvent);
+    _pageFocusNode = FocusNode(onKeyEvent: _handlePageKeyEvent);
+    widget.router.setActivePeerTransferPage(widget.peerDeviceId);
+  }
+
+  @override
+  void didUpdateWidget(covariant PeerTransferPage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.router != widget.router) {
+      oldWidget.router.clearActivePeerTransferPage(oldWidget.peerDeviceId);
+      widget.router.setActivePeerTransferPage(widget.peerDeviceId);
+    } else if (oldWidget.peerDeviceId != widget.peerDeviceId) {
+      widget.router.setActivePeerTransferPage(widget.peerDeviceId);
+    }
+  }
 
   @override
   void dispose() {
+    widget.router.clearActivePeerTransferPage(widget.peerDeviceId);
+    _textFocusNode.dispose();
+    _pageFocusNode.dispose();
     _textController.dispose();
     super.dispose();
+  }
+
+  bool _isPasteShortcut(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey != LogicalKeyboardKey.keyV) return false;
+    final kb = HardwareKeyboard.instance;
+    return (kb.isControlPressed || kb.isMetaPressed) && !kb.isAltPressed;
+  }
+
+  KeyEventResult _handleTextKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_isDesktop || event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    if (_isPasteShortcut(event)) {
+      unawaited(_pasteAndSendFilesFromClipboard());
+      return KeyEventResult.ignored;
+    }
+    final isEnter = event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter;
+    if (isEnter) {
+      if (_textController.value.isComposingRangeValid) {
+        return KeyEventResult.ignored;
+      }
+      final kb = HardwareKeyboard.instance;
+      if (!kb.isShiftPressed &&
+          !kb.isControlPressed &&
+          !kb.isAltPressed &&
+          !kb.isMetaPressed) {
+        if (!_sending && _textController.text.trim().isNotEmpty) {
+          unawaited(_sendText());
+        }
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handlePageKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_isDesktop || _textFocusNode.hasFocus) {
+      return KeyEventResult.ignored;
+    }
+    if (_isPasteShortcut(event)) {
+      unawaited(_pasteAndSendFilesFromClipboard());
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _pasteAndSendFilesFromClipboard() async {
+    if (_pastingClipboard || _sending) return;
+    _pastingClipboard = true;
+    try {
+      final payload = await widget.router.readClipboardPayload(
+        materializeFile: true,
+      );
+      if (!mounted || payload == null || payload.allFiles.isEmpty) return;
+      setState(() => _sending = true);
+      try {
+        final result = await widget.router.sendFilesToPeer(
+          widget.peerDeviceId,
+          payload.allFiles,
+        );
+        if (!mounted) return;
+        _showSnack(result.message);
+      } finally {
+        if (mounted) {
+          setState(() => _sending = false);
+        }
+      }
+    } finally {
+      _pastingClipboard = false;
+    }
   }
 
   Future<void> _pickAndSend(PickFileKind kind) async {
@@ -110,6 +216,7 @@ class _PeerTransferPageState extends State<PeerTransferPage> {
   @override
   Widget build(BuildContext context) {
     final router = widget.router;
+    final showDesktop = _isDesktop;
     return ListenableBuilder(
       listenable: router,
       builder: (context, _) {
@@ -178,99 +285,106 @@ class _PeerTransferPageState extends State<PeerTransferPage> {
               ],
             ),
           ),
-          body: Column(
-            children: [
-              GlassLinkBar(
-                selfName: router.settings.deviceName,
-                peerName: peerName,
-                selfPlatform: PlatformAdapter.currentPlatform,
-                peerPlatform: peerPlatform,
-                linkState: linkState,
-              ),
-              Expanded(
-                child: records.isEmpty
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 52,
-                                height: 52,
-                                decoration: BoxDecoration(
-                                  color: FotaPalette.surfaceCard,
-                                  borderRadius: BorderRadius.circular(16),
-                                  border: Border.all(
-                                    color: FotaPalette.borderSubtle,
+          body: Focus(
+            focusNode: _pageFocusNode,
+            autofocus: showDesktop,
+            child: Column(
+              children: [
+                GlassLinkBar(
+                  selfName: router.settings.deviceName,
+                  peerName: peerName,
+                  selfPlatform: PlatformAdapter.currentPlatform,
+                  peerPlatform: peerPlatform,
+                  linkState: linkState,
+                ),
+                Expanded(
+                  child: records.isEmpty
+                      ? Center(
+                          child: Padding(
+                            padding: const EdgeInsets.all(24),
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Container(
+                                  width: 52,
+                                  height: 52,
+                                  decoration: BoxDecoration(
+                                    color: FotaPalette.surfaceCard,
+                                    borderRadius: BorderRadius.circular(16),
+                                    border: Border.all(
+                                      color: FotaPalette.borderSubtle,
+                                    ),
+                                  ),
+                                  child: const Icon(
+                                    Icons.swap_horiz_rounded,
+                                    size: 26,
+                                    color: FotaPalette.primary,
                                   ),
                                 ),
-                                child: const Icon(
-                                  Icons.swap_horiz_rounded,
-                                  size: 26,
-                                  color: FotaPalette.primary,
+                                const SizedBox(height: 12),
+                                Text(
+                                  '与「$peerName」暂无传送记录',
+                                  style: const TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: FotaPalette.textPrimary,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 12),
-                              Text(
-                                '与「$peerName」暂无传送记录',
-                                style: const TextStyle(
-                                  fontSize: 14,
-                                  fontWeight: FontWeight.w600,
-                                  color: FotaPalette.textPrimary,
+                                const SizedBox(height: 4),
+                                Text(
+                                  showDesktop
+                                      ? '可直接拖入或 Ctrl+V 粘贴文件发送，也可在下方传照片或发文字'
+                                      : '可在下方直接传照片、传文件或发送文字',
+                                  textAlign: TextAlign.center,
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    color: FotaPalette.textSecondary,
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 4),
-                              const Text(
-                                '可在下方直接传照片、传文件或发送文字',
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  color: FotaPalette.textSecondary,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      )
-                    : ListView.builder(
-                        reverse: true,
-                        padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
-                        itemCount: records.length,
-                        itemBuilder: (context, index) {
-                          final item = records[index];
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 4),
-                            child: _PeerMessageBubble(
-                              record: item,
-                              onCopyText: () async {
-                                await Clipboard.setData(
-                                  ClipboardData(text: item.content),
-                                );
-                                if (!mounted) return;
-                                _showSnack('已复制到剪贴板');
-                              },
-                              onOpenFile: () async {
-                                final ok = await router
-                                    .exportOrRevealReceivedFile(item);
-                                if (!mounted) return;
-                                _showSnack(
-                                  ok ? '已导出或打开已接收文件' : '未完成导出（已取消或文件不存在）',
-                                );
-                              },
+                              ],
                             ),
-                          );
-                        },
-                      ),
-              ),
-              _buildComposer(hasText: hasText),
-            ],
+                          ),
+                        )
+                      : ListView.builder(
+                          reverse: true,
+                          padding: const EdgeInsets.fromLTRB(14, 8, 14, 12),
+                          itemCount: records.length,
+                          itemBuilder: (context, index) {
+                            final item = records[index];
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 4),
+                              child: _PeerMessageBubble(
+                                record: item,
+                                onCopyText: () async {
+                                  await Clipboard.setData(
+                                    ClipboardData(text: item.content),
+                                  );
+                                  if (!mounted) return;
+                                  _showSnack('已复制到剪贴板');
+                                },
+                                onOpenFile: () async {
+                                  final ok = await router
+                                      .exportOrRevealReceivedFile(item);
+                                  if (!mounted) return;
+                                  _showSnack(
+                                    ok ? '已导出或打开已接收文件' : '未完成导出（已取消或文件不存在）',
+                                  );
+                                },
+                              ),
+                            );
+                          },
+                        ),
+                ),
+                _buildComposer(hasText: hasText, showDesktop: showDesktop),
+              ],
+            ),
           ),
         );
       },
     );
   }
 
-  Widget _buildComposer({required bool hasText}) {
+  Widget _buildComposer({required bool hasText, required bool showDesktop}) {
     return Container(
       decoration: const BoxDecoration(
         color: FotaPalette.surfaceCard,
@@ -356,6 +470,7 @@ class _PeerTransferPageState extends State<PeerTransferPage> {
                     child: TextField(
                       key: const ValueKey('peer_text_input'),
                       controller: _textController,
+                      focusNode: _textFocusNode,
                       onChanged: (_) => setState(() {
                         _draftRevision++;
                       }),
@@ -368,7 +483,9 @@ class _PeerTransferPageState extends State<PeerTransferPage> {
                         color: FotaPalette.textPrimary,
                       ),
                       decoration: InputDecoration(
-                        hintText: '输入文字或链接，直接发给此设备…',
+                        hintText: showDesktop
+                            ? 'Enter 发送、Shift+Enter 换行，或拖入 / Ctrl+V 粘贴文件…'
+                            : '输入文字或链接，直接发给此设备…',
                         hintStyle: const TextStyle(
                           fontSize: 13,
                           color: FotaPalette.textMuted,
@@ -463,22 +580,23 @@ class _PeerMessageBubble extends StatelessWidget {
       statusParts.add('${record.completedChunks}/${record.totalChunks}');
     }
 
+    final bubbleRadius = BorderRadius.only(
+      topLeft: const Radius.circular(16),
+      topRight: const Radius.circular(16),
+      bottomLeft: Radius.circular(isSent ? 16 : 4),
+      bottomRight: Radius.circular(isSent ? 4 : 16),
+    );
+
     return Align(
       alignment: isSent ? Alignment.centerRight : Alignment.centerLeft,
       child: ConstrainedBox(
         constraints: BoxConstraints(
           maxWidth: MediaQuery.of(context).size.width * 0.78,
         ),
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+        child: DecoratedBox(
           decoration: BoxDecoration(
             color: bgColor,
-            borderRadius: BorderRadius.only(
-              topLeft: const Radius.circular(16),
-              topRight: const Radius.circular(16),
-              bottomLeft: Radius.circular(isSent ? 16 : 4),
-              bottomRight: Radius.circular(isSent ? 4 : 16),
-            ),
+            borderRadius: bubbleRadius,
             border: isSent
                 ? null
                 : Border.all(color: FotaPalette.borderSubtle),
@@ -490,101 +608,117 @@ class _PeerMessageBubble extends StatelessWidget {
               ),
             ],
           ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (isFile)
-                Row(
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              key: ValueKey('peer_bubble_${record.id}'),
+              borderRadius: bubbleRadius,
+              onTap: hasSavedFile ? onOpenFile : null,
+              child: Padding(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    Icon(
-                      isImage
-                          ? Icons.image_outlined
-                          : Icons.insert_drive_file_outlined,
-                      size: 19,
-                      color: fgColor,
-                    ),
-                    const SizedBox(width: 8),
-                    Flexible(
-                      child: Text(
-                        record.fileName ?? record.content,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
+                    if (isFile)
+                      Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            isImage
+                                ? Icons.image_outlined
+                                : Icons.insert_drive_file_outlined,
+                            size: 19,
+                            color: fgColor,
+                          ),
+                          const SizedBox(width: 8),
+                          Flexible(
+                            child: Text(
+                              record.fileName ?? record.content,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w600,
+                                color: fgColor,
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    else
+                      SelectableText(
+                        record.content,
                         style: TextStyle(
                           fontSize: 14,
-                          fontWeight: FontWeight.w600,
                           color: fgColor,
+                          height: 1.35,
                         ),
                       ),
+                    const SizedBox(height: 6),
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            statusParts.join(' · '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, color: subColor),
+                          ),
+                        ),
+                        if (hasSavedFile) ...[
+                          const SizedBox(width: 8),
+                          InkWell(
+                            onTap: onOpenFile,
+                            borderRadius: BorderRadius.circular(6),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 2,
+                              ),
+                              child: Text(
+                                '打开',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: isSent
+                                      ? Colors.white
+                                      : FotaPalette.primary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ] else if (!isFile) ...[
+                          const SizedBox(width: 8),
+                          InkWell(
+                            onTap: onCopyText,
+                            borderRadius: BorderRadius.circular(6),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                                vertical: 2,
+                              ),
+                              child: Text(
+                                '复制',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: isSent
+                                      ? Colors.white
+                                      : FotaPalette.primary,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ],
-                )
-              else
-                SelectableText(
-                  record.content,
-                  style: TextStyle(
-                    fontSize: 14,
-                    color: fgColor,
-                    height: 1.35,
-                  ),
                 ),
-              const SizedBox(height: 6),
-              Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Flexible(
-                    child: Text(
-                      statusParts.join(' · '),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 11, color: subColor),
-                    ),
-                  ),
-                  if (hasSavedFile) ...[
-                    const SizedBox(width: 8),
-                    InkWell(
-                      onTap: onOpenFile,
-                      borderRadius: BorderRadius.circular(6),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 4,
-                          vertical: 2,
-                        ),
-                        child: Text(
-                          '打开',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: isSent ? Colors.white : FotaPalette.primary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ] else if (!isFile) ...[
-                    const SizedBox(width: 8),
-                    InkWell(
-                      onTap: onCopyText,
-                      borderRadius: BorderRadius.circular(6),
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 4,
-                          vertical: 2,
-                        ),
-                        child: Text(
-                          '复制',
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600,
-                            color: isSent ? Colors.white : FotaPalette.primary,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ],
               ),
-            ],
+            ),
           ),
         ),
       ),

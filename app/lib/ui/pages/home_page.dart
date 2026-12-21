@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/config/app_config.dart';
@@ -28,20 +30,113 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   final TextEditingController _textController = TextEditingController();
+  late final FocusNode _textFocusNode;
+  late final FocusNode _pageFocusNode;
   bool _sending = false;
+  bool _pastingClipboard = false;
   int _draftRevision = 0;
   String? _inFlightText;
   List<SharedFileAttachment> _attachedFiles = const <SharedFileAttachment>[];
   List<SharedFileAttachment> _inFlightFiles = const <SharedFileAttachment>[];
   int _fileDraftRevision = 0;
 
+  bool get _isDesktop =>
+      widget.showDesktopOptionsOverride ??
+      (PlatformAdapter.currentPlatform == DevicePlatform.windows ||
+          PlatformAdapter.currentPlatform == DevicePlatform.macos);
+
   @override
   void initState() {
     super.initState();
+    _textFocusNode = FocusNode(onKeyEvent: _handleTextKeyEvent);
+    _pageFocusNode = FocusNode(onKeyEvent: _handlePageKeyEvent);
     widget.router.addListener(_onRouterChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _consumeSharedDraftsIfPresent();
     });
+  }
+
+  bool _isPasteShortcut(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey != LogicalKeyboardKey.keyV) return false;
+    final kb = HardwareKeyboard.instance;
+    return (kb.isControlPressed || kb.isMetaPressed) && !kb.isAltPressed;
+  }
+
+  KeyEventResult _handleTextKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_isDesktop || event is! KeyDownEvent) {
+      return KeyEventResult.ignored;
+    }
+    if (_isPasteShortcut(event)) {
+      unawaited(_pasteFilesFromClipboard());
+      // Return ignored so standard plain-text paste continues uninterrupted
+      // when the clipboard contains text instead of files/screenshots.
+      return KeyEventResult.ignored;
+    }
+    final isEnter = event.logicalKey == LogicalKeyboardKey.enter ||
+        event.logicalKey == LogicalKeyboardKey.numpadEnter;
+    if (isEnter) {
+      if (_textController.value.isComposingRangeValid) {
+        return KeyEventResult.ignored;
+      }
+      final kb = HardwareKeyboard.instance;
+      if (!kb.isShiftPressed &&
+          !kb.isControlPressed &&
+          !kb.isAltPressed &&
+          !kb.isMetaPressed) {
+        if (!_sending &&
+            (_textController.text.trim().isNotEmpty ||
+                _attachedFiles.isNotEmpty)) {
+          unawaited(_sendPrimaryAction());
+        }
+        return KeyEventResult.handled;
+      }
+    }
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _handlePageKeyEvent(FocusNode node, KeyEvent event) {
+    if (!_isDesktop || _textFocusNode.hasFocus) {
+      return KeyEventResult.ignored;
+    }
+    if (_isPasteShortcut(event)) {
+      unawaited(_pasteFilesFromClipboard());
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _pasteFilesFromClipboard() async {
+    if (_pastingClipboard || _sending) return;
+    _pastingClipboard = true;
+    try {
+      final payload = await widget.router.readClipboardPayload(
+        materializeFile: true,
+      );
+      if (!mounted || payload == null || payload.allFiles.isEmpty) return;
+      final pastedFiles = payload.allFiles;
+      setState(() {
+        _fileDraftRevision++;
+        final unsentExisting = _inFlightFiles.isEmpty
+            ? _attachedFiles
+            : _attachedFiles
+                .where((f) => !_inFlightFiles.contains(f))
+                .toList(growable: false);
+        _attachedFiles = List<SharedFileAttachment>.unmodifiable([
+          ...unsentExisting,
+          ...pastedFiles,
+        ]);
+      });
+      _syncDraftProtectedPaths();
+      final label = pastedFiles.length == 1
+          ? '已粘贴文件「${pastedFiles.first.fileName}」，按 Enter 或点击发送即可传送'
+          : '已粘贴 ${pastedFiles.length} 个文件，按 Enter 或点击发送即可传送';
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(label)));
+    } finally {
+      _pastingClipboard = false;
+    }
   }
 
   void _syncDraftProtectedPaths() {
@@ -124,6 +219,8 @@ class _HomePageState extends State<HomePage> {
   void dispose() {
     widget.router.removeListener(_onRouterChanged);
     widget.router.setDraftProtectedFilePaths(const <String>[]);
+    _textFocusNode.dispose();
+    _pageFocusNode.dispose();
     _textController.dispose();
     super.dispose();
   }
@@ -329,8 +426,7 @@ class _HomePageState extends State<HomePage> {
     final attachments = _attachedFiles;
     final hasText = _textController.text.trim().isNotEmpty;
     final hasFiles = attachments.isNotEmpty;
-    final showDesktop = widget.showDesktopOptionsOverride ??
-        (PlatformAdapter.currentPlatform == DevicePlatform.windows);
+    final showDesktop = _isDesktop;
 
     final String primaryLabel;
     final IconData primaryIcon;
@@ -352,9 +448,12 @@ class _HomePageState extends State<HomePage> {
     final selfDotColor =
         router.lanReady ? FotaPalette.primary : FotaPalette.textMuted;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
-      children: [
+    return Focus(
+      focusNode: _pageFocusNode,
+      autofocus: showDesktop,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
+        children: [
         if (storageErr != null) ...[
           FotaSurfaceCard(
             key: const ValueKey('home_storage_error_banner'),
@@ -411,6 +510,7 @@ class _HomePageState extends State<HomePage> {
               TextField(
                 key: const ValueKey('composer_text_field'),
                 controller: _textController,
+                focusNode: _textFocusNode,
                 onChanged: (_) => setState(() => _draftRevision++),
                 minLines: 3,
                 maxLines: 5,
@@ -420,7 +520,7 @@ class _HomePageState extends State<HomePage> {
                 ),
                 decoration: InputDecoration(
                   hintText: showDesktop
-                      ? '输入文字或链接，或直接拖入文件发送…'
+                      ? '输入文字或链接（Enter 发送，Shift+Enter 换行），或拖入 / Ctrl+V 粘贴文件…'
                       : '输入文字或链接…',
                   hintStyle: const TextStyle(
                     fontSize: 13,
@@ -719,6 +819,8 @@ class _HomePageState extends State<HomePage> {
                           builder: (_) => PeerTransferPage(
                             router: router,
                             peerDeviceId: trustedList[i].deviceId,
+                            showDesktopOptionsOverride:
+                                widget.showDesktopOptionsOverride,
                           ),
                         ),
                       );
@@ -746,7 +848,8 @@ class _HomePageState extends State<HomePage> {
             ],
           ),
         ),
-      ],
+        ],
+      ),
     );
   }
 }
