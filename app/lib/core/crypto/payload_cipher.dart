@@ -613,6 +613,22 @@ abstract class PayloadCipher {
     required String roomId,
     required String deviceId,
   });
+
+  Future<EncryptedEnvelope> sealCloudPayload({
+    required Map<String, dynamic> payload,
+    required String pairKey,
+    required String roomId,
+    required String senderId,
+    required String recipientId,
+  });
+
+  Future<Map<String, dynamic>> unsealCloudPayload({
+    required EncryptedEnvelope envelope,
+    required String pairKey,
+    required String roomId,
+    required String senderId,
+    required String recipientId,
+  });
 }
 
 class AesGcmPayloadCipher implements PayloadCipher {
@@ -1144,5 +1160,99 @@ class AesGcmPayloadCipher implements PayloadCipher {
     );
     final bytes = await key.extractBytes();
     return base64UrlEncode(bytes).replaceAll('=', '');
+  }
+
+  @override
+  Future<EncryptedEnvelope> sealCloudPayload({
+    required Map<String, dynamic> payload,
+    required String pairKey,
+    required String roomId,
+    required String senderId,
+    required String recipientId,
+  }) async {
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        !AppSettings.isValidIdentifier(recipientId)) {
+      throw const CipherAuthenticationException(
+        'Invalid roomId, senderId, or recipientId for sealed cloud payload',
+      );
+    }
+    final keyBytes = _decodeKey256(pairKey, 'pairKey');
+    final sealedKey = await _deriveSubkey(
+      ikmBytes: keyBytes,
+      salt: 'fota-v2-salt:$roomId',
+      info: 'fota-v2-cloud-sealed-frame',
+    );
+    final aad = utf8.encode('fota-sealed-v1|$roomId|$senderId|$recipientId');
+    final nonce = _freshNonce();
+    final secretBox = await _aesGcm.encrypt(
+      utf8.encode(jsonEncode(payload)),
+      secretKey: sealedKey,
+      nonce: nonce,
+      aad: aad,
+    );
+    return EncryptedEnvelope(
+      nonce: base64Encode(secretBox.nonce),
+      ciphertext: base64Encode(secretBox.cipherText),
+      mac: base64Encode(secretBox.mac.bytes),
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> unsealCloudPayload({
+    required EncryptedEnvelope envelope,
+    required String pairKey,
+    required String roomId,
+    required String senderId,
+    required String recipientId,
+  }) async {
+    if (!AppSettings.isValidIdentifier(roomId) ||
+        !AppSettings.isValidIdentifier(senderId) ||
+        !AppSettings.isValidIdentifier(recipientId)) {
+      throw const CipherAuthenticationException(
+        'Invalid roomId, senderId, or recipientId for sealed cloud payload',
+      );
+    }
+    final keyBytes = _decodeKey256(pairKey, 'pairKey');
+    final sealedKey = await _deriveSubkey(
+      ikmBytes: keyBytes,
+      salt: 'fota-v2-salt:$roomId',
+      info: 'fota-v2-cloud-sealed-frame',
+    );
+    final aad = utf8.encode('fota-sealed-v1|$roomId|$senderId|$recipientId');
+
+    try {
+      final nonce = base64Decode(envelope.nonce);
+      final cipherText = base64Decode(envelope.ciphertext);
+      final macBytes = base64Decode(envelope.mac);
+      if (nonce.length != 12 || macBytes.length != 16) {
+        throw const CipherAuthenticationException(
+          'Invalid sealed AEAD nonce or MAC length',
+        );
+      }
+      final box = SecretBox(cipherText, nonce: nonce, mac: Mac(macBytes));
+      final clearBytes = await _aesGcm.decrypt(
+        box,
+        secretKey: sealedKey,
+        aad: aad,
+      );
+      final decoded = jsonDecode(utf8.decode(clearBytes));
+      if (decoded is! Map<String, dynamic>) {
+        throw const CipherAuthenticationException(
+          'Sealed cloud payload must decode to a JSON object',
+        );
+      }
+      return decoded;
+    } on CipherAuthenticationException {
+      rethrow;
+    } on SecretBoxAuthenticationError {
+      throw const CipherAuthenticationException(
+        'Sealed cloud payload AEAD authentication failed',
+      );
+    } catch (_) {
+      throw const CipherAuthenticationException(
+        'Malformed sealed cloud payload',
+      );
+    }
   }
 }

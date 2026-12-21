@@ -342,6 +342,53 @@ class CloudRelayService {
     }
   }
 
+  Future<Map<String, dynamic>> _sealPayload({
+    required AppSettings settings,
+    required String targetDeviceId,
+    required Map<String, dynamic> innerPayload,
+  }) async {
+    final envelope = await cipher.sealCloudPayload(
+      payload: innerPayload,
+      pairKey: settings.pairKey,
+      roomId: settings.roomId,
+      senderId: settings.deviceId,
+      recipientId: targetDeviceId,
+    );
+    return {
+      'frameKind': 'sealed_v1',
+      'envelope': envelope.toJson(),
+    };
+  }
+
+  Future<Map<String, dynamic>?> _unsealPayloadIfNeeded({
+    required Map<String, dynamic> payload,
+    required AppSettings settings,
+    required String? outerFromDeviceId,
+  }) async {
+    if (payload['frameKind'] != 'sealed_v1') {
+      return payload;
+    }
+    if (outerFromDeviceId == null || outerFromDeviceId.isEmpty) {
+      return null;
+    }
+    final rawEnvelope = payload['envelope'];
+    if (rawEnvelope is! Map<String, dynamic>) {
+      return null;
+    }
+    try {
+      final envelope = EncryptedEnvelope.fromJson(rawEnvelope);
+      return await cipher.unsealCloudPayload(
+        envelope: envelope,
+        pairKey: settings.pairKey,
+        roomId: settings.roomId,
+        senderId: outerFromDeviceId,
+        recipientId: settings.deviceId,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<void> _handleMessage(
     dynamic raw,
     int gen,
@@ -407,12 +454,19 @@ class CloudRelayService {
         final genValid = isGenerationValid;
         final outerFromDeviceId = map['fromDeviceId'] as String?;
         final inboxId = map['inboxId'] as String?;
-        final payload = map['payload'];
+        final rawPayload = map['payload'];
         if (inboxId == null ||
             inboxId.isEmpty ||
-            payload is! Map<String, dynamic>) {
+            rawPayload is! Map<String, dynamic>) {
           return;
         }
+        final payload = await _unsealPayloadIfNeeded(
+          payload: rawPayload,
+          settings: activeSettings,
+          outerFromDeviceId: outerFromDeviceId,
+        );
+        if (payload == null) return;
+
         final decision = await inboundGuard.verifyAndAcceptInbox(
           message: payload,
           settings: activeSettings,
@@ -447,8 +501,15 @@ class CloudRelayService {
         _reconnectAttempts = 0;
         final genValid = isGenerationValid;
         final outerFromDeviceId = map['fromDeviceId'] as String?;
-        final payload = map['payload'];
-        if (payload is! Map<String, dynamic>) return;
+        final rawPayload = map['payload'];
+        if (rawPayload is! Map<String, dynamic>) return;
+
+        final payload = await _unsealPayloadIfNeeded(
+          payload: rawPayload,
+          settings: activeSettings,
+          outerFromDeviceId: outerFromDeviceId,
+        );
+        if (payload == null) return;
 
         final frameKind = (payload['frameKind'] as String?) ?? 'transfer';
         if (frameKind == 'ack') {
@@ -626,14 +687,10 @@ class CloudRelayService {
         signingSeed: activeSettings.deviceSigningSeed,
         ack: ackMeta,
       );
-      if (gen != _connectGen || !_connected || _socket != ws) return;
-
-      ws.add(jsonEncode({
-        'type': 'relay',
-        'protocolVersion': ProtocolConstants.protocolVersion,
-        'roomId': activeSettings.roomId,
-        'targetDeviceId': originalSenderId,
-        'payload': {
+      final sealedPayload = await _sealPayload(
+        settings: activeSettings,
+        targetDeviceId: originalSenderId,
+        innerPayload: {
           'frameKind': 'ack',
           'protocolVersion': ProtocolConstants.protocolVersion,
           'roomId': activeSettings.roomId,
@@ -644,6 +701,15 @@ class CloudRelayService {
           'ackAtMs': ackAtMs,
           'signature': signature,
         },
+      );
+      if (gen != _connectGen || !_connected || _socket != ws) return;
+
+      ws.add(jsonEncode({
+        'type': 'relay',
+        'protocolVersion': ProtocolConstants.protocolVersion,
+        'roomId': activeSettings.roomId,
+        'targetDeviceId': originalSenderId,
+        'payload': sealedPayload,
       }));
     } catch (_) {
       // Ignore transient ACK write errors; sender retry will re-request ACK.
@@ -803,14 +869,10 @@ class CloudRelayService {
         envelope: envelope,
       );
 
-      final outer = <String, dynamic>{
-        'type': 'relay',
-        'protocolVersion': ProtocolConstants.protocolVersion,
-        'roomId': settings.roomId,
-        'targetDeviceId': targetDeviceId,
-        if (storeIfOffline) 'storeIfOffline': true,
-        if (storeIfOffline) 'inboxId': transferId,
-        'payload': {
+      final sealedPayload = await _sealPayload(
+        settings: settings,
+        targetDeviceId: targetDeviceId,
+        innerPayload: {
           'frameKind': 'transfer',
           'protocolVersion': ProtocolConstants.protocolVersion,
           'id': transferId,
@@ -823,6 +885,16 @@ class CloudRelayService {
           'senderSignature': senderSignature,
           'envelope': envelope.toJson(),
         },
+      );
+
+      final outer = <String, dynamic>{
+        'type': 'relay',
+        'protocolVersion': ProtocolConstants.protocolVersion,
+        'roomId': settings.roomId,
+        'targetDeviceId': targetDeviceId,
+        if (storeIfOffline) 'storeIfOffline': true,
+        if (storeIfOffline) 'inboxId': transferId,
+        'payload': sealedPayload,
       };
       frame = jsonEncode(outer);
     } catch (_) {
@@ -946,14 +1018,10 @@ class CloudRelayService {
         signingSeed: activeSettings.deviceSigningSeed,
         ack: ackMeta,
       );
-      if (gen != _connectGen || !_connected || _socket != ws) return;
-
-      ws.add(jsonEncode({
-        'type': 'relay',
-        'protocolVersion': ProtocolConstants.protocolVersion,
-        'roomId': activeSettings.roomId,
-        'targetDeviceId': originalSenderId,
-        'payload': {
+      final sealedPayload = await _sealPayload(
+        settings: activeSettings,
+        targetDeviceId: originalSenderId,
+        innerPayload: {
           'frameKind': 'file_ack',
           'protocolVersion': ProtocolConstants.protocolVersion,
           'roomId': activeSettings.roomId,
@@ -967,6 +1035,15 @@ class CloudRelayService {
           'ackAtMs': ackAtMs,
           'signature': signature,
         },
+      );
+      if (gen != _connectGen || !_connected || _socket != ws) return;
+
+      ws.add(jsonEncode({
+        'type': 'relay',
+        'protocolVersion': ProtocolConstants.protocolVersion,
+        'roomId': activeSettings.roomId,
+        'targetDeviceId': originalSenderId,
+        'payload': sealedPayload,
       }));
     } catch (_) {}
   }
@@ -1134,12 +1211,10 @@ class CloudRelayService {
           envelope: envelope,
         );
 
-        final chunkFrame = jsonEncode({
-          'type': 'relay',
-          'protocolVersion': ProtocolConstants.protocolVersion,
-          'roomId': settings.roomId,
-          'targetDeviceId': targetDeviceId,
-          'payload': {
+        final sealedPayload = await _sealPayload(
+          settings: settings,
+          targetDeviceId: targetDeviceId,
+          innerPayload: {
             'frameKind': 'file_chunk',
             'protocolVersion': ProtocolConstants.protocolVersion,
             'id': transferId,
@@ -1159,6 +1234,14 @@ class CloudRelayService {
             'senderSignature': senderSignature,
             'envelope': envelope.toJson(),
           },
+        );
+
+        final chunkFrame = jsonEncode({
+          'type': 'relay',
+          'protocolVersion': ProtocolConstants.protocolVersion,
+          'roomId': settings.roomId,
+          'targetDeviceId': targetDeviceId,
+          'payload': sealedPayload,
         });
 
         final pendingKey =

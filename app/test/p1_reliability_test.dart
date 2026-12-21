@@ -120,7 +120,18 @@ void main() {
               broadcastPeers();
             } else if (map['type'] == 'relay' && authedId != null) {
               final targetId = map['targetDeviceId'] as String;
-              final payload = map['payload'] as Map<String, dynamic>;
+              final rawPayload = map['payload'] as Map<String, dynamic>;
+              final payload = rawPayload['frameKind'] == 'sealed_v1'
+                  ? await cipher.unsealCloudPayload(
+                      envelope: EncryptedEnvelope.fromJson(
+                        rawPayload['envelope'] as Map<String, dynamic>,
+                      ),
+                      pairKey: winSettings.pairKey,
+                      roomId: winSettings.roomId,
+                      senderId: authedId!,
+                      recipientId: targetId,
+                    )
+                  : rawPayload;
               if (payload['frameKind'] == 'ack') {
                 if (dropFirstAck) {
                   dropFirstAck = false;
@@ -141,6 +152,16 @@ void main() {
                       ackAtMs: payload['ackAtMs'] as int,
                     ),
                   );
+                  final tamperedEnvelope = await cipher.sealCloudPayload(
+                    payload: {
+                      ...payload,
+                      'signature': lanSig,
+                    },
+                    pairKey: winSettings.pairKey,
+                    roomId: winSettings.roomId,
+                    senderId: authedId!,
+                    recipientId: targetId,
+                  );
                   clients[targetId]?.add(jsonEncode({
                     'type': 'relay',
                     'protocolVersion': 2,
@@ -148,8 +169,8 @@ void main() {
                     'fromDeviceId': authedId,
                     'targetDeviceId': targetId,
                     'payload': {
-                      ...payload,
-                      'signature': lanSig,
+                      'frameKind': 'sealed_v1',
+                      'envelope': tamperedEnvelope.toJson(),
                     },
                   }));
                   return;
@@ -162,7 +183,7 @@ void main() {
                 'roomId': map['roomId'],
                 'fromDeviceId': authedId,
                 'targetDeviceId': targetId,
-                'payload': payload,
+                'payload': rawPayload,
               }));
             }
           },
