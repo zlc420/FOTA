@@ -1580,25 +1580,29 @@ flutter::EncodableValue FlutterWindow::ReadClipboardPayload(
 
   if (materialize_file && has_hdrop) {
     HANDLE h = ::GetClipboardData(CF_HDROP);
-    std::wstring first_file;
+    std::vector<std::wstring> copied_files;
     if (h != nullptr) {
       HDROP hdrop = static_cast<HDROP>(h);
       UINT count = ::DragQueryFileW(hdrop, 0xFFFFFFFF, nullptr, 0);
-      if (count > 0) {
-        UINT len = ::DragQueryFileW(hdrop, 0, nullptr, 0);
+      UINT limit = count < static_cast<UINT>(kMaxBatchFiles)
+                       ? count
+                       : static_cast<UINT>(kMaxBatchFiles);
+      for (UINT i = 0; i < limit; ++i) {
+        UINT len = ::DragQueryFileW(hdrop, i, nullptr, 0);
         if (len > 0 && len < 32768) {
           std::vector<wchar_t> buf(len + 1, L'\0');
-          if (::DragQueryFileW(hdrop, 0, buf.data(), len + 1) > 0) {
-            first_file.assign(buf.data());
+          if (::DragQueryFileW(hdrop, i, buf.data(), len + 1) > 0) {
+            copied_files.emplace_back(buf.data());
           }
         }
       }
     }
     ::CloseClipboard();
 
-    if (!first_file.empty()) {
+    flutter::EncodableList encoded_files;
+    for (const auto& file_path : copied_files) {
       WIN32_FILE_ATTRIBUTE_DATA attr = {};
-      if (::GetFileAttributesExW(first_file.c_str(), GetFileExInfoStandard,
+      if (::GetFileAttributesExW(file_path.c_str(), GetFileExInfoStandard,
                                  &attr) &&
           (attr.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
         ULARGE_INTEGER ul = {};
@@ -1606,19 +1610,25 @@ flutter::EncodableValue FlutterWindow::ReadClipboardPayload(
         ul.LowPart = attr.nFileSizeLow;
         int64_t byte_size = static_cast<int64_t>(ul.QuadPart);
         if (byte_size >= 0 && byte_size <= kMaxFileBytes) {
-          std::wstring base_name = ExtractBaseFileName(first_file);
+          std::wstring base_name = ExtractBaseFileName(file_path);
           flutter::EncodableMap file_map;
-          file_map[flutter::EncodableValue("type")] =
-              flutter::EncodableValue("file");
           file_map[flutter::EncodableValue("path")] =
-              flutter::EncodableValue(Utf8FromUtf16(first_file.c_str()));
+              flutter::EncodableValue(Utf8FromUtf16(file_path.c_str()));
           file_map[flutter::EncodableValue("fileName")] =
               flutter::EncodableValue(Utf8FromUtf16(base_name.c_str()));
           file_map[flutter::EncodableValue("sizeBytes")] =
               flutter::EncodableValue(byte_size);
-          return flutter::EncodableValue(file_map);
+          encoded_files.push_back(flutter::EncodableValue(file_map));
         }
       }
+    }
+    if (!encoded_files.empty()) {
+      flutter::EncodableMap result_map;
+      result_map[flutter::EncodableValue("type")] =
+          flutter::EncodableValue("files");
+      result_map[flutter::EncodableValue("files")] =
+          flutter::EncodableValue(encoded_files);
+      return flutter::EncodableValue(result_map);
     }
     return flutter::EncodableValue();
   }

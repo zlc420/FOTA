@@ -276,16 +276,24 @@ class ClipboardPayload {
   const ClipboardPayload({
     this.text,
     this.file,
+    this.files = const <SharedFileAttachment>[],
     this.isSelf = false,
     this.hasImageProbe = false,
   });
 
   final String? text;
   final SharedFileAttachment? file;
+  final List<SharedFileAttachment> files;
   final bool isSelf;
   final bool hasImageProbe;
 
-  bool get hasFile => file != null;
+  List<SharedFileAttachment> get allFiles => files.isNotEmpty
+      ? files
+      : (file != null
+          ? <SharedFileAttachment>[file!]
+          : const <SharedFileAttachment>[]);
+
+  bool get hasFile => allFiles.isNotEmpty;
   bool get hasText => text != null && text!.trim().isNotEmpty;
 }
 

@@ -171,6 +171,11 @@ class TransferRouter extends ChangeNotifier {
     _sharedFileBatchSub =
         _platformBridge.sharedFilesBatchStream.listen((sharedFiles) {
       if (_disposed || sharedFiles.isEmpty) return;
+      final lockedId = _activeLockedPeerId;
+      if (lockedId != null && _settings.trustedPeers.containsKey(lockedId)) {
+        unawaited(sendFilesToPeer(lockedId, sharedFiles));
+        return;
+      }
       unawaited(quickDispatchFiles(sharedFiles, waitForPeer: true));
     });
     _shareRejectionSub =
@@ -835,8 +840,108 @@ class TransferRouter extends ChangeNotifier {
     await _reviveTrustedPeersViaProbe();
   }
 
-  /// Probes the last-known LAN address of every paired device that is not
-  /// currently marked reachable and restores it when it answers.
+  String? _activeLockedPeerId;
+  Timer? _desktopPeerProbeTimer;
+  bool _desktopProbeInFlight = false;
+
+  /// Tracks the currently open [PeerTransferPage] target so desktop drag-and-drop
+  /// dispatches files straight to that peer without popping the target picker.
+  void setActivePeerTransferPage(String? peerDeviceId) {
+    _activeLockedPeerId = peerDeviceId;
+  }
+
+  /// Clears [_activeLockedPeerId] only if it still matches [peerDeviceId],
+  /// preventing a disposing route from clobbering a newly opened peer page.
+  void clearActivePeerTransferPage(String peerDeviceId) {
+    if (_activeLockedPeerId == peerDeviceId) {
+      _activeLockedPeerId = null;
+    }
+  }
+
+  /// Reads the native clipboard payload (files / screenshot / text) for desktop
+  /// Ctrl+V paste-to-send shortcuts.
+  Future<ClipboardPayload?> readClipboardPayload({
+    bool materializeFile = true,
+  }) =>
+      _platformBridge.readClipboardPayload(materializeFile: materializeFile);
+
+  void _ensureDesktopKeepaliveProbeTimer() {
+    final isDesktop =
+        PlatformAdapter.currentPlatform == DevicePlatform.windows ||
+            PlatformAdapter.currentPlatform == DevicePlatform.macos;
+    if (!isDesktop || _disposed || _settings.trustedPeers.isEmpty) {
+      _desktopPeerProbeTimer?.cancel();
+      _desktopPeerProbeTimer = null;
+      return;
+    }
+    _desktopPeerProbeTimer ??= Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => unawaited(_probeIdleKnownLanPeers()),
+    );
+  }
+
+  /// Test hook for deterministically running a desktop LAN keepalive probe.
+  Future<void> probeIdleKnownLanPeersForTest() => _probeIdleKnownLanPeers();
+
+  /// Lightweight desktop-side unicast HTTP `/ping` probe against cached LAN
+  /// addresses so Android phones in zero-timer background mode stay online on
+  /// PC without draining phone battery.
+  Future<void> _probeIdleKnownLanPeers() async {
+    if (_disposed || _desktopProbeInFlight || !_lanTransfer.isRunning) return;
+    _desktopProbeInFlight = true;
+    try {
+      final gen = _pairingGeneration;
+      final now = DateTime.now();
+      final candidates = <String, (String, int)>{};
+      for (final id in _settings.trustedPeers.keys) {
+        final known = _lastKnownLan[id];
+        if (known == null) continue;
+        final live = _peers[id];
+        final stale = live == null ||
+            !live.isLanReachable ||
+            live.lanLastSeen == null ||
+            now.difference(live.lanLastSeen!) > const Duration(seconds: 12);
+        if (stale) {
+          candidates[id] = known;
+        }
+      }
+      if (candidates.isEmpty) return;
+      var updatedAny = false;
+      await Future.wait(candidates.entries.map((entry) async {
+        final ok = await _lanTransfer.probePeer(
+          address: entry.value.$1,
+          port: entry.value.$2,
+          expectedDeviceId: entry.key,
+        );
+        if (!ok || _disposed || gen != _pairingGeneration) return;
+        final trusted = _settings.trustedPeers[entry.key];
+        if (trusted == null) return;
+        final existing = _peers[entry.key];
+        final seenNow = DateTime.now();
+        _peers[entry.key] = existing != null
+            ? existing.copyWith(
+                lanAddress: entry.value.$1,
+                lanPort: entry.value.$2,
+                lanLastSeen: seenNow,
+              )
+            : PeerDevice(
+                deviceId: entry.key,
+                deviceName: trusted.displayName,
+                platform: trusted.platform,
+                lanAddress: entry.value.$1,
+                lanPort: entry.value.$2,
+                lanLastSeen: seenNow,
+              );
+        updatedAny = true;
+      }));
+      if (updatedAny && !_disposed) {
+        notifyListeners();
+      }
+    } finally {
+      _desktopProbeInFlight = false;
+    }
+  }
+
   Future<void> _reviveTrustedPeersViaProbe() async {
     final gen = _pairingGeneration;
     final candidates = <String, (String, int)>{};
@@ -2431,6 +2536,7 @@ class TransferRouter extends ChangeNotifier {
       await _cloudRelay.start(snapshot, settingsGeneration: snapshotGen);
     }
 
+    _ensureDesktopKeepaliveProbeTimer();
     notifyListeners();
   }
 
@@ -4001,6 +4107,9 @@ class TransferRouter extends ChangeNotifier {
     _disposed = true;
     _pairingGeneration++;
     _powerTransitionGen++;
+    _desktopPeerProbeTimer?.cancel();
+    _desktopPeerProbeTimer = null;
+    _activeLockedPeerId = null;
     _cancelPausedSessionEvictTimer();
     _pendingAccountInvites.clear();
     for (final timer in _peerLinkResetTimers.values) {

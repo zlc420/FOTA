@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:fota_app/core/config/app_config.dart';
 import 'package:fota_app/core/crypto/payload_cipher.dart';
@@ -16,6 +16,7 @@ import 'package:fota_app/services/router/inbound_guard.dart';
 import 'package:fota_app/services/router/transfer_router.dart';
 import 'package:fota_app/ui/pages/history_page.dart';
 import 'package:fota_app/ui/pages/home_page.dart';
+import 'package:fota_app/ui/pages/peer_transfer_page.dart';
 import 'package:material_ui/material_ui.dart';
 
 AppSettings _makeSettings(String name) => AppSettings(
@@ -978,6 +979,522 @@ void main() {
         expect(directOutcome, equals(CloudSendOutcome.failed));
       },
       timeout: const Timeout(Duration(seconds: 45)),
+    );
+  });
+
+  group('QA Release Gate — 6. UX Power Pack & Desktop Keepalive (v0.4.8)', () {
+    test(
+      '6a. Desktop keepalive probe (probeIdleKnownLanPeersForTest) revives a real-LAN paired peer whose lanLastSeen became stale (>12s)',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp('fota_qa_keepalive_');
+        addTearDown(() => tempDir.delete(recursive: true));
+
+        final pcSettings = _makeSettings('QA-DesktopPC');
+        final phoneSettings = _makeSettings('QA-IdlePhone');
+
+        final pc = TransferRouter(
+          initialSettings: pcSettings,
+          settingsStore: InMemorySettingsStore(pcSettings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/pc_rx',
+          ),
+          autoStart: false,
+        );
+        final phone = TransferRouter(
+          initialSettings: phoneSettings,
+          settingsStore: InMemorySettingsStore(phoneSettings),
+          replayStore: InMemoryReplayStore(),
+          platformBridge: NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/phone_rx',
+          ),
+          autoStart: false,
+        );
+        addTearDown(pc.dispose);
+        addTearDown(phone.dispose);
+
+        await pc.initialize();
+        await phone.initialize();
+
+        await pc.pairWithCode(
+          phone.activePairingCode!.code,
+          extraDiscoveryPorts: [phone.lanDiscoveryBoundPort!],
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+
+        final initialPeer = pc.peerById(phoneSettings.deviceId);
+        expect(initialPeer, isNotNull);
+        expect(initialPeer!.lanLastSeen, isNotNull);
+        final initialSeen = initialPeer.lanLastSeen!;
+
+        // Simulate Android zero-timer background silence > 12s stale threshold.
+        await Future<void>.delayed(const Duration(seconds: 13));
+
+        await pc.probeIdleKnownLanPeersForTest();
+
+        final refreshedPeer = pc.peerById(phoneSettings.deviceId);
+        expect(refreshedPeer, isNotNull);
+        expect(refreshedPeer!.isLanReachable, isTrue);
+        expect(refreshedPeer.lanLastSeen, isNotNull);
+        expect(
+          refreshedPeer.lanLastSeen!.difference(initialSeen).inSeconds,
+          greaterThanOrEqualTo(12),
+        );
+
+        // Verify LAN transfer works seamlessly after keepalive revival.
+        final res = await pc.sendText('Keepalive revived message');
+        expect(res.deliveredCount, equals(1));
+        expect(
+          phone.history.any((r) => r.content == 'Keepalive revived message'),
+          isTrue,
+        );
+      },
+      timeout: const Timeout(Duration(seconds: 30)),
+    );
+
+    testWidgets(
+      '6b. Desktop Ctrl+V on HomePage stages multi-file ClipboardPayload into attachments; '
+      'Shift+Enter does not send while Enter sends',
+      (tester) async {
+        late Directory tempDir;
+        late TransferRouter pc;
+        late TransferRouter phone;
+        late NoopPlatformBridge pcBridge;
+        late SharedFileAttachment att1;
+        late SharedFileAttachment att2;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('fota_qa_home_keys_');
+          final f1 = File('${tempDir.path}/paste_a.txt');
+          final f2 = File('${tempDir.path}/paste_b.png');
+          await f1.writeAsString('file A content');
+          await f2.writeAsBytes(List<int>.filled(512, 0x89));
+          att1 = SharedFileAttachment(
+            path: f1.path,
+            fileName: 'paste_a.txt',
+            sizeBytes: await f1.length(),
+            mimeType: 'text/plain',
+          );
+          att2 = SharedFileAttachment(
+            path: f2.path,
+            fileName: 'paste_b.png',
+            sizeBytes: await f2.length(),
+            mimeType: 'image/png',
+          );
+
+          final pcSettings = _makeSettings('QA-KeyPC');
+          final phoneSettings = _makeSettings('QA-KeyPhone');
+          pcBridge = NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/pc_rx',
+          );
+
+          pc = TransferRouter(
+            initialSettings: pcSettings,
+            settingsStore: InMemorySettingsStore(pcSettings),
+            replayStore: InMemoryReplayStore(),
+            platformBridge: pcBridge,
+            autoStart: false,
+          );
+          phone = TransferRouter(
+            initialSettings: phoneSettings,
+            settingsStore: InMemorySettingsStore(phoneSettings),
+            replayStore: InMemoryReplayStore(),
+            platformBridge: NoopPlatformBridge(
+              defaultReceiveDirectory: '${tempDir.path}/phone_rx',
+            ),
+            autoStart: false,
+          );
+
+          await pc.initialize();
+          await phone.initialize();
+          await pc.pairWithCode(
+            phone.activePairingCode!.code,
+            extraDiscoveryPorts: [phone.lanDiscoveryBoundPort!],
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+        });
+
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            pc.dispose();
+            phone.dispose();
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: HomePage(
+                router: pc,
+                showDesktopOptionsOverride: true,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1) Ctrl+V stages multi-file ClipboardPayload into HomePage attachments.
+        pcBridge.nextMaterializedClipboardPayload = ClipboardPayload(
+          file: att1,
+          files: [att1, att2],
+        );
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.keyV);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.keyV);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        await tester.pumpAndSettle();
+
+        expect(find.text('paste_a.txt 等 2 个文件'), findsOneWidget);
+        expect(find.text('发送文件 (2)'), findsOneWidget);
+
+        // 2) Focus text composer, type text, press Shift+Enter -> must NOT send!
+        final composer = find.byKey(const ValueKey('composer_text_field'));
+        await tester.tap(composer);
+        await tester.pumpAndSettle();
+        await tester.enterText(composer, 'Hello via Enter');
+        await tester.pumpAndSettle();
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 150)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          phone.history.any((r) => r.content == 'Hello via Enter'),
+          isFalse,
+          reason: 'Shift+Enter must NOT trigger send',
+        );
+
+        // 3) Press plain Enter with text + staged pasted files -> hands off both
+        // to pendingTargetSelections (unified target picker) and clears composer!
+        final tf = tester.widget<TextField>(composer);
+        expect(tf.focusNode?.hasFocus, isTrue, reason: 'composer must have focus');
+        expect(tf.controller?.text, equals('Hello via Enter'));
+        expect(
+          tf.controller?.value.isComposingRangeValid,
+          isFalse,
+          reason: 'composing range should be invalid after enterText',
+        );
+        expect(HardwareKeyboard.instance.isShiftPressed, isFalse);
+        expect(HardwareKeyboard.instance.isControlPressed, isFalse);
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 50)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          tf.controller?.text,
+          isEmpty,
+          reason: 'Enter should have triggered _sendPrimaryAction() and cleared composer',
+        );
+        expect(pc.pendingTargetSelections.length, equals(2));
+        expect(
+          pc.pendingTargetSelections.any((s) => s.text == 'Hello via Enter'),
+          isTrue,
+        );
+        expect(
+          pc.pendingTargetSelections.any(
+            (s) =>
+                s.files.map((f) => f.fileName).toList().join(',') ==
+                'paste_a.txt,paste_b.png',
+          ),
+          isTrue,
+        );
+
+        // 4) Text-only Shift+Enter does NOT send, while plain Enter dispatches!
+        await tester.enterText(composer, 'Direct Enter Send');
+        await tester.pumpAndSettle();
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 80)),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          pc.pendingTargetSelections.any((s) => s.text == 'Direct Enter Send'),
+          isFalse,
+        );
+        expect(
+          phone.history.any((r) => r.content == 'Direct Enter Send'),
+          isFalse,
+        );
+
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 80)),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          pc.pendingTargetSelections.any((s) => s.text == 'Direct Enter Send') ||
+              phone.history.any((r) => r.content == 'Direct Enter Send'),
+          isTrue,
+        );
+      },
+    );
+
+    testWidgets(
+      '6c. Desktop Ctrl+V and drag-and-drop (sharedFilesBatchStream) on PeerTransferPage '
+      'deliver directly to the locked peer without opening the target picker',
+      (tester) async {
+        late Directory tempDir;
+        late TransferRouter pc;
+        late TransferRouter phone1;
+        late TransferRouter phone2;
+        late NoopPlatformBridge pcBridge;
+        late AppSettings phone1Settings;
+        late SharedFileAttachment pastedAtt;
+        late SharedFileAttachment droppedAtt;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('fota_qa_peer_drop_');
+          final pastedFile = File('${tempDir.path}/pasted_locked.txt');
+          final droppedFile = File('${tempDir.path}/dropped_locked.pdf');
+          await pastedFile.writeAsString('pasted to phone1 only');
+          await droppedFile.writeAsBytes(List<int>.filled(1024, 0x55));
+
+          pastedAtt = SharedFileAttachment(
+            path: pastedFile.path,
+            fileName: 'pasted_locked.txt',
+            sizeBytes: await pastedFile.length(),
+            mimeType: 'text/plain',
+          );
+          droppedAtt = SharedFileAttachment(
+            path: droppedFile.path,
+            fileName: 'dropped_locked.pdf',
+            sizeBytes: await droppedFile.length(),
+            mimeType: 'application/pdf',
+          );
+
+          final pcSettings = _makeSettings('QA-PeerDropPC');
+          phone1Settings = _makeSettings('QA-LockedPhone1');
+          final phone2Settings = _makeSettings('QA-OtherPhone2');
+
+          pcBridge = NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/pc_rx',
+          );
+
+          pc = TransferRouter(
+            initialSettings: pcSettings,
+            settingsStore: InMemorySettingsStore(pcSettings),
+            replayStore: InMemoryReplayStore(),
+            platformBridge: pcBridge,
+            autoStart: false,
+          );
+          phone1 = TransferRouter(
+            initialSettings: phone1Settings,
+            settingsStore: InMemorySettingsStore(phone1Settings),
+            replayStore: InMemoryReplayStore(),
+            platformBridge: NoopPlatformBridge(
+              defaultReceiveDirectory: '${tempDir.path}/p1_rx',
+            ),
+            autoStart: false,
+          );
+          phone2 = TransferRouter(
+            initialSettings: phone2Settings,
+            settingsStore: InMemorySettingsStore(phone2Settings),
+            replayStore: InMemoryReplayStore(),
+            platformBridge: NoopPlatformBridge(
+              defaultReceiveDirectory: '${tempDir.path}/p2_rx',
+            ),
+            autoStart: false,
+          );
+
+          await pc.initialize();
+          await phone1.initialize();
+          await phone2.initialize();
+
+          // Pair PC with TWO peers so target ambiguity would normally trigger picker!
+          await pc.pairWithCode(
+            phone1.activePairingCode!.code,
+            extraDiscoveryPorts: [phone1.lanDiscoveryBoundPort!],
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+          await pc.pairWithCode(
+            phone2.activePairingCode!.code,
+            extraDiscoveryPorts: [phone2.lanDiscoveryBoundPort!],
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+        });
+
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            pc.dispose();
+            phone1.dispose();
+            phone2.dispose();
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PeerTransferPage(
+              router: pc,
+              peerDeviceId: phone1Settings.deviceId,
+              showDesktopOptionsOverride: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1) Ctrl+V on PeerTransferPage sends directly to locked phone1 only.
+        pcBridge.nextMaterializedClipboardPayload = ClipboardPayload(
+          file: pastedAtt,
+          files: [pastedAtt],
+        );
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+        await tester.sendKeyDownEvent(LogicalKeyboardKey.keyV);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.keyV);
+        await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 100)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (phone1.history.any((r) => r.fileName == 'pasted_locked.txt')) {
+            break;
+          }
+        }
+
+        expect(
+          phone1.history.any((r) => r.fileName == 'pasted_locked.txt'),
+          isTrue,
+        );
+        expect(
+          phone2.history.any((r) => r.fileName == 'pasted_locked.txt'),
+          isFalse,
+        );
+
+        // 2) Drag-and-drop (sharedFilesBatchStream) sends directly to locked phone1
+        // without opening the target picker!
+        pcBridge.pushSharedFilesForTest([droppedAtt]);
+        for (var i = 0; i < 40; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 100)),
+          );
+          await tester.pump(const Duration(milliseconds: 50));
+          if (phone1.history.any((r) => r.fileName == 'dropped_locked.pdf')) {
+            break;
+          }
+        }
+
+        expect(pc.activeTargetSelection, isNull);
+        expect(
+          phone1.history.any((r) => r.fileName == 'dropped_locked.pdf'),
+          isTrue,
+        );
+        expect(
+          phone2.history.any((r) => r.fileName == 'dropped_locked.pdf'),
+          isFalse,
+        );
+      },
+    );
+
+    testWidgets(
+      '6d. Tapping a received file bubble (peer_bubble_<id>) on PeerTransferPage triggers exportOrRevealReceivedFile',
+      (tester) async {
+        late Directory tempDir;
+        late TransferRouter phone;
+        late TransferRouter pc;
+        late NoopPlatformBridge pcBridge;
+        late AppSettings phoneSettings;
+        late TransferRecord receivedRecord;
+
+        await tester.runAsync(() async {
+          tempDir = await Directory.systemTemp.createTemp('fota_qa_bubble_tap_');
+          final srcFile = File('${tempDir.path}/bubble_doc.pdf');
+          await srcFile.writeAsBytes(List<int>.filled(1024, 0x33));
+
+          phoneSettings = _makeSettings('QA-BubblePhone');
+          final pcSettings = _makeSettings('QA-BubblePC');
+          pcBridge = NoopPlatformBridge(
+            defaultReceiveDirectory: '${tempDir.path}/pc_rx',
+          );
+
+          phone = TransferRouter(
+            initialSettings: phoneSettings,
+            settingsStore: InMemorySettingsStore(phoneSettings),
+            replayStore: InMemoryReplayStore(),
+            platformBridge: NoopPlatformBridge(
+              defaultReceiveDirectory: '${tempDir.path}/phone_rx',
+            ),
+            autoStart: false,
+          );
+          pc = TransferRouter(
+            initialSettings: pcSettings,
+            settingsStore: InMemorySettingsStore(pcSettings),
+            replayStore: InMemoryReplayStore(),
+            platformBridge: pcBridge,
+            autoStart: false,
+          );
+
+          await phone.initialize();
+          await pc.initialize();
+
+          await phone.pairWithCode(
+            pc.activePairingCode!.code,
+            extraDiscoveryPorts: [pc.lanDiscoveryBoundPort!],
+          );
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+
+          final res = await phone.sendFile(srcFile);
+          expect(res.deliveredCount, equals(1));
+          receivedRecord = pc.history.firstWhere(
+            (r) =>
+                r.direction == TransferDirection.received &&
+                r.fileName == 'bubble_doc.pdf',
+          );
+          expect(receivedRecord.savedPath, isNotNull);
+        });
+
+        addTearDown(() async {
+          await tester.runAsync(() async {
+            phone.dispose();
+            pc.dispose();
+            if (await tempDir.exists()) {
+              await tempDir.delete(recursive: true);
+            }
+          });
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            home: PeerTransferPage(
+              router: pc,
+              peerDeviceId: phoneSettings.deviceId,
+              showDesktopOptionsOverride: true,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final bubbleFinder =
+            find.byKey(ValueKey('peer_bubble_${receivedRecord.id}'));
+        expect(bubbleFinder, findsOneWidget);
+
+        await tester.tap(bubbleFinder);
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 100)),
+        );
+        await tester.pumpAndSettle();
+
+        expect(pcBridge.lastExportedSourcePath, equals(receivedRecord.savedPath));
+      },
     );
   });
 }
