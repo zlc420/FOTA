@@ -266,7 +266,11 @@ jobs:
 
           echo "signing_mode=$SIGNING_MODE" >> "$GITHUB_OUTPUT"
 
-          flutter build apk --release --split-per-abi "--dart-define=FOTA_OFFICIAL_RELAY_URL=${OFFICIAL_RELAY_URL}"
+          if [ -n "${OFFICIAL_RELAY_URL:-}" ]; then
+            flutter build apk --release --split-per-abi "--dart-define=FOTA_OFFICIAL_RELAY_URL=${OFFICIAL_RELAY_URL}"
+          else
+            flutter build apk --release --split-per-abi
+          fi
           rm -f android/key.properties "$KEYSTORE_PATH"
 
           AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | sort -V | tail -n 1)
@@ -327,7 +331,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           flutter pub get
-          flutter build windows --release "--dart-define=FOTA_OFFICIAL_RELAY_URL=$($env:OFFICIAL_RELAY_URL)"
+          if ($env:OFFICIAL_RELAY_URL) {
+            flutter build windows --release "--dart-define=FOTA_OFFICIAL_RELAY_URL=$($env:OFFICIAL_RELAY_URL)"
+          } else {
+            flutter build windows --release
+          }
 
       - name: Stage and compress Windows x64 Release zip
         shell: pwsh

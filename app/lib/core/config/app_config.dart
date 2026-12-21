@@ -6,10 +6,15 @@ import '../models/models.dart';
 
 class ProtocolConstants {
   static const int protocolVersion = 2;
-  static const String officialRelayUrl = String.fromEnvironment(
+  static const String _envOfficialRelayUrl = String.fromEnvironment(
     'FOTA_OFFICIAL_RELAY_URL',
-    defaultValue: 'wss://fota-relay-zlc.fly.dev/ws',
+    defaultValue: '',
   );
+  static const String defaultOfficialRelayUrl =
+      'wss://fota-relay-zlc.fly.dev/ws';
+  static String get officialRelayUrl => _envOfficialRelayUrl.trim().isNotEmpty
+      ? _envOfficialRelayUrl.trim()
+      : defaultOfficialRelayUrl;
   static const int defaultDiscoveryPort = 53317;
   static const int defaultHttpPort = 53318;
   static const int maxLanBodyBytes = 1 * 1024 * 1024; // 1 MiB
