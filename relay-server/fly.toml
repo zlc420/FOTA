@@ -1,0 +1,38 @@
+app = 'fota-relay-zlc'
+primary_region = 'nrt'
+
+[build]
+  dockerfile = 'Dockerfile'
+
+[env]
+  PORT = '8443'
+  ALLOW_INSECURE_WS = 'true'
+  STATE_FILE = '/data/relay-state.json'
+  ACCOUNT_STATE_FILE = '/data/account-state.json'
+  SERVER_KEY_FILE = '/data/server-key.hex'
+  INBOX_STATE_FILE = '/data/inbox-state.json'
+  INBOX_TTL = '72h'
+  TRUSTED_PROXY_CIDRS = 'fdaa::/16,172.16.0.0/12,10.0.0.0/8'
+
+[http_service]
+  internal_port = 8443
+  force_https = true
+  auto_stop_machines = 'off'
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = '30s'
+    timeout = '5s'
+    grace_period = '10s'
+    method = 'GET'
+    path = '/healthz'
+
+[[mounts]]
+  source = 'fota_data'
+  destination = '/data'
+  initial_size = '1gb'
+
+[[vm]]
+  size = 'shared-cpu-1x'
+  memory = '256mb'

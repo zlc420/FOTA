@@ -674,18 +674,26 @@ void main() {
         expect(a.history.any((r) => r.content == 'Mesh: C->all'), isTrue);
         expect(b.history.any((r) => r.content == 'Mesh: C->all'), isTrue);
 
-        // Step 4: Unpair C on A -> A rotates (roomId, pairKey), clears active pairing code,
-        // and C can NO LONGER send to A!
+        // Step 4: Unpair ONLY C on A (v0.4.10) -> A removes ONLY C while keeping B
+        // paired and online! C can NO LONGER send to A, while A <-> B keep working.
         final oldPairingCode = a.activePairingCode?.code;
         await a.unpairPeer(cSettings.deviceId);
         await Future<void>.delayed(const Duration(milliseconds: 150));
 
-        expect(a.settings.roomId, isNot(equals(origRoomId)));
-        expect(a.settings.pairKey, isNot(equals(origPairKey)));
-        expect(a.settings.trustedPeers, isEmpty);
+        expect(a.settings.trustedPeers.containsKey(cSettings.deviceId), isFalse);
+        expect(a.settings.trustedPeers.containsKey(bSettings.deviceId), isTrue,
+            reason: 'Unpairing C must NOT remove other paired peer B!');
+        expect(a.settings.roomId, equals(origRoomId));
+        expect(a.settings.pairKey, equals(origPairKey));
         if (oldPairingCode != null) {
           expect(a.activePairingCode?.code, isNot(equals(oldPairingCode)));
         }
+
+        // B stays online and A <-> B continue exchanging messages seamlessly!
+        expect((await a.sendText('After unpair C: A->B')).deliveredCount, equals(1));
+        expect(b.history.any((r) => r.content == 'After unpair C: A->B'), isTrue);
+        expect((await b.sendText('After unpair C: B->A', target: b.peers.firstWhere((p) => p.deviceId == aSettings.deviceId))).deliveredCount, equals(1));
+        expect(a.history.any((r) => r.content == 'After unpair C: B->A'), isTrue);
 
         // C attempts to send directly to A (still holding stale peer entry / old roomKey).
         final staleTargetA = c.peers.where((p) => p.deviceId == aSettings.deviceId).firstOrNull;
@@ -702,6 +710,13 @@ void main() {
           isFalse,
           reason: 'Unpaired peer C must NOT be able to deliver messages to A!',
         );
+
+        // Step 5: Unpair the LAST remaining peer B on A -> rotates (roomId, pairKey) & empties trustedPeers.
+        await a.unpairPeer(bSettings.deviceId);
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        expect(a.settings.trustedPeers, isEmpty);
+        expect(a.settings.roomId, isNot(equals(origRoomId)));
+        expect(a.settings.pairKey, isNot(equals(origPairKey)));
       },
     );
   });

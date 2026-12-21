@@ -8,7 +8,7 @@ class ProtocolConstants {
   static const int protocolVersion = 2;
   static const String officialRelayUrl = String.fromEnvironment(
     'FOTA_OFFICIAL_RELAY_URL',
-    defaultValue: '',
+    defaultValue: 'wss://fota-relay-zlc.fly.dev/ws',
   );
   static const int defaultDiscoveryPort = 53317;
   static const int defaultHttpPort = 53318;

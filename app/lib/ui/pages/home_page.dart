@@ -621,9 +621,10 @@ class _HomePageState extends State<HomePage> {
               Row(
                 children: [
                   Expanded(
+                    flex: 9,
                     child: SizedBox(
                       height: 44,
-                      child: FilledButton.tonalIcon(
+                      child: FilledButton.tonal(
                         key: const ValueKey('home_pick_photo_btn'),
                         style: FilledButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -631,24 +632,31 @@ class _HomePageState extends State<HomePage> {
                         onPressed: _sending
                             ? null
                             : () => _pickFile(kind: PickFileKind.image),
-                        icon: const Icon(
-                          Icons.photo_library_outlined,
-                          size: 16,
-                        ),
-                        label: const Text(
-                          '传照片',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 13),
+                        child: const FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.photo_library_outlined, size: 15),
+                              SizedBox(width: 4),
+                              Text(
+                                '传照片',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: TextStyle(fontSize: 12.5),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
                   const SizedBox(width: 6),
                   Expanded(
+                    flex: 10,
                     child: SizedBox(
                       height: 44,
-                      child: OutlinedButton.icon(
+                      child: OutlinedButton(
                         key: const ValueKey('home_pick_file_btn'),
                         style: OutlinedButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -656,32 +664,51 @@ class _HomePageState extends State<HomePage> {
                         onPressed: _sending
                             ? null
                             : () => _pickFile(kind: PickFileKind.any),
-                        icon: const Icon(Icons.attach_file_rounded, size: 16),
-                        label: Text(
-                          hasFiles ? '添加文件' : '选择文件',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(Icons.attach_file_rounded, size: 15),
+                              const SizedBox(width: 4),
+                              Text(
+                                hasFiles ? '添加文件' : '选择文件',
+                                maxLines: 1,
+                                softWrap: false,
+                                style: const TextStyle(fontSize: 12.5),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
                   const SizedBox(width: 6),
                   Expanded(
+                    flex: 12,
                     child: SizedBox(
                       height: 44,
-                      child: FilledButton.icon(
+                      child: FilledButton(
                         key: const ValueKey('home_primary_send_btn'),
                         style: FilledButton.styleFrom(
                           padding: const EdgeInsets.symmetric(horizontal: 6),
                         ),
                         onPressed: _sending ? null : _sendPrimaryAction,
-                        icon: Icon(primaryIcon, size: 16),
-                        label: Text(
-                          primaryLabel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 13),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(primaryIcon, size: 15),
+                              const SizedBox(width: 4),
+                              Text(
+                                primaryLabel,
+                                maxLines: 1,
+                                softWrap: false,
+                                style: const TextStyle(fontSize: 12.5),
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -718,8 +745,8 @@ class _HomePageState extends State<HomePage> {
                         visualDensity: VisualDensity.compact,
                       ),
                       onPressed: () => showPairingBottomSheet(context, router),
-                      icon: const Icon(Icons.sync_rounded, size: 17),
-                      label: const Text('重新配对'),
+                      icon: const Icon(Icons.add_link_rounded, size: 17),
+                      label: const Text('添加设备'),
                     ),
                 ],
               ),
@@ -835,11 +862,36 @@ class _HomePageState extends State<HomePage> {
                       }
                     },
                     onUnpair: () async {
-                      await router.unpairPeer(trustedList[i].deviceId);
+                      final peer = trustedList[i];
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (dialogCtx) => AlertDialog(
+                          title: const Text('解除配对'),
+                          content: Text(
+                            trustedList.length > 1
+                                ? '确定解除与「${peer.displayName}」的配对吗？其他已配对设备不受影响。'
+                                : '确定解除与「${peer.displayName}」的配对吗？',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () =>
+                                  Navigator.of(dialogCtx).pop(false),
+                              child: const Text('取消'),
+                            ),
+                            FilledButton(
+                              onPressed: () =>
+                                  Navigator.of(dialogCtx).pop(true),
+                              child: const Text('解除配对'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed != true || !context.mounted) return;
+                      await router.unpairPeer(peer.deviceId);
                       if (!context.mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
-                          content: Text('已解除与「${trustedList[i].displayName}」的配对'),
+                          content: Text('已解除与「${peer.displayName}」的配对'),
                         ),
                       );
                     },

@@ -458,23 +458,27 @@ func extractClientIP(r *http.Request, trustedProxies []*net.IPNet) string {
 
 	clientIP := remoteIP
 	if len(trustedProxies) > 0 && isTrustedProxyIP(remoteIP, trustedProxies) {
-		var hops []string
-		for _, hdr := range r.Header.Values("X-Forwarded-For") {
-			for _, part := range strings.Split(hdr, ",") {
-				if trimmed := strings.TrimSpace(part); trimmed != "" {
-					hops = append(hops, trimmed)
+		if flyIP := net.ParseIP(strings.TrimSpace(r.Header.Get("Fly-Client-IP"))); flyIP != nil {
+			clientIP = flyIP
+		} else {
+			var hops []string
+			for _, hdr := range r.Header.Values("X-Forwarded-For") {
+				for _, part := range strings.Split(hdr, ",") {
+					if trimmed := strings.TrimSpace(part); trimmed != "" {
+						hops = append(hops, trimmed)
+					}
 				}
 			}
-		}
-		for i := len(hops) - 1; i >= 0; i-- {
-			hopIP := net.ParseIP(hops[i])
-			if hopIP == nil {
-				// Stop at malformed hop rather than trusting spoofed entries to its left.
-				break
-			}
-			if !isTrustedProxyIP(hopIP, trustedProxies) {
-				clientIP = hopIP
-				break
+			for i := len(hops) - 1; i >= 0; i-- {
+				hopIP := net.ParseIP(hops[i])
+				if hopIP == nil {
+					// Stop at malformed hop rather than trusting spoofed entries to its left.
+					break
+				}
+				if !isTrustedProxyIP(hopIP, trustedProxies) {
+					clientIP = hopIP
+					break
+				}
 			}
 		}
 	}
