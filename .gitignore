@@ -32,3 +32,6 @@ relay-server/bin/
 relay-server/fota-relay
 relay-server/fota-relay.exe
 *.out
+
+# Local release build outputs
+dist/
