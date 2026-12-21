@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -85,6 +86,18 @@ func parseEnvDuration(name string, fallback time.Duration) time.Duration {
 	return d
 }
 
+func parseEnvInt64(name string, fallback int64) int64 {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || v <= 0 {
+		return fallback
+	}
+	return v
+}
+
 func parseEnvCSV(name string) []string {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
@@ -102,33 +115,34 @@ func parseEnvCSV(name string) []string {
 
 func DefaultHubConfig() HubConfig {
 	return HubConfig{
-		MaxRooms:           1000,
-		MaxMembersPerRoom:  32,
-		MaxClientsPerRoom:  32,
-		MaxTotalClients:    2000,
-		MaxPendingAuth:     128,
-		MaxMessageBytes:    1 * 1024 * 1024, // 1 MiB
-		SendQueueSize:      64,
-		SendQueueMaxBytes:  2 * 1024 * 1024, // 2 MiB queued per client
-		AuthTimeout:        5 * time.Second,
-		WriteTimeout:       5 * time.Second,
-		PingInterval:       25 * time.Second,
-		RateLimitPerSec:    30,
-		RateBurst:          60,
-		AuthRatePerSec:     20,
-		AuthBurst:          40,
-		StateFilePath:      os.Getenv("STATE_FILE"),
-		TrustedProxyCIDRs:  parseEnvCSV("TRUSTED_PROXY_CIDRS"),
-		AccountStateFile:   os.Getenv("ACCOUNT_STATE_FILE"),
-		ServerKeyFile:      os.Getenv("SERVER_KEY_FILE"),
-		SMTPHost:           os.Getenv("SMTP_HOST"),
-		SMTPPort:           os.Getenv("SMTP_PORT"),
-		SMTPUser:           os.Getenv("SMTP_USER"),
-		SMTPPass:           os.Getenv("SMTP_PASS"),
-		SMTPFrom:           os.Getenv("SMTP_FROM"),
-		InboxStateFile:     os.Getenv("INBOX_STATE_FILE"),
-		InboxTTL:           parseEnvDuration("INBOX_TTL", defaultInboxTTL),
-		InboxFlushInterval: defaultInboxFlushInterval,
+		MaxRooms:            10000,
+		MaxMembersPerRoom:   32,
+		MaxClientsPerRoom:   32,
+		MaxTotalClients:     2000,
+		MaxPendingAuth:      128,
+		MaxMessageBytes:     1 * 1024 * 1024, // 1 MiB
+		SendQueueSize:       64,
+		SendQueueMaxBytes:   2 * 1024 * 1024, // 2 MiB queued per client
+		AuthTimeout:         5 * time.Second,
+		WriteTimeout:        5 * time.Second,
+		PingInterval:        25 * time.Second,
+		RateLimitPerSec:     200,
+		RateBurst:           400,
+		AuthRatePerSec:      20,
+		AuthBurst:           40,
+		StateFilePath:       os.Getenv("STATE_FILE"),
+		TrustedProxyCIDRs:   parseEnvCSV("TRUSTED_PROXY_CIDRS"),
+		AccountStateFile:    os.Getenv("ACCOUNT_STATE_FILE"),
+		ServerKeyFile:       os.Getenv("SERVER_KEY_FILE"),
+		SMTPHost:            os.Getenv("SMTP_HOST"),
+		SMTPPort:            os.Getenv("SMTP_PORT"),
+		SMTPUser:            os.Getenv("SMTP_USER"),
+		SMTPPass:            os.Getenv("SMTP_PASS"),
+		SMTPFrom:            os.Getenv("SMTP_FROM"),
+		InboxStateFile:      os.Getenv("INBOX_STATE_FILE"),
+		InboxTTL:            parseEnvDuration("INBOX_TTL", defaultInboxTTL),
+		InboxFlushInterval:  defaultInboxFlushInterval,
+		InboxMaxGlobalBytes: parseEnvInt64("INBOX_MAX_GLOBAL_BYTES", inboxMaxGlobalBytes),
 	}
 }
 

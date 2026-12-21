@@ -77,9 +77,6 @@ class FotaClipProvider : ContentProvider() {
         mimeTypeFilter: String,
         opts: Bundle?
     ): AssetFileDescriptor? {
-        if (mimeTypeFilter != "*/*") {
-            throw FileNotFoundException("Only */* is supported by FotaClipProvider")
-        }
         return super.openTypedAssetFile(uri, mimeTypeFilter, opts)
     }
 

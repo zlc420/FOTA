@@ -1456,7 +1456,7 @@ class TransferRouter extends ChangeNotifier {
     }
     if (payload != null && payload.hasFile) {
       await quickDispatchFiles(
-        <SharedFileAttachment>[payload.file!],
+        payload.allFiles,
         waitForPeer: false,
       );
       return;
@@ -2527,7 +2527,8 @@ class TransferRouter extends ChangeNotifier {
       return;
     }
 
-    if (snapshot.routePreference == TransferRoutePreference.lanOnly) {
+    if (snapshot.routePreference == TransferRoutePreference.lanOnly ||
+        snapshot.trustedPeers.isEmpty) {
       await _cloudRelay.stop();
       _cloudConnected = false;
       _statusMessage = null;
@@ -2594,24 +2595,31 @@ class TransferRouter extends ChangeNotifier {
     if (_storageError != null) {
       throw _storageError!;
     }
-    await _settingsStore.save(updated);
-
     final prev = _settings;
-    final pairingChanged = prev.roomId != updated.roomId ||
-        prev.pairKey != updated.pairKey ||
-        prev.routePreference != updated.routePreference;
-    final peersChanged = !_sameTrustedPeers(prev.trustedPeers, updated.trustedPeers);
-    final networkConfigChanged = pairingChanged ||
-        prev.deviceName != updated.deviceName ||
-        prev.relayUrl != updated.relayUrl ||
-        prev.discoveryPort != updated.discoveryPort ||
-        prev.httpPort != updated.httpPort ||
-        peersChanged;
-    final desktopConfigChanged = prev.minimizeToTray != updated.minimizeToTray ||
-        prev.enableGlobalHotkey != updated.enableGlobalHotkey;
-    final autoStartChanged = prev.autoStartOnBoot != updated.autoStartOnBoot;
+    final relayUrlChanged = prev.relayUrl != updated.relayUrl;
+    final effectiveUpdated = relayUrlChanged
+        ? updated.copyWith(accountEmail: '', accountToken: '')
+        : updated;
+    await _settingsStore.save(effectiveUpdated);
 
-    _settings = updated;
+    final pairingChanged = prev.roomId != effectiveUpdated.roomId ||
+        prev.pairKey != effectiveUpdated.pairKey ||
+        prev.routePreference != effectiveUpdated.routePreference;
+    final peersChanged =
+        !_sameTrustedPeers(prev.trustedPeers, effectiveUpdated.trustedPeers);
+    final networkConfigChanged = pairingChanged ||
+        prev.deviceName != effectiveUpdated.deviceName ||
+        relayUrlChanged ||
+        prev.discoveryPort != effectiveUpdated.discoveryPort ||
+        prev.httpPort != effectiveUpdated.httpPort ||
+        peersChanged;
+    final desktopConfigChanged =
+        prev.minimizeToTray != effectiveUpdated.minimizeToTray ||
+        prev.enableGlobalHotkey != effectiveUpdated.enableGlobalHotkey;
+    final autoStartChanged =
+        prev.autoStartOnBoot != effectiveUpdated.autoStartOnBoot;
+
+    _settings = effectiveUpdated;
     if (pairingChanged) {
       _pairingGeneration++;
       _peers.clear();
@@ -2623,20 +2631,20 @@ class TransferRouter extends ChangeNotifier {
       await _inboundFileCoordinator.abortAllSessions();
     } else if (peersChanged) {
       _partialClipboardDeliveredPeers.removeWhere(
-        (id) => !updated.trustedPeers.containsKey(id),
+        (id) => !effectiveUpdated.trustedPeers.containsKey(id),
       );
       _lanTransfer.abortActiveOutboundTransfers();
       _cloudRelay.abortActiveOutboundTransfers();
     }
     if (desktopConfigChanged) {
       await _platformBridge.configureDesktopIntegration(
-        minimizeToTray: updated.minimizeToTray,
-        enableGlobalHotkey: updated.enableGlobalHotkey,
+        minimizeToTray: effectiveUpdated.minimizeToTray,
+        enableGlobalHotkey: effectiveUpdated.enableGlobalHotkey,
       );
     }
     if (!skipAutoStartPlatformSync && autoStartChanged) {
       await _platformBridge.configureAutoStart(
-        enabled: updated.autoStartOnBoot,
+        enabled: effectiveUpdated.autoStartOnBoot,
         requestPermission: false,
       );
     }
@@ -2645,11 +2653,11 @@ class TransferRouter extends ChangeNotifier {
       await startServices();
     } else {
       _lanTransfer.syncSettingsSnapshot(
-        updated,
+        effectiveUpdated,
         expectedGeneration: _pairingGeneration,
       );
       _cloudRelay.syncSettingsSnapshot(
-        updated,
+        effectiveUpdated,
         expectedGeneration: _pairingGeneration,
       );
       notifyListeners();
@@ -2873,7 +2881,6 @@ class TransferRouter extends ChangeNotifier {
         )..remove(deviceId);
 
         if (remainingPeers.isEmpty) {
-          _cloudRelay.sendRevokePeer(deviceId);
           _peers.clear();
           _lastKnownLan.clear();
           _lanDiscovery.clearAddressHints();
@@ -3804,7 +3811,7 @@ class TransferRouter extends ChangeNotifier {
         _cloudConnected) {
       final livePeer = _peers[peer.deviceId];
       final peerCloudOnline = peer.cloudOnline || (livePeer?.cloudOnline ?? false);
-      final useOfflineInbox = !peer.isLanReachable && !peerCloudOnline;
+      final useOfflineInbox = !peerCloudOnline;
       final cloudOutcome = await _cloudRelay.sendTextRelayWithAck(
         settings: snapshotSettings,
         expectedGeneration: sendGen,
@@ -3982,6 +3989,19 @@ class TransferRouter extends ChangeNotifier {
       if (preparedFile.totalBytes > ProtocolConstants.maxCloudFileBytes) {
         _lastSendFailureReason =
             '云端中转单文件上限 200 MB，大文件请在同一 Wi-Fi 下通过局域网直连发送';
+        _updateRecordStatus(
+          transferId,
+          channel: TransportChannel.cloud,
+          status: DeliveryStatus.failed,
+        );
+        _setPeerLinkState(
+          peer.deviceId,
+          PeerLinkState(
+            phase: PeerLinkPhase.failed,
+            activeFileName: preparedFile.sanitizedFileName,
+            channel: TransportChannel.cloud,
+          ),
+        );
         return (DeliveryStatus.failed, TransportChannel.cloud);
       }
       final cloudOutcome = await _cloudRelay.sendFileRelayWithAck(
@@ -4077,18 +4097,57 @@ class TransferRouter extends ChangeNotifier {
       return const SendResult(message: '剪贴板内容来自 FOTA 刚接收的文件，已跳过回发');
     }
     if (payload != null && payload.hasFile) {
-      final file = payload.file!;
+      final allFiles = payload.allFiles;
       if (target != null) {
         return sendFilesToPeer(
           target.deviceId,
-          <SharedFileAttachment>[file],
+          allFiles,
         );
       }
-      return sendFile(
-        File(file.path),
-        preferredFileName: file.fileName,
-        mimeHint: file.mimeType,
-      );
+      if (allFiles.length == 1) {
+        final file = allFiles.first;
+        return sendFile(
+          File(file.path),
+          preferredFileName: file.fileName,
+          mimeHint: file.mimeType,
+        );
+      }
+      final batchId =
+          _registerOutboundProtectedPaths(allFiles.map((f) => f.path));
+      try {
+        var delivered = 0;
+        var failed = 0;
+        final deliveredPeerIds = <String>{};
+        for (final file in allFiles) {
+          if (_disposed) break;
+          final res = await sendFile(
+            File(file.path),
+            preferredFileName: file.fileName,
+            mimeHint: file.mimeType,
+          );
+          deliveredPeerIds.addAll(res.deliveredPeerIds);
+          if (res.deliveredCount > 0 && res.failedCount == 0) {
+            delivered++;
+          } else {
+            failed++;
+          }
+        }
+        if (failed == 0) {
+          return SendResult(
+            message: '已发送全部 $delivered 个剪贴板文件',
+            deliveredCount: delivered,
+            deliveredPeerIds: deliveredPeerIds.toList(growable: false),
+          );
+        }
+        return SendResult(
+          message: '已发送 $delivered/${allFiles.length} 个剪贴板文件，失败 $failed 个',
+          deliveredCount: delivered,
+          failedCount: failed,
+          deliveredPeerIds: deliveredPeerIds.toList(growable: false),
+        );
+      } finally {
+        _unregisterOutboundProtectedPaths(batchId);
+      }
     }
     final text = (payload != null && payload.hasText)
         ? payload.text!

@@ -10,6 +10,7 @@ import 'package:fota_app/core/models/models.dart';
 import 'package:fota_app/core/platform/platform_bridge.dart';
 import 'package:fota_app/core/storage/replay_store.dart';
 import 'package:fota_app/core/storage/settings_store.dart';
+import 'package:fota_app/services/account/account_service.dart';
 import 'package:fota_app/services/cloud_relay/cloud_relay_service.dart';
 import 'package:fota_app/services/file_transfer/file_transfer_manager.dart';
 import 'package:fota_app/services/router/inbound_guard.dart';
@@ -1936,6 +1937,103 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 200));
 
         expect(receivedTransfers, isEmpty);
+      },
+    );
+  });
+
+  group('QA Release Gate — 12. v0.4.12 P0 Audit Fix Pack Regressions', () {
+    test(
+      '12a. MethodChannelPlatformBridge.readClipboardPayload parses both '
+      'legacy (fileName/sizeBytes) files list and current (name/size) file map',
+      () async {
+        TestWidgetsFlutterBinding.ensureInitialized();
+        const channel = MethodChannel('com.fota.fota_app/test_v0412_clip');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+        Map<String, Object?>? nextNativeResponse;
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'readClipboardPayload') {
+            return nextNativeResponse;
+          }
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+
+        final bridge = MethodChannelPlatformBridge(
+          channel: channel,
+          isWindowsOverride: true,
+          isAndroidOverride: false,
+        );
+        addTearDown(bridge.dispose);
+
+        // Legacy Windows CF_HDROP payload using fileName/sizeBytes keys
+        nextNativeResponse = <String, Object?>{
+          'type': 'files',
+          'files': <Map<String, Object?>>[
+            <String, Object?>{
+              'path': r'C:\Users\demo\Desktop\clip1.mp4',
+              'fileName': 'clip1.mp4',
+              'sizeBytes': 4096,
+            },
+            <String, Object?>{
+              'path': r'C:\Users\demo\Desktop\photo2.heic',
+              'fileName': 'photo2.heic',
+              'sizeBytes': 8192,
+            },
+          ],
+        };
+        final multiPayload = await bridge.readClipboardPayload();
+        expect(multiPayload, isNotNull);
+        expect(multiPayload!.hasFile, isTrue);
+        expect(multiPayload.allFiles.length, equals(2));
+        expect(multiPayload.allFiles[0].fileName, equals('clip1.mp4'));
+        expect(multiPayload.allFiles[0].sizeBytes, equals(4096));
+        expect(multiPayload.allFiles[0].mimeType, equals('video/mp4'));
+        expect(multiPayload.allFiles[1].fileName, equals('photo2.heic'));
+        expect(multiPayload.allFiles[1].sizeBytes, equals(8192));
+        expect(multiPayload.allFiles[1].mimeType, equals('image/heic'));
+
+        // Current single-file screenshot payload using name/size keys
+        nextNativeResponse = <String, Object?>{
+          'type': 'file',
+          'path': r'C:\Temp\fota_clip_read\screenshot_123.png',
+          'name': 'screenshot_123.png',
+          'size': 2048,
+          'mimeType': 'image/png',
+        };
+        final singlePayload = await bridge.readClipboardPayload();
+        expect(singlePayload, isNotNull);
+        expect(singlePayload!.hasFile, isTrue);
+        expect(singlePayload.allFiles.length, equals(1));
+        expect(singlePayload.file!.fileName, equals('screenshot_123.png'));
+        expect(singlePayload.file!.sizeBytes, equals(2048));
+        expect(singlePayload.file!.mimeType, equals('image/png'));
+      },
+    );
+
+    test(
+      '12b. AccountService.requestCode rejects non-JSON HTTP 200 body from misconfigured proxy',
+      () async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+
+        server.listen((req) async {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.text
+            ..write('FOTA Encrypted Relay Active');
+          await req.response.close();
+        });
+
+        final service = AccountService();
+        await expectLater(
+          () => service.requestCode(
+            relayUrl: 'ws://127.0.0.1:${server.port}/ws',
+            email: 'tester@example.com',
+          ),
+          throwsA(isA<AccountServiceException>()),
+        );
       },
     );
   });

@@ -12,6 +12,8 @@ primary_region = 'nrt'
   SERVER_KEY_FILE = '/data/server-key.hex'
   INBOX_STATE_FILE = '/data/inbox-state.json'
   INBOX_TTL = '72h'
+  INBOX_MAX_GLOBAL_BYTES = '33554432'
+  GOMEMLIMIT = '190MiB'
   TRUSTED_PROXY_CIDRS = 'fdaa::/16,172.16.0.0/12,10.0.0.0/8'
 
 [http_service]

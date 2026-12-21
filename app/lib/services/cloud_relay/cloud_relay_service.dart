@@ -563,7 +563,6 @@ class CloudRelayService {
                 );
                 return;
               case InboundFileChunkStatus.completed:
-                await onIncomingTransfer(fileDecision.record!, connGeneration);
                 await _sendSignedCloudFileChunkAck(
                   ws: activeWs,
                   gen: gen,
@@ -575,6 +574,7 @@ class CloudRelayService {
                   fileSha256: fileDecision.fileSha256!,
                   status: 'received',
                 );
+                await onIncomingTransfer(fileDecision.record!, connGeneration);
                 return;
               case InboundFileChunkStatus.duplicate:
                 await _sendSignedCloudFileChunkAck(
@@ -1288,8 +1288,12 @@ class CloudRelayService {
                 reportedSubmitted = true;
                 onSubmitted?.call();
               }
+              final isFinalChunk = chunkIndex == preparedFile.totalChunks - 1;
+              final chunkTimeout = isFinalChunk
+                  ? fileChunkAckTimeout * 4
+                  : fileChunkAckTimeout;
               final acked =
-                  await pending.completer.future.timeout(fileChunkAckTimeout);
+                  await pending.completer.future.timeout(chunkTimeout);
               if (!acked ||
                   !_isCompatibleActiveSession(
                     settings,

@@ -370,8 +370,8 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   SharedFileAttachment? _parseFileAttachment(dynamic raw) {
     if (raw is! Map) return null;
     final path = raw['path'];
-    final name = raw['name'];
-    final size = raw['size'];
+    final name = raw['name'] ?? raw['fileName'];
+    final size = raw['size'] ?? raw['sizeBytes'];
     final mime = raw['mimeType'];
 
     if (path is! String || path.trim().isEmpty) return null;

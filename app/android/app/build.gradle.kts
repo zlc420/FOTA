@@ -38,7 +38,7 @@ android {
                     ?: error("Missing keyAlias in android/key.properties")
                 keyPassword = keystoreProperties.getProperty("keyPassword")
                     ?: error("Missing keyPassword in android/key.properties")
-                storeFile = file(
+                storeFile = rootProject.file(
                     keystoreProperties.getProperty("storeFile")
                         ?: error("Missing storeFile in android/key.properties")
                 )

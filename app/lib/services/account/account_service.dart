@@ -151,7 +151,10 @@ class AccountService {
       body: {'email': trimmed},
     );
     if (status == HttpStatus.accepted || status == HttpStatus.ok) {
-      return;
+      if (data['ok'] == true) {
+        return;
+      }
+      throw const AccountServiceException('中转服务器未正确响应验证码请求，请检查中转地址或代理配置');
     }
     if (status == HttpStatus.serviceUnavailable ||
         data['error'] == 'email_disabled') {
