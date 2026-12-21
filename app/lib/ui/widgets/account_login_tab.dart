@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
-import '../../core/config/app_config.dart';
 import '../../core/models/models.dart';
 import '../../services/router/transfer_router.dart';
 import '../pages/settings_page.dart';
@@ -60,11 +59,7 @@ class _AccountLoginTabState extends State<AccountLoginTab> {
     super.dispose();
   }
 
-  bool get _hasRelayUrl {
-    final configured = widget.router.settings.relayUrl.trim();
-    return configured.isNotEmpty ||
-        ProtocolConstants.officialRelayUrl.trim().isNotEmpty;
-  }
+  bool get _hasRelayUrl => widget.router.settings.relayUrl.trim().isNotEmpty;
 
   void _showSnack(String msg) {
     if (!mounted) return;

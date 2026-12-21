@@ -97,7 +97,17 @@ void main() {
     test('restores and persists officialRelayUrl after resetCredentialsAndStart, and collects pairing offers across full discovery window when an unrelated host responds faster', () async {
       // 1. Official relay URL restored & persisted after credential reset:
       const officialWss = 'wss://relay.fota.official/ws';
-      final store = InMemorySettingsStore();
+      final store = InMemorySettingsStore(
+        AppSettings(
+          deviceId: AppSettings.generateDeviceId(),
+          deviceSecret: AppSettings.generateDeviceSecret(),
+          deviceSigningSeed: AppSettings.generateSigningSeed(),
+          deviceName: 'localhost',
+          roomId: AppSettings.generateRoomId(),
+          pairKey: AppSettings.generatePairKey(),
+          relayUrl: '',
+        ),
+      );
       final routerWithOfficial = TransferRouter(
         settingsStore: store,
         replayStore: InMemoryReplayStore(),
@@ -386,9 +396,9 @@ void main() {
       expect(thirdWorks.deliveredCount, equals(1));
       expect(pcRouter.history.first.content, equals('第三台新设备发给电脑'));
 
-      // Codex P1 Regression: Even when >= 2 trusted peers exist in settings,
-      // unpairing one peer MUST rotate shared `(roomId, pairKey)` so the removed
-      // device cannot decrypt subsequent traffic!
+      // v0.4.10 Regression: Unpairing one peer while other peers remain MUST
+      // remove ONLY the selected peer without dropping remaining paired peers;
+      // unpairing the last remaining peer rotates `(roomId, pairKey)`.
       final dummyPub = await thirdRouter.cipher.derivePublicKey(
         AppSettings.generateSigningSeed(),
       );
@@ -408,6 +418,13 @@ void main() {
       final roomBeforeUnpair = thirdRouter.settings.roomId;
       final keyBeforeUnpair = thirdRouter.settings.pairKey;
       await thirdRouter.unpairPeer('extra-peer');
+      expect(thirdRouter.settings.trustedPeers.containsKey('extra-peer'), isFalse);
+      expect(thirdRouter.settings.trustedPeers.containsKey(pcRouter.settings.deviceId), isTrue);
+      expect(thirdRouter.settings.roomId, equals(roomBeforeUnpair));
+      expect(thirdRouter.settings.pairKey, equals(keyBeforeUnpair));
+
+      // Removing the last remaining peer rotates `(roomId, pairKey)`.
+      await thirdRouter.unpairPeer(pcRouter.settings.deviceId);
       expect(thirdRouter.settings.roomId, isNot(equals(roomBeforeUnpair)));
       expect(thirdRouter.settings.pairKey, isNot(equals(keyBeforeUnpair)));
       expect(thirdRouter.settings.trustedPeers, isEmpty);
@@ -722,11 +739,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.text('我的设备 (1)'), findsOneWidget);
-      expect(find.text('重新配对'), findsOneWidget);
+      expect(find.text('添加设备'), findsOneWidget);
       expect(find.text('发送文件 (1)'), findsOneWidget);
 
-      // Open `重新配对` sheet while paired and let TTL expire -> shows `已过期 · 点刷新`!
-      await tester.tap(find.text('重新配对'));
+      // Open `添加设备` sheet while paired and let TTL expire -> shows `已过期 · 点刷新`!
+      await tester.tap(find.text('添加设备'));
       await tester.pumpAndSettle();
       expect(router.activePairingCode, isNotNull);
       await tester.pump(const Duration(seconds: 4));

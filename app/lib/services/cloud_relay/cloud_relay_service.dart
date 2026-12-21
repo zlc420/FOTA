@@ -655,6 +655,24 @@ class CloudRelayService {
     }
   }
 
+  /// Requests the cloud relay server to revoke [deviceId] from the current
+  /// room when unpairing a single peer while keeping other paired peers online.
+  void sendRevokePeer(String deviceId) {
+    final ws = _socket;
+    if (ws == null || ws.readyState != WebSocket.open) return;
+    if (!AppSettings.isValidIdentifier(deviceId)) return;
+    try {
+      ws.add(jsonEncode({
+        'type': 'revoke',
+        'protocolVersion': ProtocolConstants.protocolVersion,
+        'revokeDeviceId': deviceId,
+      }));
+    } catch (_) {
+      // Best-effort server-side revocation; local trustedPeers removal still
+      // blocks all inbound/outbound traffic from deviceId immediately.
+    }
+  }
+
   Future<void> _sendSignedCloudAck({
     required WebSocket ws,
     required int gen,

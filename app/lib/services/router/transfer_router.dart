@@ -2186,7 +2186,7 @@ class TransferRouter extends ChangeNotifier {
         if (!_hasExplicitSettings) {
           if (_officialRelayUrl.isNotEmpty &&
               AppSettings.validateRelayUrl(_officialRelayUrl).isValid &&
-              patched.relayUrl != _officialRelayUrl) {
+              patched.relayUrl.trim().isEmpty) {
             patched = patched.copyWith(relayUrl: _officialRelayUrl);
             needsSave = true;
           }
@@ -2849,26 +2849,49 @@ class TransferRouter extends ChangeNotifier {
     });
   }
 
-  /// Revokes pairing and unconditionally rotates the shared `(roomId, pairKey)`
-  /// encryption credentials so any removed peer cannot decrypt future transfers.
+  /// Unpairs only [deviceId] without disrupting other paired devices.
+  ///
+  /// - Sends a best-effort cloud relay `revoke` for [deviceId] and removes it
+  ///   from `trustedPeers`, immediately blocking any future inbound/outbound
+  ///   traffic with [deviceId] (both LAN and Cloud).
+  /// - When other paired devices still remain, preserves `(roomId, pairKey)`
+  ///   and live connections so remaining peers stay online uninterrupted.
+  /// - When the last paired device is removed, unconditionally rotates
+  ///   `(roomId, pairKey)` and clears discovery hints.
   Future<void> unpairPeer(String deviceId) => _runSettingsOp(() async {
         if (_storageError != null) {
           throw _storageError!;
         }
-        if (!_settings.trustedPeers.containsKey(deviceId) &&
-            _settings.trustedPeers.isEmpty) {
+        if (!_settings.trustedPeers.containsKey(deviceId)) {
           return;
         }
         _quickPairing.clearSession();
-        _peers.clear();
-        _lastKnownLan.clear();
-        _lanDiscovery.clearAddressHints();
+        clearActivePeerTransferPage(deviceId);
+
+        final remainingPeers = Map<String, TrustedPeer>.from(
+          _settings.trustedPeers,
+        )..remove(deviceId);
+
+        if (remainingPeers.isEmpty) {
+          _cloudRelay.sendRevokePeer(deviceId);
+          _peers.clear();
+          _lastKnownLan.clear();
+          _lanDiscovery.clearAddressHints();
+          final updated = _settings.copyWith(
+            roomId: AppSettings.generateRoomId(),
+            pairKey: AppSettings.generatePairKey(),
+            trustedPeers: const <String, TrustedPeer>{},
+          );
+          await _updateSettingsUnlocked(updated, true);
+          return;
+        }
+
+        _peers.remove(deviceId);
+        _lastKnownLan.remove(deviceId);
         final updated = _settings.copyWith(
-          roomId: AppSettings.generateRoomId(),
-          pairKey: AppSettings.generatePairKey(),
-          trustedPeers: const <String, TrustedPeer>{},
+          trustedPeers: Map<String, TrustedPeer>.unmodifiable(remainingPeers),
         );
-        await _updateSettingsUnlocked(updated, true);
+        await _updateSettingsUnlocked(updated, false);
       });
 
   Future<String> exportPairingInvite() async {

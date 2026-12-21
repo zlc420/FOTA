@@ -718,8 +718,8 @@ class _HomePageState extends State<HomePage> {
                         visualDensity: VisualDensity.compact,
                       ),
                       onPressed: () => showPairingBottomSheet(context, router),
-                      icon: const Icon(Icons.sync_rounded, size: 17),
-                      label: const Text('重新配对'),
+                      icon: const Icon(Icons.add_link_rounded, size: 17),
+                      label: const Text('添加设备'),
                     ),
                 ],
               ),
@@ -835,11 +835,36 @@ class _HomePageState extends State<HomePage> {
                       }
                     },
                     onUnpair: () async {
-                      await router.unpairPeer(trustedList[i].deviceId);
+                      final peer = trustedList[i];
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (dialogCtx) => AlertDialog(
+                          title: const Text('解除配对'),
+                          content: Text(
+                            trustedList.length > 1
+                                ? '确定解除与「${peer.displayName}」的配对吗？其他已配对设备不受影响。'
+                                : '确定解除与「${peer.displayName}」的配对吗？',
+                          ),
+                          actions: [
+                            TextButton(
+                              onPressed: () =>
+                                  Navigator.of(dialogCtx).pop(false),
+                              child: const Text('取消'),
+                            ),
+                            FilledButton(
+                              onPressed: () =>
+                                  Navigator.of(dialogCtx).pop(true),
+                              child: const Text('解除配对'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed != true || !context.mounted) return;
+                      await router.unpairPeer(peer.deviceId);
                       if (!context.mounted) return;
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
-                          content: Text('已解除与「${trustedList[i].displayName}」的配对'),
+                          content: Text('已解除与「${peer.displayName}」的配对'),
                         ),
                       );
                     },
