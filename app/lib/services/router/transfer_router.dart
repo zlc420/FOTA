@@ -2306,6 +2306,12 @@ class TransferRouter extends ChangeNotifier {
   Future<bool> requestNotificationPermission() =>
       _platformBridge.requestNotificationPermission();
 
+  Future<bool> isBatteryOptimizationIgnored() =>
+      _platformBridge.isBatteryOptimizationIgnored();
+
+  Future<bool> requestIgnoreBatteryOptimization() =>
+      _platformBridge.requestIgnoreBatteryOptimization();
+
   void beginInboundActivity() {
     _beginInFlightTransfer();
   }
@@ -2350,7 +2356,7 @@ class TransferRouter extends ChangeNotifier {
       return;
     }
     _quickPairing.suspendAutoRefresh();
-    if (_suspendCloudInBackground) {
+    if (_suspendCloudInBackground && !_settings.backgroundKeepAlive) {
       await _cloudRelay.suspend();
     }
   }
@@ -2537,6 +2543,10 @@ class TransferRouter extends ChangeNotifier {
       await _cloudRelay.start(snapshot, settingsGeneration: snapshotGen);
     }
 
+    await _platformBridge.configureBackgroundKeepAlive(
+      enabled: snapshot.backgroundKeepAlive && snapshot.trustedPeers.isNotEmpty,
+    );
+
     _ensureDesktopKeepaliveProbeTimer();
     notifyListeners();
   }
@@ -2618,6 +2628,8 @@ class TransferRouter extends ChangeNotifier {
         prev.enableGlobalHotkey != effectiveUpdated.enableGlobalHotkey;
     final autoStartChanged =
         prev.autoStartOnBoot != effectiveUpdated.autoStartOnBoot;
+    final backgroundKeepAliveChanged =
+        prev.backgroundKeepAlive != effectiveUpdated.backgroundKeepAlive;
 
     _settings = effectiveUpdated;
     if (pairingChanged) {
@@ -2652,6 +2664,24 @@ class TransferRouter extends ChangeNotifier {
       notifyListeners();
       await startServices();
     } else {
+      if (backgroundKeepAliveChanged || peersChanged) {
+        await _platformBridge.configureBackgroundKeepAlive(
+          enabled: effectiveUpdated.backgroundKeepAlive &&
+              effectiveUpdated.trustedPeers.isNotEmpty,
+        );
+      }
+      if (backgroundKeepAliveChanged &&
+          effectiveUpdated.backgroundKeepAlive &&
+          _cloudRelay.isSuspended &&
+          effectiveUpdated.routePreference != TransferRoutePreference.lanOnly) {
+        unawaited(_cloudRelay.resume());
+      } else if (backgroundKeepAliveChanged &&
+          !effectiveUpdated.backgroundKeepAlive &&
+          _appInBackground &&
+          _inLowPower &&
+          _suspendCloudInBackground) {
+        await _cloudRelay.suspend();
+      }
       _lanTransfer.syncSettingsSnapshot(
         effectiveUpdated,
         expectedGeneration: _pairingGeneration,
@@ -4214,6 +4244,7 @@ class TransferRouter extends ChangeNotifier {
     unawaited(_transferNotificationController.close());
     unawaited(_notificationTapController.close());
     if (!_settingsReady.isCompleted) _settingsReady.complete();
+    unawaited(_platformBridge.configureBackgroundKeepAlive(enabled: false));
     if (_ownsPlatformBridge) {
       _platformBridge.dispose();
     }

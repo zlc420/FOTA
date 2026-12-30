@@ -6,6 +6,7 @@ import '../models/models.dart';
 
 class ProtocolConstants {
   static const int protocolVersion = 2;
+  static const String appVersionLabel = 'v0.4.13 (17)';
   static const String _envOfficialRelayUrl = String.fromEnvironment(
     'FOTA_OFFICIAL_RELAY_URL',
     defaultValue: '',
@@ -240,6 +241,7 @@ class AppSettings {
     this.minimizeToTray = true,
     this.enableGlobalHotkey = true,
     this.autoStartOnBoot = false,
+    this.backgroundKeepAlive = true,
     this.customReceiveDirectory = '',
     this.autoCopyFileToClipboard = false,
     this.accountEmail = '',
@@ -266,6 +268,7 @@ class AppSettings {
   final bool minimizeToTray;
   final bool enableGlobalHotkey;
   final bool autoStartOnBoot;
+  final bool backgroundKeepAlive;
   final String customReceiveDirectory;
   final bool autoCopyFileToClipboard;
   final String accountEmail;
@@ -450,6 +453,7 @@ class AppSettings {
     bool? minimizeToTray,
     bool? enableGlobalHotkey,
     bool? autoStartOnBoot,
+    bool? backgroundKeepAlive,
     String? customReceiveDirectory,
     bool? autoCopyFileToClipboard,
     String? accountEmail,
@@ -473,6 +477,7 @@ class AppSettings {
       minimizeToTray: minimizeToTray ?? this.minimizeToTray,
       enableGlobalHotkey: enableGlobalHotkey ?? this.enableGlobalHotkey,
       autoStartOnBoot: autoStartOnBoot ?? this.autoStartOnBoot,
+      backgroundKeepAlive: backgroundKeepAlive ?? this.backgroundKeepAlive,
       customReceiveDirectory:
           customReceiveDirectory ?? this.customReceiveDirectory,
       autoCopyFileToClipboard:
