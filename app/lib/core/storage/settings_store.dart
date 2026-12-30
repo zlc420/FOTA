@@ -288,6 +288,7 @@ class SecureSettingsStore implements SettingsStore {
     final minimizeToTray = (snap['minimizeToTray'] as bool?) ?? true;
     final enableGlobalHotkey = (snap['enableGlobalHotkey'] as bool?) ?? true;
     final autoStartOnBoot = (snap['autoStartOnBoot'] as bool?) ?? false;
+    final backgroundKeepAlive = (snap['backgroundKeepAlive'] as bool?) ?? true;
     final customReceiveDirectory =
         (snap['customReceiveDirectory'] as String?) ?? '';
     final autoCopyFileToClipboard =
@@ -318,6 +319,7 @@ class SecureSettingsStore implements SettingsStore {
       minimizeToTray: minimizeToTray,
       enableGlobalHotkey: enableGlobalHotkey,
       autoStartOnBoot: autoStartOnBoot,
+      backgroundKeepAlive: backgroundKeepAlive,
       customReceiveDirectory: customReceiveDirectory,
       autoCopyFileToClipboard: autoCopyFileToClipboard,
       accountEmail: accountEmail,
@@ -393,6 +395,7 @@ class SecureSettingsStore implements SettingsStore {
       'minimizeToTray': settings.minimizeToTray,
       'enableGlobalHotkey': settings.enableGlobalHotkey,
       'autoStartOnBoot': settings.autoStartOnBoot,
+      'backgroundKeepAlive': settings.backgroundKeepAlive,
       'customReceiveDirectory': settings.customReceiveDirectory,
       'autoCopyFileToClipboard': settings.autoCopyFileToClipboard,
       'accountEmail': settings.accountEmail,

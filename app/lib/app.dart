@@ -223,11 +223,16 @@ class _FotaAppState extends State<FotaApp> with WidgetsBindingObserver {
           return Stack(
             children: [
               ?child,
-              SmartTransferBanner(
-                router: _router,
-                isIdle: _isUserIdle,
-                isAppResumed: () => _isAppResumed,
-                onTapEvent: (event) => unawaited(_handleBannerTap(event)),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: SmartTransferBanner(
+                  router: _router,
+                  isIdle: _isUserIdle,
+                  isAppResumed: () => _isAppResumed,
+                  onTapEvent: (event) => unawaited(_handleBannerTap(event)),
+                ),
               ),
             ],
           );

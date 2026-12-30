@@ -559,19 +559,19 @@ void main() {
       );
 
       // Toggle autoCopyFileToClipboard
-      await tester.scrollUntilVisible(
+      await tester.ensureVisible(
         find.byKey(const ValueKey('settings_auto_copy_file_switch')),
-        200,
       );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('settings_auto_copy_file_switch')));
       await tester.pumpAndSettle();
       expect(router.settings.autoCopyFileToClipboard, isTrue);
 
       // Change receive directory
-      await tester.scrollUntilVisible(
+      await tester.ensureVisible(
         find.byKey(const ValueKey('settings_change_dir_btn')),
-        200,
       );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('settings_change_dir_btn')));
       await tester.pumpAndSettle();
       expect(router.customReceiveDirectory, equals('/custom/FOTA/Downloads'));
@@ -583,10 +583,10 @@ void main() {
       expect(router.customReceiveDirectory, isEmpty);
 
       // Clear temp cache -> frees bytes, preserves paired devices & keys
-      await tester.scrollUntilVisible(
+      await tester.ensureVisible(
         find.byKey(const ValueKey('settings_clear_cache_btn')),
-        200,
       );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('settings_clear_cache_btn')));
       await tester.pumpAndSettle();
       expect(router.clearTempCacheCalls, equals(1));

@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/config/app_config.dart';
@@ -208,13 +209,16 @@ class PreferencesSection extends StatefulWidget {
   State<PreferencesSection> createState() => _PreferencesSectionState();
 }
 
-class _PreferencesSectionState extends State<PreferencesSection> {
+class _PreferencesSectionState extends State<PreferencesSection>
+    with WidgetsBindingObserver {
   bool _showManualTileSteps = false;
   bool _requestingTile = false;
   bool _autoStartDenied = false;
   bool _notificationGranted = true;
   bool _notificationDenied = false;
   bool _requestingNotification = false;
+  bool _batteryOptimizationIgnored = true;
+  bool _requestingBatteryOpt = false;
   String _receiveDirLabel = '默认接收目录';
   int _tempCacheBytes = 0;
   bool _clearingCache = false;
@@ -223,8 +227,58 @@ class _PreferencesSectionState extends State<PreferencesSection> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_refreshStorageInfo());
     unawaited(_refreshNotificationPermission());
+    unawaited(_refreshBatteryOptimizationStatus());
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_refreshBatteryOptimizationStatus());
+      unawaited(_refreshNotificationPermission());
+    }
+  }
+
+  Future<void> _refreshBatteryOptimizationStatus() async {
+    try {
+      final ignored = await widget.router.isBatteryOptimizationIgnored();
+      if (!mounted) return;
+      setState(() {
+        _batteryOptimizationIgnored = ignored;
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _handleRequestIgnoreBatteryOptimization() async {
+    if (_requestingBatteryOpt) return;
+    setState(() => _requestingBatteryOpt = true);
+    try {
+      await widget.router.requestIgnoreBatteryOptimization();
+      await _refreshBatteryOptimizationStatus();
+    } finally {
+      if (mounted) {
+        setState(() => _requestingBatteryOpt = false);
+      }
+    }
+  }
+
+  Future<void> _handleCopyAppVersion() async {
+    const versionText = 'FOTA ${ProtocolConstants.appVersionLabel}';
+    await Clipboard.setData(const ClipboardData(text: versionText));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(content: Text('已复制版本号：$versionText')),
+      );
   }
 
   Future<void> _refreshNotificationPermission() async {
@@ -651,6 +705,103 @@ class _PreferencesSectionState extends State<PreferencesSection> {
                         ],
                       ),
                     ),
+                    const Divider(height: 1, color: FotaPalette.borderSubtle),
+                    SwitchListTile(
+                      key: const ValueKey('settings_background_keepalive_switch'),
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: const Text(
+                        '后台保活防离线',
+                        style: TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500,
+                          color: FotaPalette.textPrimary,
+                        ),
+                      ),
+                      subtitle: const Text(
+                        '在通知栏常驻极低耗电待命，防止息屏或切后台后电脑找不到手机',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: FotaPalette.textSecondary,
+                        ),
+                      ),
+                      value: s.backgroundKeepAlive,
+                      onChanged: hasStorageErr
+                          ? null
+                          : (v) => _applySettingsPatch(
+                                context,
+                                router,
+                                (current) =>
+                                    current.copyWith(backgroundKeepAlive: v),
+                              ),
+                    ),
+                    const Divider(height: 1, color: FotaPalette.borderSubtle),
+                    ListTile(
+                      key: const ValueKey('settings_battery_opt_tile'),
+                      contentPadding: EdgeInsets.zero,
+                      dense: true,
+                      title: Row(
+                        children: [
+                          const Flexible(
+                            child: Text(
+                              '忽略电池优化',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w500,
+                                color: FotaPalette.textPrimary,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          FotaBadge(
+                            label: _batteryOptimizationIgnored ? '已放行' : '建议开启',
+                            foreground: _batteryOptimizationIgnored
+                                ? FotaPalette.success
+                                : FotaPalette.warning,
+                            background: _batteryOptimizationIgnored
+                                ? FotaPalette.successSoft
+                                : FotaPalette.warningSoft,
+                          ),
+                        ],
+                      ),
+                      subtitle: Text(
+                        _batteryOptimizationIgnored
+                            ? '系统已允许 FOTA 后台低耗电保活运行'
+                            : '避免息屏后系统休眠网络导致电脑无法发现手机',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: FotaPalette.textSecondary,
+                        ),
+                      ),
+                      trailing: _batteryOptimizationIgnored
+                          ? null
+                          : FilledButton.tonal(
+                              key: const ValueKey(
+                                'settings_ignore_battery_opt_btn',
+                              ),
+                              style: FilledButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                              ),
+                              onPressed: _requestingBatteryOpt
+                                  ? null
+                                  : _handleRequestIgnoreBatteryOptimization,
+                              child: _requestingBatteryOpt
+                                  ? const SizedBox(
+                                      width: 14,
+                                      height: 14,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
+                                    )
+                                  : const Text('去开启'),
+                            ),
+                    ),
+                    const Divider(height: 1, color: FotaPalette.borderSubtle),
                   ],
                   SwitchListTile(
                     key: const ValueKey('settings_auto_start_switch'),
@@ -1081,6 +1232,24 @@ class _PreferencesSectionState extends State<PreferencesSection> {
                     child: const Text('一键清理'),
                   ),
                 ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            Center(
+              child: InkWell(
+                key: const ValueKey('settings_app_version'),
+                borderRadius: BorderRadius.circular(8),
+                onTap: _handleCopyAppVersion,
+                child: const Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  child: Text(
+                    'FOTA ${ProtocolConstants.appVersionLabel}',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: FotaPalette.textMuted,
+                    ),
+                  ),
+                ),
               ),
             ),
           ],

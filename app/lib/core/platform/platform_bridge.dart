@@ -52,6 +52,9 @@ abstract class PlatformBridge {
     required bool enabled,
     bool requestPermission = false,
   });
+  Future<bool> configureBackgroundKeepAlive({required bool enabled});
+  Future<bool> isBatteryOptimizationIgnored();
+  Future<bool> requestIgnoreBatteryOptimization();
 
   /// Fires when the local clipboard may contain newly copied text: on Windows
   /// for every `WM_CLIPBOARDUPDATE`, on Android whenever FOTA's window gains
@@ -751,6 +754,46 @@ class MethodChannelPlatformBridge implements PlatformBridge {
   }
 
   @override
+  Future<bool> configureBackgroundKeepAlive({required bool enabled}) async {
+    if (_disposed) return false;
+    if (!_isAndroid) return true;
+    try {
+      final ok = await _channel.invokeMethod<bool>(
+        'configureBackgroundKeepAlive',
+        {'enabled': enabled},
+      );
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> isBatteryOptimizationIgnored() async {
+    if (_disposed) return false;
+    if (!_isAndroid) return true;
+    try {
+      final ignored =
+          await _channel.invokeMethod<bool>('isBatteryOptimizationIgnored');
+      return ignored ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> requestIgnoreBatteryOptimization() async {
+    if (!_isAndroid || _disposed) return false;
+    try {
+      final ok =
+          await _channel.invokeMethod<bool>('requestIgnoreBatteryOptimization');
+      return ok ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  @override
   Future<bool> hasNotificationPermission() async {
     if (_disposed) return false;
     if (!_isAndroid) return true;
@@ -1406,6 +1449,33 @@ class NoopPlatformBridge implements PlatformBridge {
     lastAutoStartEnabled = enabled;
     lastAutoStartRequestPermission = requestPermission;
     return nextConfigureAutoStartResult;
+  }
+
+  bool? lastBackgroundKeepAliveEnabled;
+  int configureBackgroundKeepAliveCallCount = 0;
+  bool nextConfigureBackgroundKeepAliveResult = true;
+  bool batteryOptimizationIgnored = true;
+  bool nextRequestIgnoreBatteryOptimizationResult = true;
+  int requestIgnoreBatteryOptimizationCallCount = 0;
+
+  @override
+  Future<bool> configureBackgroundKeepAlive({required bool enabled}) async {
+    configureBackgroundKeepAliveCallCount++;
+    lastBackgroundKeepAliveEnabled = enabled;
+    return nextConfigureBackgroundKeepAliveResult;
+  }
+
+  @override
+  Future<bool> isBatteryOptimizationIgnored() async =>
+      batteryOptimizationIgnored;
+
+  @override
+  Future<bool> requestIgnoreBatteryOptimization() async {
+    requestIgnoreBatteryOptimizationCallCount++;
+    if (nextRequestIgnoreBatteryOptimizationResult) {
+      batteryOptimizationIgnored = true;
+    }
+    return nextRequestIgnoreBatteryOptimizationResult;
   }
 
   @override

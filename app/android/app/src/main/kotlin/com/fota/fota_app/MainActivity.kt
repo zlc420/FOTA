@@ -424,7 +424,7 @@ class MainActivity : FlutterActivity() {
                             statusBarManager.requestAddTileService(
                                 ComponentName(this, FotaClipboardTileService::class.java),
                                 "FOTA 发剪贴板",
-                                Icon.createWithResource(this, R.mipmap.ic_launcher),
+                                Icon.createWithResource(this, R.drawable.ic_stat_fota),
                                 mainExecutor
                             ) { _ ->
                                 // System dialog handles the user's confirmation.
@@ -456,6 +456,21 @@ class MainActivity : FlutterActivity() {
                     val requestPermission = call.argument<Boolean>("requestPermission") ?: false
                     handleConfigureAutoStart(enabled, requestPermission, result)
                 }
+                "configureBackgroundKeepAlive" -> {
+                    val enabled = call.argument<Boolean>("enabled") ?: false
+                    val ok = if (enabled) {
+                        FotaKeepAliveService.start(this)
+                    } else {
+                        FotaKeepAliveService.stop(this)
+                    }
+                    result.success(ok)
+                }
+                "isBatteryOptimizationIgnored" -> {
+                    result.success(isBatteryOptimizationIgnored())
+                }
+                "requestIgnoreBatteryOptimization" -> {
+                    result.success(requestIgnoreBatteryOptimization())
+                }
                 "hasNotificationPermission" -> {
                     result.success(hasNotificationPermission())
                 }
@@ -475,6 +490,43 @@ class MainActivity : FlutterActivity() {
             channel.invokeMethod("onShareIntakeRejected", rejection)
         }
         dispatchPendingQuickTileIfReady()
+    }
+
+    private fun isBatteryOptimizationIgnored(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return true
+        }
+        return try {
+            val powerManager =
+                applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            powerManager?.isIgnoringBatteryOptimizations(packageName) ?: false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun requestIgnoreBatteryOptimization(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+            return true
+        }
+        try {
+            val directIntent = Intent(
+                Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(directIntent)
+            return true
+        } catch (_: Throwable) {
+            // Fall back to the general battery optimization settings screen on OEM ROMs
+            // that disallow or omit the direct package request dialog.
+        }
+        return try {
+            val fallbackIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            startActivity(fallbackIntent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun hasNotificationPermission(): Boolean {

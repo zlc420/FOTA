@@ -361,20 +361,20 @@ class _SmartTransferBannerState extends State<SmartTransferBanner>
                           ),
                         ),
                       ),
-                      IconButton(
+                      InkWell(
                         key: const ValueKey('smart_transfer_banner_close'),
-                        tooltip: '关闭提示',
-                        visualDensity: VisualDensity.compact,
-                        padding: EdgeInsets.zero,
-                        constraints: const BoxConstraints(
-                          minWidth: 28,
-                          minHeight: 28,
-                        ),
-                        onPressed: _dismiss,
-                        icon: const Icon(
-                          Icons.close_rounded,
-                          size: 17,
-                          color: FotaPalette.textMuted,
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: _dismiss,
+                        child: const SizedBox(
+                          width: 28,
+                          height: 28,
+                          child: Center(
+                            child: Icon(
+                              Icons.close_rounded,
+                              size: 17,
+                              color: FotaPalette.textMuted,
+                            ),
+                          ),
                         ),
                       ),
                     ],
